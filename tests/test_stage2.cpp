@@ -2,7 +2,7 @@
 #include "audio_source_plugin.h"
 
 #include <atomic>
-#include <cassert>
+#include "test_check.h"
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -14,9 +14,9 @@ namespace {
 void TestRingWrapAroundAndCapacity() {
     edmp::OwnedSpscAudioRing owned(48000u, 8u);  // tiny power-of-2 capacity for wrap tests
     auto ring = owned.View();
-    assert(ring.IsValid());
-    assert(ring.CapacityFrames() == 8u);
-    assert(ring.AvailableToRead() == 0u);
+    EDMP_CHECK(ring.IsValid());
+    EDMP_CHECK(ring.CapacityFrames() == 8u);
+    EDMP_CHECK(ring.AvailableToRead() == 0u);
 
     float in_buf[12 * 2];
     for (int i = 0; i < 12; ++i) {
@@ -25,32 +25,32 @@ void TestRingWrapAroundAndCapacity() {
     }
 
     // Push 6 frames -> ok
-    assert(ring.PushInterleaved(in_buf, 6u, 100u) == 6u);
-    assert(ring.AvailableToRead() == 6u);
+    EDMP_CHECK(ring.PushInterleaved(in_buf, 6u, 100u) == 6u);
+    EDMP_CHECK(ring.AvailableToRead() == 6u);
 
     // Push 5 more frames -> only 2 fit, 3 overrun
-    assert(ring.PushInterleaved(in_buf + 12, 5u, 101u) == 2u);
-    assert(owned.Header()->overrun_count.load() == 3u);
+    EDMP_CHECK(ring.PushInterleaved(in_buf + 12, 5u, 101u) == 2u);
+    EDMP_CHECK(owned.Header()->overrun_count.load() == 3u);
 
     // Pop 5 frames
     float out_buf[8 * 2]{};
-    assert(ring.PopInterleaved(out_buf, 5u) == 5u);
+    EDMP_CHECK(ring.PopInterleaved(out_buf, 5u) == 5u);
     for (int i = 0; i < 5; ++i) {
-        assert(out_buf[i * 2] == static_cast<float>(i + 1));
-        assert(out_buf[i * 2 + 1] == -static_cast<float>(i + 1));
+        EDMP_CHECK(out_buf[i * 2] == static_cast<float>(i + 1));
+        EDMP_CHECK(out_buf[i * 2 + 1] == -static_cast<float>(i + 1));
     }
 
     // Push 5 frames across wrap boundary
-    assert(ring.PushInterleaved(in_buf, 5u, 102u) == 5u);
-    assert(ring.AvailableToRead() == 8u);
+    EDMP_CHECK(ring.PushInterleaved(in_buf, 5u, 102u) == 5u);
+    EDMP_CHECK(ring.AvailableToRead() == 8u);
 
-    assert(ring.PopInterleaved(out_buf, 8u) == 8u);
-    assert(out_buf[0] == 6.0f);
-    assert(out_buf[2] == 7.0f);
-    assert(out_buf[4] == 8.0f);
-    assert(out_buf[6] == 1.0f);
-    assert(out_buf[14] == 5.0f);
-    assert(ring.AvailableToRead() == 0u);
+    EDMP_CHECK(ring.PopInterleaved(out_buf, 8u) == 8u);
+    EDMP_CHECK(out_buf[0] == 6.0f);
+    EDMP_CHECK(out_buf[2] == 7.0f);
+    EDMP_CHECK(out_buf[4] == 8.0f);
+    EDMP_CHECK(out_buf[6] == 1.0f);
+    EDMP_CHECK(out_buf[14] == 5.0f);
+    EDMP_CHECK(ring.AvailableToRead() == 0u);
 }
 
 void TestSpscMultithreadedStress() {
@@ -87,8 +87,8 @@ void TestSpscMultithreadedStress() {
         const std::uint32_t got = ring.PopInterleaved(out, 97u);
         for (std::uint32_t i = 0; i < got; ++i) {
             const float expected = static_cast<float>((received + i) & 0xFFFFu);
-            assert(out[i * 2] == expected);
-            assert(out[i * 2 + 1] == -expected);
+            EDMP_CHECK(out[i * 2] == expected);
+            EDMP_CHECK(out[i * 2 + 1] == -expected);
         }
         received += got;
         if (got == 0u) {
@@ -97,8 +97,8 @@ void TestSpscMultithreadedStress() {
     }
 
     producer.join();
-    assert(producer_done.load());
-    assert(received == kTotalFrames);
+    EDMP_CHECK(producer_done.load());
+    EDMP_CHECK(received == kTotalFrames);
 }
 
 void TestResampler44100To48000() {
@@ -112,18 +112,18 @@ void TestResampler44100To48000() {
         src[i * 2u] = v;
         src[i * 2u + 1u] = 1.0f - v;
     }
-    assert(ring.PushInterleaved(src.data(), 4410u, 500u) == 4410u);
+    EDMP_CHECK(ring.PushInterleaved(src.data(), 4410u, 500u) == 4410u);
 
     edmp::LinearStereoResampler resampler;
     std::vector<float> out_l(4800u, 0.0f);
     std::vector<float> out_r(4800u, 0.0f);
 
     const std::uint32_t got = resampler.PullPlanar(ring, out_l.data(), out_r.data(), 4790u, 44100u, 48000u);
-    assert(got >= 4780u);
+    EDMP_CHECK(got >= 4780u);
     // Check ramp monotonicity and L+R ~= 1.0
     for (std::uint32_t i = 1; i < got; ++i) {
-        assert(out_l[i] >= out_l[i - 1u] - 1e-5f);
-        assert(std::fabs((out_l[i] + out_r[i]) - 1.0f) < 1e-4f);
+        EDMP_CHECK(out_l[i] >= out_l[i - 1u] - 1e-5f);
+        EDMP_CHECK(std::fabs((out_l[i] + out_r[i]) - 1.0f) < 1e-4f);
     }
 }
 
@@ -153,7 +153,7 @@ void TestSourcePluginFadeOutAndTestTone() {
     edmp::EdmpSourcePlugin plugin(&state);
     edmp::wwise::AkAudioFormat fmt{};
     fmt.uSampleRate = 48000u;
-    assert(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+    EDMP_CHECK(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
 
     // Prepare 512-frame planar stereo buffer
     std::vector<float> planar(512u * 2u, 0.0f);
@@ -163,27 +163,27 @@ void TestSourcePluginFadeOutAndTestTone() {
     buf.uMaxFrames = 512u;
 
     plugin.Execute(&buf);
-    assert(buf.eState == edmp::wwise::AK_DataReady);
-    assert(buf.uValidFrames == 512u);
+    EDMP_CHECK(buf.eState == edmp::wwise::AK_DataReady);
+    EDMP_CHECK(buf.uValidFrames == 512u);
 
     const float* ch_l = buf.GetChannel(0u);
     const float* ch_r = buf.GetChannel(1u);
     // First 128 frames are 0.8f / -0.8f
-    assert(std::fabs(ch_l[0] - 0.8f) < 1e-5f);
-    assert(std::fabs(ch_l[127] - 0.8f) < 1e-5f);
-    assert(std::fabs(ch_r[127] + 0.8f) < 1e-5f);
+    EDMP_CHECK(std::fabs(ch_l[0] - 0.8f) < 1e-5f);
+    EDMP_CHECK(std::fabs(ch_l[127] - 0.8f) < 1e-5f);
+    EDMP_CHECK(std::fabs(ch_r[127] + 0.8f) < 1e-5f);
 
     // Next 256 frames linearly fade down to 0.0f without sudden click
-    assert(ch_l[128] < 0.8f && ch_l[128] > 0.78f);
-    assert(ch_l[128 + 128] < 0.41f && ch_l[128 + 128] > 0.38f);
-    assert(ch_l[128 + 255] == 0.0f);
-    assert(ch_l[511] == 0.0f);
-    assert(owned.Header()->underrun_count.load() == 1u);
+    EDMP_CHECK(ch_l[128] < 0.8f && ch_l[128] > 0.78f);
+    EDMP_CHECK(ch_l[128 + 128] < 0.41f && ch_l[128 + 128] > 0.38f);
+    EDMP_CHECK(ch_l[128 + 255] == 0.0f);
+    EDMP_CHECK(ch_l[511] == 0.0f);
+    EDMP_CHECK(owned.Header()->underrun_count.load() == 1u);
 
     // Heartbeat timeout (> 250ms) -> pure silence
     state.current_time_ms.store(1500u, std::memory_order_release);
     plugin.Execute(&buf);
-    assert(ch_l[0] == 0.0f && ch_l[511] == 0.0f);
+    EDMP_CHECK(ch_l[0] == 0.0f && ch_l[511] == 0.0f);
 
     // Debug 440Hz test tone mode
     state.debug_test_tone.store(true, std::memory_order_release);
@@ -192,7 +192,7 @@ void TestSourcePluginFadeOutAndTestTone() {
     for (std::uint32_t i = 0; i < 512u; ++i) {
         peak = std::max(peak, std::fabs(ch_l[i]));
     }
-    assert(peak > 0.15f && peak <= 0.21f);
+    EDMP_CHECK(peak > 0.15f && peak <= 0.21f);
 }
 
 }  // namespace

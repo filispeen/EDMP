@@ -2,7 +2,7 @@
 #include "wwise_api.h"
 #include "wwise_recon.h"
 
-#include <cassert>
+#include "test_check.h"
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -40,26 +40,26 @@ void TestIniParser() {
     )";
 
     const edmp::Config cfg = edmp::ParseConfigString(sample);
-    assert(cfg.recon_enabled == true);
-    assert(cfg.log_path == "custom_recon.log");
-    assert(cfg.recon_dedup_window_ms == 2500u);
-    assert(cfg.debug_test_tone == true);
-    assert(cfg.volume == 1.0f);  // clamped to [0, 1]
+    EDMP_CHECK(cfg.recon_enabled == true);
+    EDMP_CHECK(cfg.log_path == "custom_recon.log");
+    EDMP_CHECK(cfg.recon_dedup_window_ms == 2500u);
+    EDMP_CHECK(cfg.debug_test_tone == true);
+    EDMP_CHECK(cfg.volume == 1.0f);  // clamped to [0, 1]
 
-    assert(cfg.routing_mode == edmp::RoutingMode::Cockpit);
-    assert(cfg.bank_generator_version == 135u);
-    assert(cfg.cockpit_bus_id == 0x1234ABCDu);
-    assert(cfg.galnet_bus_id == 424242u);
-    assert(cfg.music_bus_id == 0xDEADBEEFu);
-    assert(cfg.cockpit_game_object_id == 0x0000000100000042ULL);
+    EDMP_CHECK(cfg.routing_mode == edmp::RoutingMode::Cockpit);
+    EDMP_CHECK(cfg.bank_generator_version == 135u);
+    EDMP_CHECK(cfg.cockpit_bus_id == 0x1234ABCDu);
+    EDMP_CHECK(cfg.galnet_bus_id == 424242u);
+    EDMP_CHECK(cfg.music_bus_id == 0xDEADBEEFu);
+    EDMP_CHECK(cfg.cockpit_game_object_id == 0x0000000100000042ULL);
 
-    assert(cfg.ipc_enabled == false);
-    assert(cfg.disconnect_timeout_ms == 50u);  // clamped to [50, 5000]
+    EDMP_CHECK(cfg.ipc_enabled == false);
+    EDMP_CHECK(cfg.disconnect_timeout_ms == 50u);  // clamped to [50, 5000]
 }
 
 void TestExportsAgainstBaseline() {
     std::ifstream ifs(EDMP_BASELINE_PATH);
-    assert(ifs.is_open() && "Failed to open docs/wwise_exports_baseline.txt");
+    EDMP_CHECK(ifs.is_open() && "Failed to open docs/wwise_exports_baseline.txt");
 
     std::unordered_set<std::string> baseline;
     std::string line;
@@ -71,13 +71,13 @@ void TestExportsAgainstBaseline() {
             baseline.insert(line);
         }
     }
-    assert(baseline.size() >= 200u);
+    EDMP_CHECK(baseline.size() >= 200u);
 
     for (const auto& desc : edmp::WwiseApi::Descriptors()) {
         if (baseline.find(desc.mangled_name) == baseline.end()) {
             std::cerr << "Missing from baseline: " << desc.logical_name << " -> "
                       << desc.mangled_name << "\n";
-            assert(false && "Tracked Wwise export not found in baseline");
+            EDMP_CHECK(false && "Tracked Wwise export not found in baseline");
         }
     }
 
@@ -92,17 +92,17 @@ void TestExportsAgainstBaseline() {
 
     edmp::WwiseApi api{};
     const auto ok_res = api.ResolveWith(baseline_resolver, &baseline);
-    assert(ok_res.ok);
-    assert(ok_res.missing_required.empty());
-    assert(ok_res.missing_optional.empty());
+    EDMP_CHECK(ok_res.ok);
+    EDMP_CHECK(ok_res.missing_required.empty());
+    EDMP_CHECK(ok_res.missing_optional.empty());
 
     // Verify fail-open when a required export is absent
     baseline.erase("?PlaySourcePlugin@SoundEngine@AK@@YAKKK_K@Z");
     edmp::WwiseApi api_missing{};
     const auto fail_res = api_missing.ResolveWith(baseline_resolver, &baseline);
-    assert(!fail_res.ok);
-    assert(fail_res.missing_required.size() == 1u);
-    assert(fail_res.missing_required[0] == "?PlaySourcePlugin@SoundEngine@AK@@YAKKK_K@Z");
+    EDMP_CHECK(!fail_res.ok);
+    EDMP_CHECK(fail_res.missing_required.size() == 1u);
+    EDMP_CHECK(fail_res.missing_required[0] == "?PlaySourcePlugin@SoundEngine@AK@@YAKKK_K@Z");
 }
 
 void TestReconDeduplicator() {
@@ -111,21 +111,21 @@ void TestReconDeduplicator() {
     const edmp::ReconKey k2{1, 0xBB, 0, 0x10};
 
     auto d0 = dedup.Check(k1, 100);
-    assert(d0.should_log && d0.suppressed_before_this == 0);
+    EDMP_CHECK(d0.should_log && d0.suppressed_before_this == 0);
 
     // Same key inside window -> suppressed
     auto d1 = dedup.Check(k1, 200);
-    assert(!d1.should_log);
+    EDMP_CHECK(!d1.should_log);
     auto d2 = dedup.Check(k1, 900);
-    assert(!d2.should_log);
+    EDMP_CHECK(!d2.should_log);
 
     // Distinct key -> logged immediately
     auto d_other = dedup.Check(k2, 300);
-    assert(d_other.should_log && d_other.suppressed_before_this == 0);
+    EDMP_CHECK(d_other.should_log && d_other.suppressed_before_this == 0);
 
     // Window expired for k1 -> logged with suppressed count == 2
     auto d3 = dedup.Check(k1, 1100);
-    assert(d3.should_log && d3.suppressed_before_this == 2);
+    EDMP_CHECK(d3.should_log && d3.suppressed_before_this == 2);
 }
 
 void TestBkhdParser() {
@@ -136,15 +136,15 @@ void TestBkhdParser() {
         0x78, 0x56, 0x34, 0x12,  // bank_id = 0x12345678
     };
     const auto parsed = edmp::ParseBkhdHeader(valid_bkhd, sizeof(valid_bkhd));
-    assert(parsed.has_value());
-    assert(parsed->chunk_size == 20u);
-    assert(parsed->bank_generator_version == 135u);
-    assert(parsed->bank_id == 0x12345678u);
+    EDMP_CHECK(parsed.has_value());
+    EDMP_CHECK(parsed->chunk_size == 20u);
+    EDMP_CHECK(parsed->bank_generator_version == 135u);
+    EDMP_CHECK(parsed->bank_id == 0x12345678u);
 
     // Truncated or invalid magic
-    assert(!edmp::ParseBkhdHeader(valid_bkhd, 12u).has_value());
+    EDMP_CHECK(!edmp::ParseBkhdHeader(valid_bkhd, 12u).has_value());
     const std::uint8_t bad_magic[16] = {'H', 'I', 'R', 'C'};
-    assert(!edmp::ParseBkhdHeader(bad_magic, sizeof(bad_magic)).has_value());
+    EDMP_CHECK(!edmp::ParseBkhdHeader(bad_magic, sizeof(bad_magic)).has_value());
 }
 
 }  // namespace

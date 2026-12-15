@@ -1,7 +1,7 @@
 #include "edmp_engine.h"
 #include "wwise_bank_builder.h"
 
-#include <cassert>
+#include "test_check.h"
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -99,12 +99,12 @@ edmp::WwiseApi MakeMockApi() {
 
 void TestFnv1MatchesPythonScript() {
     // Reference values verified directly with scripts/wwise_fnv1.py
-    assert(edmp::WwiseFnv1_32("Master_Audio_Bus") == 0x8E9EFDA3u);
-    assert(edmp::WwiseFnv1_32("EDMP_Play_Music") == 0xEC177752u);
-    assert(edmp::WwiseFnv1_32("EDMP_Stop_Music") == 0x2FF18CD8u);
-    assert(edmp::WwiseFnv1_32("EDMP_Stream_Sound") == 0xC3C425B8u);
+    EDMP_CHECK(edmp::WwiseFnv1_32("Master_Audio_Bus") == 0x8E9EFDA3u);
+    EDMP_CHECK(edmp::WwiseFnv1_32("EDMP_Play_Music") == 0xEC177752u);
+    EDMP_CHECK(edmp::WwiseFnv1_32("EDMP_Stop_Music") == 0x2FF18CD8u);
+    EDMP_CHECK(edmp::WwiseFnv1_32("EDMP_Stream_Sound") == 0xC3C425B8u);
     // Case-insensitivity check
-    assert(edmp::WwiseFnv1_32("master_audio_bus") == 0x8E9EFDA3u);
+    EDMP_CHECK(edmp::WwiseFnv1_32("master_audio_bus") == 0x8E9EFDA3u);
 }
 
 void TestSoundBankBuilder() {
@@ -112,21 +112,21 @@ void TestSoundBankBuilder() {
     edmp::BankBuildParams bad{};
     bad.bank_generator_version = 0u;
     bad.override_bus_id = 0x11223344u;
-    assert(edmp::BuildRoutingSoundBank(bad).empty());
+    EDMP_CHECK(edmp::BuildRoutingSoundBank(bad).empty());
 
     // Valid params
     edmp::BankBuildParams good{};
     good.bank_generator_version = 135u;
     good.override_bus_id = 0x8E9EFDA3u;
     const auto bytes = edmp::BuildRoutingSoundBank(good);
-    assert(!bytes.empty());
+    EDMP_CHECK(!bytes.empty());
 
     const auto summary = edmp::ValidateSoundBankStructure(bytes);
-    assert(summary.valid);
-    assert(summary.bank_generator_version == 135u);
-    assert(summary.bank_id == good.bank_id);
-    assert(summary.bkhd_chunk_size == 20u);
-    assert(summary.hirc_object_count == 5u);
+    EDMP_CHECK(summary.valid);
+    EDMP_CHECK(summary.bank_generator_version == 135u);
+    EDMP_CHECK(summary.bank_id == good.bank_id);
+    EDMP_CHECK(summary.bkhd_chunk_size == 20u);
+    EDMP_CHECK(summary.hirc_object_count == 5u);
 }
 
 void TestEngineRoutingAndFailOpen() {
@@ -143,26 +143,26 @@ void TestEngineRoutingAndFailOpen() {
     cfg.music_bus_id = 0x87654321u;
 
     edmp::EdmpEngine engine;
-    assert(engine.Initialize(api, cfg));
-    assert(g_mock.register_plugin_calls == 1);
-    assert(g_mock.load_bank_calls == 1);
-    assert(g_mock.play_source_calls == 1);
-    assert(engine.ActiveRoutingMode() == edmp::RoutingMode::Direct);
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(g_mock.register_plugin_calls == 1);
+    EDMP_CHECK(g_mock.load_bank_calls == 1);
+    EDMP_CHECK(g_mock.play_source_calls == 1);
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Direct);
 
     // Case 2: Bank load succeeds -> routes to Music bus via LoadBankMemoryCopy + PostEvent
     g_mock.next_load_bank_result = edmp::wwise::AK_Success;
-    assert(engine.SetRoutingMode(edmp::RoutingMode::Music));
-    assert(engine.ActiveRoutingMode() == edmp::RoutingMode::Music);
-    assert(g_mock.stop_source_calls == 1);
-    assert(g_mock.post_event_calls == 1);
-    assert(engine.LoadedBankId() == 0xCAFEBABEu);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Music);
+    EDMP_CHECK(g_mock.stop_source_calls == 1);
+    EDMP_CHECK(g_mock.post_event_calls == 1);
+    EDMP_CHECK(engine.LoadedBankId() == 0xCAFEBABEu);
 
     // Clean teardown stops PlayingID, unloads bank, unregisters GameObject
     engine.Shutdown();
-    assert(g_mock.stop_playing_calls == 1);
-    assert(g_mock.unload_bank_calls == 1);
-    assert(g_mock.unregister_go_calls == 1);
-    assert(!engine.IsInitialized());
+    EDMP_CHECK(g_mock.stop_playing_calls == 1);
+    EDMP_CHECK(g_mock.unload_bank_calls == 1);
+    EDMP_CHECK(g_mock.unregister_go_calls == 1);
+    EDMP_CHECK(!engine.IsInitialized());
 }
 
 }  // namespace
