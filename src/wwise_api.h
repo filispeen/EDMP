@@ -45,6 +45,9 @@ struct WwiseApi {
                                                      wwise::AkBankID&);
     using FnLoadBankMemoryView = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
                                                      wwise::AkBankID&);
+    using FnLoadBankAnsi = wwise::AKRESULT (*)(const char*, wwise::AkBankID&);
+    using FnLoadBankWide = wwise::AKRESULT (*)(const wwise::AkOSChar*, wwise::AkBankID&);
+    using FnLoadBankId = wwise::AKRESULT (*)(wwise::AkBankID);
     using FnUnloadBankById = wwise::AKRESULT (*)(wwise::AkBankID, const void*);
     using FnPostEventById = wwise::AkPlayingID (*)(wwise::AkUniqueID, wwise::AkGameObjectID,
                                                    wwise::AkUInt32, wwise::AkCallbackFunc, void*,
@@ -99,6 +102,9 @@ struct WwiseApi {
     FnStopSourcePlugin StopSourcePlugin = nullptr;
     FnLoadBankMemoryCopy LoadBankMemoryCopy = nullptr;
     FnLoadBankMemoryView LoadBankMemoryView = nullptr;
+    FnLoadBankAnsi LoadBankAnsi = nullptr;
+    FnLoadBankWide LoadBankWide = nullptr;
+    FnLoadBankId LoadBankId = nullptr;
     FnUnloadBankById UnloadBankById = nullptr;
     FnPostEventById PostEventById = nullptr;
     FnPostEventByAnsi PostEventByAnsi = nullptr;

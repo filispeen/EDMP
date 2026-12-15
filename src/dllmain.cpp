@@ -119,6 +119,25 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
 
     if (cfg.recon_enabled) {
         WwiseRecon::Install(g_wwise_api, cfg);
+        std::filesystem::path game_dir = GetModuleDirectory();
+#ifdef _WIN32
+        wchar_t exe_path[MAX_PATH]{};
+        if (::GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+            game_dir = std::filesystem::path(exe_path).parent_path();
+        }
+#endif
+        if (const auto disk_bkhd = ScanDirectoryForBkhdVersion(game_dir, 64u);
+            disk_bkhd.has_value()) {
+            std::ostringstream bss;
+            bss << "Disk BKHD scan: dwBankGeneratorVersion="
+                << disk_bkhd->header.bank_generator_version << " (0x" << std::hex
+                << disk_bkhd->header.bank_generator_version << ") bankId=0x"
+                << disk_bkhd->header.bank_id << " file="
+                << disk_bkhd->file_path.filename().string();
+            WwiseRecon::LogLine(bss.str());
+        } else {
+            WwiseRecon::LogLine("Disk BKHD scan: no standalone .bnk files found under game directory");
+        }
     }
 
     {

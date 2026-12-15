@@ -4,6 +4,7 @@
 
 #include "test_check.h"
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -145,6 +146,52 @@ void TestBkhdParser() {
     EDMP_CHECK(!edmp::ParseBkhdHeader(valid_bkhd, 12u).has_value());
     const std::uint8_t bad_magic[16] = {'H', 'I', 'R', 'C'};
     EDMP_CHECK(!edmp::ParseBkhdHeader(bad_magic, sizeof(bad_magic)).has_value());
+
+    // Disk .bnk BKHD parsing (valid, truncated, corrupt, missing) + directory scan
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "edmp_stage4_bkhd_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "nested", ec);
+
+    const auto missing_path = tmp_dir / "does_not_exist.bnk";
+    EDMP_CHECK(!edmp::ParseBkhdFile(missing_path).has_value());
+
+    const auto trunc_path = tmp_dir / "truncated.bnk";
+    {
+        std::ofstream ofs(trunc_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(valid_bkhd), 10);
+    }
+    EDMP_CHECK(!edmp::ParseBkhdFile(trunc_path).has_value());
+
+    const auto corrupt_path = tmp_dir / "corrupt.bnk";
+    {
+        std::ofstream ofs(corrupt_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(bad_magic), sizeof(bad_magic));
+    }
+    EDMP_CHECK(!edmp::ParseBkhdFile(corrupt_path).has_value());
+
+    const auto valid_path = tmp_dir / "nested" / "init.bnk";
+    {
+        std::ofstream ofs(valid_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(valid_bkhd), sizeof(valid_bkhd));
+    }
+    const auto file_parsed = edmp::ParseBkhdFile(valid_path);
+    EDMP_CHECK(file_parsed.has_value());
+    EDMP_CHECK(file_parsed->bank_generator_version == 135u);
+    EDMP_CHECK(file_parsed->bank_id == 0x12345678u);
+
+    const auto scanned = edmp::ScanDirectoryForBkhdVersion(tmp_dir, 16u);
+    EDMP_CHECK(scanned.has_value());
+    EDMP_CHECK(scanned->header.bank_generator_version == 135u);
+
+    // Verify new [Routing] aux_send_* config keys
+    const auto aux_cfg = edmp::ParseConfigString(
+        "[Routing]\naux_send_enabled = true\naux_bus_id = 0x31e1f146\naux_send_gain = 0.75\n");
+    EDMP_CHECK(aux_cfg.aux_send_enabled);
+    EDMP_CHECK(aux_cfg.aux_bus_id == 0x31e1f146u);
+    EDMP_CHECK(aux_cfg.aux_send_gain > 0.74f && aux_cfg.aux_send_gain < 0.76f);
+
+    std::filesystem::remove_all(tmp_dir, ec);
 }
 
 }  // namespace

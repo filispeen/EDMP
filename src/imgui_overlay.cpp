@@ -121,6 +121,41 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     if (ui->button("Restart Voice / Re-bind Listener##edmp_restart")) {
         engine.RebindAndRestartVoice(WwiseRecon::CapturedListenerId());
     }
+
+    ui->separator();
+    static constexpr std::uint32_t kCapturedAuxBuses[4] = {
+        0x31e1f146u, 0x78be7a6bu, 0x64f359ccu, 0x3a912abcu,
+    };
+    static const char* kCapturedAuxLabels[4] = {
+        "0x31e1f146", "0x78be7a6b", "0x64f359cc", "0x3a912abc",
+    };
+    int aux_idx = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (snap.aux_bus_id == kCapturedAuxBuses[i]) {
+            aux_idx = i;
+            break;
+        }
+    }
+    bool aux_enabled = snap.aux_send_enabled;
+    float aux_gain = snap.aux_send_gain;
+    bool aux_changed = false;
+    if (ui->checkbox("Experimental AuxBus Send##edmp_aux_en", &aux_enabled)) {
+        aux_changed = true;
+    }
+    if (ui->combo("AuxBus ID##edmp_aux_id", &aux_idx, kCapturedAuxLabels, 4)) {
+        if (aux_enabled) {
+            aux_changed = true;
+        }
+    }
+    if (ui->sliderFloat("AuxBus Gain##edmp_aux_gain", &aux_gain, 0.0f, 1.0f, "%.2f")) {
+        if (aux_enabled) {
+            aux_changed = true;
+        }
+    }
+    if (aux_changed) {
+        const std::uint32_t selected_bus = kCapturedAuxBuses[(aux_idx >= 0 && aux_idx < 4) ? aux_idx : 0];
+        engine.SetExperimentalAuxSend(aux_enabled, selected_bus, aux_gain);
+    }
 }
 
 void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {

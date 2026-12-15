@@ -23,6 +23,10 @@ struct MockWwiseState {
     int unregister_go_calls = 0;
     int set_listeners_calls = 0;
     int reset_listeners_calls = 0;
+    int set_aux_calls = 0;
+    edmp::wwise::AkUInt32 last_aux_count = 0u;
+    edmp::wwise::AkAuxBusID last_aux_bus = 0u;
+    edmp::wwise::AKRESULT next_aux_result = edmp::wwise::AK_Success;
     edmp::wwise::AkGameObjectID last_bound_emitter = 0u;
     edmp::wwise::AkGameObjectID last_bound_listener = edmp::wwise::AK_INVALID_GAME_OBJECT;
     edmp::wwise::AKRESULT next_load_bank_result = edmp::wwise::AK_Success;
@@ -105,6 +109,15 @@ edmp::wwise::AKRESULT MockResetListenersToDefault(edmp::wwise::AkGameObjectID em
     return edmp::wwise::AK_Success;
 }
 
+edmp::wwise::AKRESULT MockSetGameObjectAuxSendValues(edmp::wwise::AkGameObjectID,
+                                                     edmp::wwise::AkAuxSendValue* sends,
+                                                     edmp::wwise::AkUInt32 count) {
+    ++g_mock.set_aux_calls;
+    g_mock.last_aux_count = count;
+    g_mock.last_aux_bus = (sends && count > 0u) ? sends[0].auxBusID : 0u;
+    return (count > 0u) ? g_mock.next_aux_result : edmp::wwise::AK_Success;
+}
+
 edmp::WwiseApi MakeMockApi() {
     edmp::WwiseApi api{};
     api.RegisterPlugin = &MockRegisterPlugin;
@@ -118,6 +131,7 @@ edmp::WwiseApi MakeMockApi() {
     api.UnregisterGameObj = &MockUnregisterGameObj;
     api.SetListeners = &MockSetListeners;
     api.ResetListenersToDefault = &MockResetListenersToDefault;
+    api.SetGameObjectAuxSendValues = &MockSetGameObjectAuxSendValues;
     return api;
 }
 
@@ -241,6 +255,17 @@ void TestEngineRoutingAndFailOpen() {
     EDMP_CHECK(g_mock.stop_source_calls == 2);
     EDMP_CHECK(g_mock.post_event_calls == 1);
     EDMP_CHECK(engine.LoadedBankId() == 0xCAFEBABEu);
+
+    // Experimental AuxBus send: success then fail-open on Wwise error
+    g_mock.next_aux_result = edmp::wwise::AK_Success;
+    EDMP_CHECK(engine.SetExperimentalAuxSend(true, 0x31e1f146u, 0.65f));
+    EDMP_CHECK(g_mock.last_aux_bus == 0x31e1f146u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).aux_send_enabled);
+
+    g_mock.next_aux_result = edmp::wwise::AK_IDNotFound;
+    EDMP_CHECK(!engine.SetExperimentalAuxSend(true, 0x78be7a6bu, 0.5f));
+    EDMP_CHECK(!engine.GetTelemetrySnapshot(false).aux_send_enabled);
+    EDMP_CHECK(g_mock.last_aux_count == 0u);  // fail-open cleared aux sends
 
     // Clean teardown stops PlayingID, unloads bank, unregisters GameObject, resets listener state
     engine.Shutdown();

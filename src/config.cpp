@@ -170,6 +170,12 @@ Config ParseConfigString(std::string_view ini_text) {
             } else if (key == "cockpit_game_object_id") {
                 cfg.cockpit_game_object_id =
                     ParseUint<std::uint64_t>(val, cfg.cockpit_game_object_id);
+            } else if (key == "aux_send_enabled") {
+                cfg.aux_send_enabled = ParseBool(val, cfg.aux_send_enabled);
+            } else if (key == "aux_bus_id") {
+                cfg.aux_bus_id = ParseUint<std::uint32_t>(val, cfg.aux_bus_id);
+            } else if (key == "aux_send_gain") {
+                cfg.aux_send_gain = std::clamp(ParseFloat(val, cfg.aux_send_gain), 0.0f, 1.0f);
             }
         } else if (current_section == "ipc") {
             if (key == "enabled") {

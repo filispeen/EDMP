@@ -34,6 +34,58 @@ std::optional<BkhdHeader> ParseBkhdHeader(const void* data, std::uint32_t size_b
     return hdr;
 }
 
+std::optional<BkhdHeader> ParseBkhdFile(const std::filesystem::path& bnk_path) {
+    std::ifstream ifs(bnk_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return std::nullopt;
+    }
+    std::uint8_t buf[64]{};
+    ifs.read(reinterpret_cast<char*>(buf), sizeof(buf));
+    const std::streamsize got = ifs.gcount();
+    if (got < 16) {
+        return std::nullopt;
+    }
+    return ParseBkhdHeader(buf, static_cast<std::uint32_t>(got));
+}
+
+std::optional<DiskBkhdDiscovery> ScanDirectoryForBkhdVersion(
+    const std::filesystem::path& root_dir, std::size_t max_files) {
+    std::error_code ec;
+    if (root_dir.empty() || !std::filesystem::exists(root_dir, ec) ||
+        !std::filesystem::is_directory(root_dir, ec)) {
+        return std::nullopt;
+    }
+
+    std::size_t checked = 0u;
+    std::filesystem::recursive_directory_iterator it(
+        root_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator end{};
+    for (; !ec && it != end && checked < max_files; it.increment(ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec) {
+            continue;
+        }
+        std::string ext = it->path().extension().string();
+        for (char& ch : ext) {
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = static_cast<char>(ch - 'A' + 'a');
+            }
+        }
+        if (ext != ".bnk") {
+            continue;
+        }
+        ++checked;
+        if (const auto hdr = ParseBkhdFile(it->path());
+            hdr.has_value() && hdr->bank_generator_version > 0u) {
+            return DiskBkhdDiscovery{*hdr, it->path()};
+        }
+    }
+    return std::nullopt;
+}
+
 ReconDecision ReconDeduplicator::Check(const ReconKey& key, std::uint64_t now_ms) {
     if (window_ms_ == 0) {
         return ReconDecision{true, 0};
@@ -104,6 +156,9 @@ enum ReconKind : std::uint8_t {
     kAddDefaultListener = 13,
     kSetListeners = 14,
     kAddListener = 15,
+    kLoadBankAnsi = 16,
+    kLoadBankWide = 17,
+    kLoadBankId = 18,
 };
 
 WwiseApi::FnPostEventById g_orig_post_event_id = nullptr;
@@ -121,6 +176,9 @@ WwiseApi::FnSetDefaultListeners g_orig_set_default_listeners = nullptr;
 WwiseApi::FnAddDefaultListener g_orig_add_default_listener = nullptr;
 WwiseApi::FnSetListeners g_orig_set_listeners = nullptr;
 WwiseApi::FnAddListener g_orig_add_listener = nullptr;
+WwiseApi::FnLoadBankAnsi g_orig_load_bank_ansi = nullptr;
+WwiseApi::FnLoadBankWide g_orig_load_bank_wide = nullptr;
+WwiseApi::FnLoadBankId g_orig_load_bank_id = nullptr;
 
 std::vector<void*> g_hooked_targets;
 
@@ -370,6 +428,45 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
     return res;
 }
 
+wwise::AKRESULT Hook_LoadBankAnsi(const char* name, wwise::AkBankID& outBankId) {
+    const auto res = g_orig_load_bank_ansi(name, outBankId);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    std::ostringstream oss;
+    oss << "LoadBank(ANSI) name=\"" << (name ? name : "<null>") << "\" outBankId=0x" << std::hex
+        << outBankId << " res=" << std::dec << static_cast<int>(res);
+    WriteLogLocked(oss.str());
+    return res;
+}
+
+wwise::AKRESULT Hook_LoadBankWide(const wwise::AkOSChar* name, wwise::AkBankID& outBankId) {
+    const auto res = g_orig_load_bank_wide(name, outBankId);
+    std::string narrow;
+    if (name) {
+        for (const wwise::AkOSChar* p = name; *p != 0 && narrow.size() < 128u; ++p) {
+            narrow.push_back((*p >= 32 && *p < 127) ? static_cast<char>(*p) : '?');
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    std::ostringstream oss;
+    oss << "LoadBank(Wide) name=\"" << (name ? narrow.c_str() : "<null>") << "\" outBankId=0x"
+        << std::hex << outBankId << " res=" << std::dec << static_cast<int>(res);
+    WriteLogLocked(oss.str());
+    return res;
+}
+
+wwise::AKRESULT Hook_LoadBankId(wwise::AkBankID bankId) {
+    const auto res = g_orig_load_bank_id(bankId);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kLoadBankId, bankId, 0u, 0u}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "LoadBank(ID) bankId=0x" << std::hex << bankId << " res=" << std::dec
+            << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
 template <typename Fn>
 void TryHook(Fn target, Fn detour, Fn* original, const char* label) {
     if (!target) {
@@ -433,6 +530,9 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
                 "AddDefaultListener");
         TryHook(api.SetListeners, &Hook_SetListeners, &g_orig_set_listeners, "SetListeners");
         TryHook(api.AddListener, &Hook_AddListener, &g_orig_add_listener, "AddListener");
+        TryHook(api.LoadBankAnsi, &Hook_LoadBankAnsi, &g_orig_load_bank_ansi, "LoadBank(ANSI)");
+        TryHook(api.LoadBankWide, &Hook_LoadBankWide, &g_orig_load_bank_wide, "LoadBank(Wide)");
+        TryHook(api.LoadBankId, &Hook_LoadBankId, &g_orig_load_bank_id, "LoadBank(ID)");
     }
 #else
     (void)api;

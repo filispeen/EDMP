@@ -4,6 +4,7 @@
 #include "wwise_api.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -19,6 +20,18 @@ struct BkhdHeader {
 // Parses the leading BKHD chunk of a Wwise SoundBank buffer.
 [[nodiscard]] std::optional<BkhdHeader> ParseBkhdHeader(const void* data,
                                                         std::uint32_t size_bytes) noexcept;
+
+// Reads the first 64 bytes of a .bnk file on disk and parses its BKHD header.
+[[nodiscard]] std::optional<BkhdHeader> ParseBkhdFile(const std::filesystem::path& bnk_path);
+
+struct DiskBkhdDiscovery {
+    BkhdHeader header{};
+    std::filesystem::path file_path;
+};
+
+// Recursively scans up to max_files .bnk files under root_dir for a valid BKHD header.
+[[nodiscard]] std::optional<DiskBkhdDiscovery> ScanDirectoryForBkhdVersion(
+    const std::filesystem::path& root_dir, std::size_t max_files = 64u);
 
 struct ReconKey {
     std::uint8_t kind = 0;

@@ -101,6 +101,24 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
         StartDirectPlaybackLocked();
     }
 
+    aux_bus_id_atomic_.store(cfg_.aux_bus_id, std::memory_order_release);
+    aux_send_gain_atomic_.store(std::clamp(cfg_.aux_send_gain, 0.0f, 1.0f),
+                                std::memory_order_release);
+    if (cfg_.aux_send_enabled && cfg_.aux_bus_id != 0u && api_.SetGameObjectAuxSendValues) {
+        wwise::AkAuxSendValue send{};
+        send.listenerID = bound_listener_id_atomic_.load(std::memory_order_acquire);
+        send.auxBusID = cfg_.aux_bus_id;
+        send.fControlValue = std::clamp(cfg_.aux_send_gain, 0.0f, 1.0f);
+        const wwise::AKRESULT aux_res =
+            api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), &send, 1u);
+        aux_send_enabled_atomic_.store(aux_res == wwise::AK_Success, std::memory_order_release);
+        std::ostringstream oss;
+        oss << "EdmpEngine: initial AuxSend(bus=0x" << std::hex << cfg_.aux_bus_id
+            << ", gain=" << std::dec << send.fControlValue
+            << ") -> AKRESULT=" << static_cast<int>(aux_res);
+        WwiseRecon::LogLine(oss.str());
+    }
+
     return true;
 }
 
@@ -310,6 +328,50 @@ bool EdmpEngine::RebindAndRestartVoice(wwise::AkGameObjectID listener_id) {
     return StartDirectPlaybackLocked();
 }
 
+bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const float clamped_gain = std::clamp(gain, 0.0f, 1.0f);
+    aux_bus_id_atomic_.store(aux_bus_id, std::memory_order_release);
+    aux_send_gain_atomic_.store(clamped_gain, std::memory_order_release);
+
+    if (!initialized_ || !api_.SetGameObjectAuxSendValues) {
+        aux_send_enabled_atomic_.store(false, std::memory_order_release);
+        return false;
+    }
+
+    const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
+    if (!enabled || aux_bus_id == 0u) {
+        const wwise::AKRESULT res = api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
+        aux_send_enabled_atomic_.store(false, std::memory_order_release);
+        std::ostringstream oss;
+        oss << "EdmpEngine: cleared AuxSend(gameObj=0x" << std::hex << target_go
+            << ") -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WwiseRecon::LogLine(oss.str());
+        return res == wwise::AK_Success;
+    }
+
+    wwise::AkAuxSendValue send{};
+    send.listenerID = bound_listener_id_atomic_.load(std::memory_order_acquire);
+    send.auxBusID = aux_bus_id;
+    send.fControlValue = clamped_gain;
+    const wwise::AKRESULT res = api_.SetGameObjectAuxSendValues(target_go, &send, 1u);
+    std::ostringstream oss;
+    oss << "EdmpEngine: SetGameObjectAuxSendValues(gameObj=0x" << std::hex << target_go
+        << ", auxBus=0x" << aux_bus_id << ", gain=" << std::dec << clamped_gain
+        << ") -> AKRESULT=" << static_cast<int>(res);
+    WwiseRecon::LogLine(oss.str());
+
+    if (res != wwise::AK_Success) {
+        // Fail-open: clear aux send and keep Direct playback intact
+        api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
+        aux_send_enabled_atomic_.store(false, std::memory_order_release);
+        return false;
+    }
+
+    aux_send_enabled_atomic_.store(true, std::memory_order_release);
+    return true;
+}
+
 void EdmpEngine::Shutdown() {
     std::lock_guard<std::mutex> lk(mutex_);
     if (!initialized_) {
@@ -332,6 +394,7 @@ void EdmpEngine::Shutdown() {
     initialized_atomic_.store(false, std::memory_order_release);
     listener_bound_atomic_.store(false, std::memory_order_release);
     bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    aux_send_enabled_atomic_.store(false, std::memory_order_release);
 }
 
 void EdmpEngine::SetVolume(float volume) {
@@ -359,6 +422,9 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.playing_id = playing_id_atomic_.load(std::memory_order_acquire);
     snap.listener_bound = listener_bound_atomic_.load(std::memory_order_acquire);
     snap.bound_listener_id = bound_listener_id_atomic_.load(std::memory_order_acquire);
+    snap.aux_send_enabled = aux_send_enabled_atomic_.load(std::memory_order_acquire);
+    snap.aux_bus_id = aux_bus_id_atomic_.load(std::memory_order_acquire);
+    snap.aux_send_gain = aux_send_gain_atomic_.load(std::memory_order_acquire);
 
     const auto& shared = GetGlobalAudioState();
     snap.debug_tone_enabled = shared.debug_test_tone.load(std::memory_order_relaxed);

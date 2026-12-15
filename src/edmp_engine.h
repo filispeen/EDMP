@@ -16,6 +16,9 @@ struct TelemetrySnapshot {
     bool ipc_connected = false;
     bool debug_tone_enabled = false;
     bool listener_bound = false;
+    bool aux_send_enabled = false;
+    std::uint32_t aux_bus_id = 0u;
+    float aux_send_gain = 0.5f;
     RoutingMode routing_mode = RoutingMode::Direct;
     wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
     wwise::AkGameObjectID bound_listener_id = wwise::AK_INVALID_GAME_OBJECT;
@@ -64,6 +67,10 @@ public:
 
     // Force-rebinds the listener (explicit or default) and restarts the active voice.
     bool RebindAndRestartVoice(wwise::AkGameObjectID listener_id = wwise::AK_INVALID_GAME_OBJECT);
+
+    // Experimental fail-open AuxBus send via SetGameObjectAuxSendValues.
+    // On error or missing API, clears aux send cleanly and preserves Direct playback.
+    bool SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain);
 
     // Stops active playback, unloads custom bank, unregisters GameObject, closes SHM.
     void Shutdown();
@@ -119,6 +126,9 @@ private:
     std::atomic<wwise::AkPlayingID> playing_id_atomic_{wwise::AK_INVALID_PLAYING_ID};
     std::atomic<bool> listener_bound_atomic_{false};
     std::atomic<wwise::AkGameObjectID> bound_listener_id_atomic_{wwise::AK_INVALID_GAME_OBJECT};
+    std::atomic<bool> aux_send_enabled_atomic_{false};
+    std::atomic<std::uint32_t> aux_bus_id_atomic_{0u};
+    std::atomic<float> aux_send_gain_atomic_{0.5f};
 };
 
 }  // namespace edmp
