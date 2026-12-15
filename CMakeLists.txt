@@ -20,6 +20,8 @@ add_library(edmp_core STATIC
     src/wwise_recon.cpp
     src/ipc_audio_receiver.cpp
     src/audio_source_plugin.cpp
+    src/wwise_bank_builder.cpp
+    src/edmp_engine.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
 
@@ -55,4 +57,8 @@ if(EDMP_BUILD_TESTS)
     add_executable(test_stage2 tests/test_stage2.cpp)
     target_link_libraries(test_stage2 PRIVATE edmp_core)
     add_test(NAME stage2_ring_buffer_and_source_plugin COMMAND test_stage2)
+
+    add_executable(test_stage3 tests/test_stage3.cpp)
+    target_link_libraries(test_stage3 PRIVATE edmp_core)
+    add_test(NAME stage3_bank_builder_and_routing COMMAND test_stage3)
 endif()
