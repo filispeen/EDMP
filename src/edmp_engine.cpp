@@ -9,6 +9,10 @@ namespace edmp {
 
 EdmpEngine::~EdmpEngine() { Shutdown(); }
 
+wwise::AkGameObjectID EdmpEngine::TargetGameObjectLocked() const noexcept {
+    return (cfg_.cockpit_game_object_id != 0u) ? cfg_.cockpit_game_object_id : kEdmpGameObjectId;
+}
+
 bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     std::lock_guard<std::mutex> lk(mutex_);
     if (initialized_) {
@@ -80,6 +84,13 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
 
     initialized_ = true;
     initialized_atomic_.store(true, std::memory_order_release);
+
+    // Attempt initial listener binding if a game listener was already captured.
+    const wwise::AkGameObjectID captured_listener = WwiseRecon::CapturedListenerId();
+    if (captured_listener != wwise::AK_INVALID_GAME_OBJECT) {
+        BindListenerLocked(captured_listener, /*force=*/true);
+    }
+
     const std::uint32_t bus_id = ResolveBusIdForMode(cfg_.routing_mode);
     if (cfg_.routing_mode != RoutingMode::Direct && bus_id != 0u &&
         cfg_.bank_generator_version != 0u) {
@@ -107,6 +118,55 @@ std::uint32_t EdmpEngine::ResolveBusIdForMode(RoutingMode mode) const noexcept {
     }
 }
 
+bool EdmpEngine::BindListenerLocked(wwise::AkGameObjectID listener_id, bool force) {
+    if (!initialized_) {
+        return false;
+    }
+
+    const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
+
+    if (listener_id != wwise::AK_INVALID_GAME_OBJECT) {
+        if (!force && listener_bound_atomic_.load(std::memory_order_acquire) &&
+            bound_listener_id_atomic_.load(std::memory_order_acquire) == listener_id) {
+            return true;
+        }
+        if (api_.SetListeners) {
+            const wwise::AKRESULT res = api_.SetListeners(target_go, &listener_id, 1u);
+            std::ostringstream oss;
+            oss << "EdmpEngine: SetListeners(gameObj=0x" << std::hex << target_go
+                << ", listener=0x" << listener_id << ") -> AKRESULT=" << std::dec
+                << static_cast<int>(res);
+            WwiseRecon::LogLine(oss.str());
+            if (res == wwise::AK_Success) {
+                listener_bound_atomic_.store(true, std::memory_order_release);
+                bound_listener_id_atomic_.store(listener_id, std::memory_order_release);
+                return true;
+            }
+        }
+    }
+
+    if (api_.ResetListenersToDefault) {
+        const wwise::AKRESULT res = api_.ResetListenersToDefault(target_go);
+        std::ostringstream oss;
+        oss << "EdmpEngine: ResetListenersToDefault(gameObj=0x" << std::hex << target_go
+            << ") -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WwiseRecon::LogLine(oss.str());
+        if (res == wwise::AK_Success) {
+            listener_bound_atomic_.store(true, std::memory_order_release);
+            bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT,
+                                            std::memory_order_release);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool EdmpEngine::BindListener(wwise::AkGameObjectID listener_id, bool force) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return BindListenerLocked(listener_id, force);
+}
+
 void EdmpEngine::StopCurrentPlaybackLocked() {
     if (playing_id_ != wwise::AK_INVALID_PLAYING_ID) {
         if (using_direct_source_ && api_.StopSourcePlugin) {
@@ -128,8 +188,7 @@ void EdmpEngine::StopCurrentPlaybackLocked() {
 
 bool EdmpEngine::StartDirectPlaybackLocked() {
     StopCurrentPlaybackLocked();
-    const wwise::AkGameObjectID target_go =
-        (cfg_.cockpit_game_object_id != 0u) ? cfg_.cockpit_game_object_id : kEdmpGameObjectId;
+    const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
     playing_id_ = api_.PlaySourcePlugin(wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID,
                                         target_go);
     using_direct_source_ = true;
@@ -175,8 +234,7 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
 
     loaded_bank_id_ = (out_bank_id != wwise::AK_INVALID_BANK_ID) ? out_bank_id : params.bank_id;
 
-    const wwise::AkGameObjectID target_go =
-        (cfg_.cockpit_game_object_id != 0u) ? cfg_.cockpit_game_object_id : kEdmpGameObjectId;
+    const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
 
     if (mode == RoutingMode::Cockpit && api_.SetPosition && target_go == kEdmpGameObjectId) {
         wwise::AkTransform cockpit_speaker{};
@@ -226,6 +284,22 @@ bool EdmpEngine::RestartVoice() {
     if (!initialized_) {
         return false;
     }
+    if (active_mode_ != RoutingMode::Direct) {
+        const std::uint32_t bus_id = ResolveBusIdForMode(active_mode_);
+        if (bus_id != 0u && cfg_.bank_generator_version != 0u &&
+            StartBankRoutedPlaybackLocked(active_mode_, bus_id)) {
+            return true;
+        }
+    }
+    return StartDirectPlaybackLocked();
+}
+
+bool EdmpEngine::RebindAndRestartVoice(wwise::AkGameObjectID listener_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return false;
+    }
+    BindListenerLocked(listener_id, /*force=*/true);
     if (active_mode_ != RoutingMode::Direct) {
         const std::uint32_t bus_id = ResolveBusIdForMode(active_mode_);
         if (bus_id != 0u && cfg_.bank_generator_version != 0u &&

@@ -72,6 +72,12 @@ public:
     static void Uninstall();
     static void LogLine(const std::string& line);
     static bool IsInstalled() noexcept;
+
+    // Active Wwise listener captured from SetDefaultListeners/AddDefaultListener/SetListeners/AddListener.
+    static void RecordCapturedListener(wwise::AkGameObjectID listener_id) noexcept;
+    [[nodiscard]] static wwise::AkGameObjectID CapturedListenerId() noexcept;
+    [[nodiscard]] static bool HasCapturedListener() noexcept;
+    static void ResetCapturedListener() noexcept;
 };
 
 }  // namespace edmp

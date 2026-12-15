@@ -201,6 +201,14 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         const std::uint64_t now_ms = EpochMs();
         g_engine.UpdateClockTick(now_ms);
 
+        // Deferred listener binding: once the game registers its active listener, bind EDMP's gameObj.
+        if (WwiseRecon::HasCapturedListener()) {
+            const wwise::AkGameObjectID captured = WwiseRecon::CapturedListenerId();
+            if (!g_engine.IsListenerBound() || g_engine.BoundListenerId() != captured) {
+                g_engine.BindListener(captured, /*force=*/false);
+            }
+        }
+
         if (now_ms >= last_telemetry_log_ms + 2500u) {
             last_telemetry_log_ms = now_ms;
             const TelemetrySnapshot snap =

@@ -1,4 +1,5 @@
 #include "imgui_overlay.h"
+#include "wwise_recon.h"
 
 #ifdef EDMP_HAS_IMGUI
 #include <imgui.h>
@@ -118,7 +119,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     }
     ui->sameLine();
     if (ui->button("Restart Voice / Re-bind Listener##edmp_restart")) {
-        engine.RestartVoice();
+        engine.RebindAndRestartVoice(WwiseRecon::CapturedListenerId());
     }
 }
 

@@ -86,7 +86,8 @@ wwise::AKRESULT EdmpSourcePluginParam::SetParamsBlock(const void*, wwise::AkUInt
     return wwise::AK_Success;
 }
 
-wwise::AKRESULT EdmpSourcePluginParam::SetParam(wwise::AkUInt16, const void*, wwise::AkUInt32) {
+wwise::AKRESULT EdmpSourcePluginParam::SetParam(wwise::AkPluginParamID, const void*,
+                                                wwise::AkUInt32) {
     return wwise::AK_Success;
 }
 
@@ -130,8 +131,8 @@ wwise::AKRESULT EdmpSourcePlugin::Reset() {
 wwise::AKRESULT EdmpSourcePlugin::GetPluginInfo(wwise::AkPluginInfo& out_rPluginInfo) {
     out_rPluginInfo.eType = wwise::AkPluginTypeSource;
     out_rPluginInfo.bIsInPlace = true;
-    out_rPluginInfo.bCanProcessObjects = false;
-    out_rPluginInfo.bIsAsynchronous = false;
+    out_rPluginInfo.bCanChangeRate = false;
+    out_rPluginInfo.bReserved = false;
     return wwise::AK_Success;
 }
 
@@ -354,6 +355,12 @@ wwise::AkReal32 EdmpSourcePlugin::GetDuration() const {
 wwise::AkReal32 EdmpSourcePlugin::GetEnvelope() const { return 1.0f; }
 
 wwise::AKRESULT EdmpSourcePlugin::StopLooping() { return wwise::AK_Success; }
+
+wwise::AKRESULT EdmpSourcePlugin::Seek(wwise::AkUInt32) { return wwise::AK_Success; }
+
+wwise::AKRESULT EdmpSourcePlugin::TimeSkip(wwise::AkUInt32&) {
+    return wwise::AK_NotImplemented;
+}
 
 wwise::IAkPlugin* CreateEdmpSourcePlugin(wwise::IAkPluginMemAlloc* in_pAllocator) {
     if (!in_pAllocator) {

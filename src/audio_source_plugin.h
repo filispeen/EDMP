@@ -50,14 +50,14 @@ AudioEngineSharedState& GetGlobalAudioState() noexcept;
 
 class EdmpSourcePluginParam final : public wwise::IAkPluginParam {
 public:
+    wwise::AKRESULT SetParam(wwise::AkPluginParamID in_paramID, const void* in_pValue,
+                             wwise::AkUInt32 in_uParamSize) override;
     wwise::IAkPluginParam* Clone(wwise::IAkPluginMemAlloc* in_pAllocator) override;
     wwise::AKRESULT Init(wwise::IAkPluginMemAlloc* in_pAllocator, const void* in_pParamsBlock,
                          wwise::AkUInt32 in_uBlockSize) override;
     wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
     wwise::AKRESULT SetParamsBlock(const void* in_pParamsBlock,
                                    wwise::AkUInt32 in_uBlockSize) override;
-    wwise::AKRESULT SetParam(wwise::AkUInt16 in_paramID, const void* in_pValue,
-                             wwise::AkUInt32 in_uParamSize) override;
 };
 
 // Real-time safe Wwise IAkSourcePlugin implementation.
@@ -69,17 +69,20 @@ public:
 
     explicit EdmpSourcePlugin(AudioEngineSharedState* state = nullptr) noexcept;
 
+    wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
+    wwise::AKRESULT Reset() override;
+    wwise::AKRESULT GetPluginInfo(wwise::AkPluginInfo& out_rPluginInfo) override;
+
     wwise::AKRESULT Init(wwise::IAkPluginMemAlloc* in_pAllocator,
                          wwise::IAkSourcePluginContext* in_pSourceFXContext,
                          wwise::IAkPluginParam* in_pParams,
                          wwise::AkAudioFormat& io_rFormat) override;
-    wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
-    wwise::AKRESULT Reset() override;
-    wwise::AKRESULT GetPluginInfo(wwise::AkPluginInfo& out_rPluginInfo) override;
-    void Execute(wwise::AkAudioBuffer* io_pBuffer) override;
     wwise::AkReal32 GetDuration() const override;
     wwise::AkReal32 GetEnvelope() const override;
     wwise::AKRESULT StopLooping() override;
+    wwise::AKRESULT Seek(wwise::AkUInt32 in_uPosition) override;
+    wwise::AKRESULT TimeSkip(wwise::AkUInt32& io_uFrames) override;
+    void Execute(wwise::AkAudioBuffer* io_pBuffer) override;
 
 private:
     void FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,

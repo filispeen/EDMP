@@ -37,7 +37,7 @@ struct TelemetrySnapshot {
 };
 
 // Coordinates EDMP plugin registration, in-memory SoundBank Bus routing,
-// fail-open fallback to PlaySourcePlugin, and clean shutdown teardown.
+// listener binding, fail-open fallback to PlaySourcePlugin, and clean shutdown teardown.
 class EdmpEngine {
 public:
     static constexpr wwise::AkGameObjectID kEdmpGameObjectId = 0x45444D5000000001ULL;
@@ -55,8 +55,15 @@ public:
     // Automatically fails open to Direct (PlaySourcePlugin) if BKHD/Bus ID is unverified or bank load fails.
     bool SetRoutingMode(RoutingMode mode);
 
-    // Stops and restarts the active voice cleanly (e.g. after listener change or manual UI trigger).
+    // Binds the EDMP game object to an active Wwise listener (idempotent unless force == true).
+    // If listener_id == AK_INVALID_GAME_OBJECT, falls back to ResetListenersToDefault when available.
+    bool BindListener(wwise::AkGameObjectID listener_id, bool force = false);
+
+    // Stops and restarts the active voice cleanly.
     bool RestartVoice();
+
+    // Force-rebinds the listener (explicit or default) and restarts the active voice.
+    bool RebindAndRestartVoice(wwise::AkGameObjectID listener_id = wwise::AK_INVALID_GAME_OBJECT);
 
     // Stops active playback, unloads custom bank, unregisters GameObject, closes SHM.
     void Shutdown();
@@ -77,11 +84,19 @@ public:
     [[nodiscard]] wwise::AkPlayingID ActivePlayingId() const noexcept {
         return playing_id_atomic_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool IsListenerBound() const noexcept {
+        return listener_bound_atomic_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] wwise::AkGameObjectID BoundListenerId() const noexcept {
+        return bound_listener_id_atomic_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] wwise::AkBankID LoadedBankId() const noexcept { return loaded_bank_id_; }
     [[nodiscard]] const IpcAudioReceiver& AudioReceiver() const noexcept { return audio_receiver_; }
 
 private:
+    wwise::AkGameObjectID TargetGameObjectLocked() const noexcept;
     std::uint32_t ResolveBusIdForMode(RoutingMode mode) const noexcept;
+    bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
     bool StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t bus_id);

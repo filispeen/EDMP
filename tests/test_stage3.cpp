@@ -1,8 +1,10 @@
 #include "edmp_engine.h"
 #include "wwise_bank_builder.h"
+#include "wwise_recon.h"
 
 #include "test_check.h"
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
@@ -19,6 +21,10 @@ struct MockWwiseState {
     int stop_playing_calls = 0;
     int register_go_calls = 0;
     int unregister_go_calls = 0;
+    int set_listeners_calls = 0;
+    int reset_listeners_calls = 0;
+    edmp::wwise::AkGameObjectID last_bound_emitter = 0u;
+    edmp::wwise::AkGameObjectID last_bound_listener = edmp::wwise::AK_INVALID_GAME_OBJECT;
     edmp::wwise::AKRESULT next_load_bank_result = edmp::wwise::AK_Success;
     edmp::wwise::AkPlayingID next_playing_id = 100u;
 };
@@ -83,6 +89,22 @@ edmp::wwise::AKRESULT MockUnregisterGameObj(edmp::wwise::AkGameObjectID) {
     return edmp::wwise::AK_Success;
 }
 
+edmp::wwise::AKRESULT MockSetListeners(edmp::wwise::AkGameObjectID emitter,
+                                       const edmp::wwise::AkGameObjectID* listeners,
+                                       edmp::wwise::AkUInt32 count) {
+    ++g_mock.set_listeners_calls;
+    g_mock.last_bound_emitter = emitter;
+    g_mock.last_bound_listener =
+        (listeners && count > 0u) ? listeners[0] : edmp::wwise::AK_INVALID_GAME_OBJECT;
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockResetListenersToDefault(edmp::wwise::AkGameObjectID emitter) {
+    ++g_mock.reset_listeners_calls;
+    g_mock.last_bound_emitter = emitter;
+    return edmp::wwise::AK_Success;
+}
+
 edmp::WwiseApi MakeMockApi() {
     edmp::WwiseApi api{};
     api.RegisterPlugin = &MockRegisterPlugin;
@@ -94,7 +116,46 @@ edmp::WwiseApi MakeMockApi() {
     api.StopPlayingID = &MockStopPlayingID;
     api.RegisterGameObjAnsi = &MockRegisterGameObj;
     api.UnregisterGameObj = &MockUnregisterGameObj;
+    api.SetListeners = &MockSetListeners;
+    api.ResetListenersToDefault = &MockResetListenersToDefault;
     return api;
+}
+
+void TestWwiseAbiFormatAndPluginInfo() {
+    // Verify Wwise 2019.2-2021.1 AkAudioFormat bitfield layout (uBlockAlign = 10 bits, AK_NONINTERLEAVED = 1)
+    edmp::wwise::AkAudioFormat fmt{};
+    edmp::wwise::AkChannelConfig stereo{};
+    stereo.SetStandard(edmp::wwise::AK_SPEAKER_SETUP_STEREO);
+    fmt.SetAll(48000u, stereo, 32u, 4u, edmp::wwise::AK_FLOAT, edmp::wwise::AK_NONINTERLEAVED);
+
+    std::uint32_t raw_flags = 0u;
+    std::memcpy(&raw_flags, reinterpret_cast<const std::uint8_t*>(&fmt) + 8, sizeof(raw_flags));
+    EDMP_CHECK((raw_flags & 0x3Fu) == 32u);                // uBitsPerSample (bits 0..5)
+    EDMP_CHECK(((raw_flags >> 6u) & 0x3FFu) == 4u);        // uBlockAlign (bits 6..15)
+    EDMP_CHECK(((raw_flags >> 16u) & 0x3u) == 1u);         // uTypeID == AK_FLOAT (bits 16..17)
+    EDMP_CHECK(((raw_flags >> 18u) & 0x1u) == 1u);         // uInterleaveID == AK_NONINTERLEAVED (bit 18)
+
+    // Verify IAkSourcePlugin / IAkPluginParam polymorphic dispatch matches updated Wwise vtables
+    edmp::AudioEngineSharedState state{};
+    edmp::EdmpSourcePlugin plugin(&state);
+    edmp::wwise::IAkPlugin* base = &plugin;
+    edmp::wwise::AkPluginInfo info{};
+    EDMP_CHECK(base->GetPluginInfo(info) == edmp::wwise::AK_Success);
+    EDMP_CHECK(info.eType == edmp::wwise::AkPluginTypeSource);
+    EDMP_CHECK(info.bIsInPlace);
+    EDMP_CHECK(!info.bCanChangeRate);
+    EDMP_CHECK(!info.bReserved);
+    EDMP_CHECK(!base->SupportMediaRelocation());
+    EDMP_CHECK(base->RelocateMedia(nullptr, nullptr) == edmp::wwise::AK_NotImplemented);
+
+    edmp::wwise::IAkSourcePlugin* src = &plugin;
+    edmp::wwise::AkUInt32 skip_frames = 1024u;
+    EDMP_CHECK(src->Seek(0u) == edmp::wwise::AK_Success);
+    EDMP_CHECK(src->TimeSkip(skip_frames) == edmp::wwise::AK_NotImplemented);
+
+    edmp::EdmpSourcePluginParam param{};
+    edmp::wwise::IAkRTPCSubscriber* rtpc = &param;
+    EDMP_CHECK(rtpc->SetParam(0u, nullptr, 0u) == edmp::wwise::AK_Success);
 }
 
 void TestFnv1MatchesPythonScript() {
@@ -131,6 +192,7 @@ void TestSoundBankBuilder() {
 
 void TestEngineRoutingAndFailOpen() {
     g_mock = MockWwiseState{};
+    edmp::WwiseRecon::ResetCapturedListener();
     const auto api = MakeMockApi();
 
     // Case 1: Bank load fails with AK_WrongBankVersion -> automatic fail-open to Direct
@@ -148,29 +210,54 @@ void TestEngineRoutingAndFailOpen() {
     EDMP_CHECK(g_mock.load_bank_calls == 1);
     EDMP_CHECK(g_mock.play_source_calls == 1);
     EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Direct);
+    EDMP_CHECK(!engine.IsListenerBound());
+
+    // Deferred listener binding: first bind succeeds, second with same listener is idempotent
+    constexpr edmp::wwise::AkGameObjectID kListenerA = 0x1001ULL;
+    EDMP_CHECK(engine.BindListener(kListenerA, /*force=*/false));
+    EDMP_CHECK(engine.IsListenerBound());
+    EDMP_CHECK(engine.BoundListenerId() == kListenerA);
+    EDMP_CHECK(g_mock.set_listeners_calls == 1);
+    EDMP_CHECK(g_mock.last_bound_emitter == edmp::EdmpEngine::kEdmpGameObjectId);
+    EDMP_CHECK(g_mock.last_bound_listener == kListenerA);
+
+    EDMP_CHECK(engine.BindListener(kListenerA, /*force=*/false));
+    EDMP_CHECK(g_mock.set_listeners_calls == 1);  // idempotent
+
+    // RebindAndRestartVoice forces re-bind and restarts active voice cleanly
+    EDMP_CHECK(engine.RebindAndRestartVoice(kListenerA));
+    EDMP_CHECK(g_mock.set_listeners_calls == 2);
+    EDMP_CHECK(g_mock.stop_source_calls == 1);
+    EDMP_CHECK(g_mock.play_source_calls == 2);
+
+    // Fallback to ResetListenersToDefault when no explicit listener ID is known
+    EDMP_CHECK(engine.BindListener(edmp::wwise::AK_INVALID_GAME_OBJECT, /*force=*/true));
+    EDMP_CHECK(g_mock.reset_listeners_calls == 1);
 
     // Case 2: Bank load succeeds -> routes to Music bus via LoadBankMemoryCopy + PostEvent
     g_mock.next_load_bank_result = edmp::wwise::AK_Success;
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
     EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Music);
-    EDMP_CHECK(g_mock.stop_source_calls == 1);
+    EDMP_CHECK(g_mock.stop_source_calls == 2);
     EDMP_CHECK(g_mock.post_event_calls == 1);
     EDMP_CHECK(engine.LoadedBankId() == 0xCAFEBABEu);
 
-    // Clean teardown stops PlayingID, unloads bank, unregisters GameObject
+    // Clean teardown stops PlayingID, unloads bank, unregisters GameObject, resets listener state
     engine.Shutdown();
     EDMP_CHECK(g_mock.stop_playing_calls == 1);
     EDMP_CHECK(g_mock.unload_bank_calls == 1);
     EDMP_CHECK(g_mock.unregister_go_calls == 1);
     EDMP_CHECK(!engine.IsInitialized());
+    EDMP_CHECK(!engine.IsListenerBound());
 }
 
 }  // namespace
 
 int main() {
+    TestWwiseAbiFormatAndPluginInfo();
     TestFnv1MatchesPythonScript();
     TestSoundBankBuilder();
     TestEngineRoutingAndFailOpen();
-    std::cout << "[PASS] Stage 3 tests (FNV-1-32, BKHD+HIRC builder, EdmpEngine routing & fail-open)\n";
+    std::cout << "[PASS] Stage 3 tests (Wwise ABI layout, FNV-1-32, BKHD+HIRC builder, listener binding, EdmpEngine routing & fail-open)\n";
     return 0;
 }

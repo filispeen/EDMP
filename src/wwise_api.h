@@ -57,9 +57,16 @@ struct WwiseApi {
     using FnStopPlayingID = void (*)(wwise::AkPlayingID, wwise::AkTimeMs,
                                      wwise::AkCurveInterpolation);
 
-    // Game objects, spatialization & bus routing
+    // Game objects, listeners, spatialization & bus routing
     using FnRegisterGameObjAnsi = wwise::AKRESULT (*)(wwise::AkGameObjectID, const char*);
     using FnUnregisterGameObj = wwise::AKRESULT (*)(wwise::AkGameObjectID);
+    using FnSetDefaultListeners = wwise::AKRESULT (*)(const wwise::AkGameObjectID*,
+                                                      wwise::AkUInt32);
+    using FnAddDefaultListener = wwise::AKRESULT (*)(wwise::AkGameObjectID);
+    using FnSetListeners = wwise::AKRESULT (*)(wwise::AkGameObjectID,
+                                               const wwise::AkGameObjectID*, wwise::AkUInt32);
+    using FnAddListener = wwise::AKRESULT (*)(wwise::AkGameObjectID, wwise::AkGameObjectID);
+    using FnResetListenersToDefault = wwise::AKRESULT (*)(wwise::AkGameObjectID);
     using FnSetPosition = wwise::AKRESULT (*)(wwise::AkGameObjectID, const wwise::AkTransform&);
     using FnSetGameObjectAuxSendValues = wwise::AKRESULT (*)(wwise::AkGameObjectID,
                                                              wwise::AkAuxSendValue*,
@@ -98,6 +105,11 @@ struct WwiseApi {
     FnStopPlayingID StopPlayingID = nullptr;
     FnRegisterGameObjAnsi RegisterGameObjAnsi = nullptr;
     FnUnregisterGameObj UnregisterGameObj = nullptr;
+    FnSetDefaultListeners SetDefaultListeners = nullptr;
+    FnAddDefaultListener AddDefaultListener = nullptr;
+    FnSetListeners SetListeners = nullptr;
+    FnAddListener AddListener = nullptr;
+    FnResetListenersToDefault ResetListenersToDefault = nullptr;
     FnSetPosition SetPosition = nullptr;
     FnSetGameObjectAuxSendValues SetGameObjectAuxSendValues = nullptr;
     FnSetBusEffectByAnsi SetBusEffectByAnsi = nullptr;

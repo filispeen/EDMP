@@ -69,6 +69,7 @@ std::ofstream g_log_stream;
 ReconDeduplicator g_dedup(1000);
 std::atomic<bool> g_installed{false};
 std::uint64_t g_start_ms = 0;
+std::atomic<wwise::AkGameObjectID> g_captured_listener_id{wwise::AK_INVALID_GAME_OBJECT};
 
 std::uint64_t NowMs() noexcept {
     using namespace std::chrono;
@@ -99,6 +100,10 @@ enum ReconKind : std::uint8_t {
     kSetAuxSends = 9,
     kLoadBankCopy = 10,
     kLoadBankView = 11,
+    kSetDefaultListeners = 12,
+    kAddDefaultListener = 13,
+    kSetListeners = 14,
+    kAddListener = 15,
 };
 
 WwiseApi::FnPostEventById g_orig_post_event_id = nullptr;
@@ -112,6 +117,10 @@ WwiseApi::FnSetSwitchByAnsi g_orig_set_switch_ansi = nullptr;
 WwiseApi::FnSetGameObjectAuxSendValues g_orig_set_aux_sends = nullptr;
 WwiseApi::FnLoadBankMemoryCopy g_orig_load_bank_copy = nullptr;
 WwiseApi::FnLoadBankMemoryView g_orig_load_bank_view = nullptr;
+WwiseApi::FnSetDefaultListeners g_orig_set_default_listeners = nullptr;
+WwiseApi::FnAddDefaultListener g_orig_add_default_listener = nullptr;
+WwiseApi::FnSetListeners g_orig_set_listeners = nullptr;
+WwiseApi::FnAddListener g_orig_add_listener = nullptr;
 
 std::vector<void*> g_hooked_targets;
 
@@ -288,6 +297,79 @@ wwise::AKRESULT Hook_LoadBankMemoryView(const void* data, wwise::AkUInt32 size,
     return res;
 }
 
+wwise::AKRESULT Hook_SetDefaultListeners(const wwise::AkGameObjectID* listenerIds,
+                                         wwise::AkUInt32 count) {
+    const auto res = g_orig_set_default_listeners(listenerIds, count);
+    if (res == wwise::AK_Success && listenerIds && count > 0u) {
+        WwiseRecon::RecordCapturedListener(listenerIds[0]);
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const wwise::AkGameObjectID first =
+        (listenerIds && count > 0u) ? listenerIds[0] : wwise::AK_INVALID_GAME_OBJECT;
+    const auto d = g_dedup.Check({kSetDefaultListeners, count, 0u, first}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetDefaultListeners count=" << count << " first=0x" << std::hex << first
+            << " -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_AddDefaultListener(wwise::AkGameObjectID listenerId) {
+    const auto res = g_orig_add_default_listener(listenerId);
+    if (res == wwise::AK_Success) {
+        WwiseRecon::RecordCapturedListener(listenerId);
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kAddDefaultListener, 0u, 0u, listenerId}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "AddDefaultListener listener=0x" << std::hex << listenerId
+            << " -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetListeners(wwise::AkGameObjectID emitterId,
+                                  const wwise::AkGameObjectID* listenerIds,
+                                  wwise::AkUInt32 count) {
+    const auto res = g_orig_set_listeners(emitterId, listenerIds, count);
+    if (res == wwise::AK_Success && listenerIds && count > 0u) {
+        WwiseRecon::RecordCapturedListener(listenerIds[0]);
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const wwise::AkGameObjectID first =
+        (listenerIds && count > 0u) ? listenerIds[0] : wwise::AK_INVALID_GAME_OBJECT;
+    const auto d = g_dedup.Check({kSetListeners, count, 0u, first}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetListeners emitter=0x" << std::hex << emitterId << " count=" << std::dec << count
+            << " first=0x" << std::hex << first << " -> AKRESULT=" << std::dec
+            << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
+                                 wwise::AkGameObjectID listenerId) {
+    const auto res = g_orig_add_listener(emitterId, listenerId);
+    if (res == wwise::AK_Success) {
+        WwiseRecon::RecordCapturedListener(listenerId);
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kAddListener, 0u, 0u, listenerId}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "AddListener emitter=0x" << std::hex << emitterId << " listener=0x" << listenerId
+            << " -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
 template <typename Fn>
 void TryHook(Fn target, Fn detour, Fn* original, const char* label) {
     if (!target) {
@@ -345,6 +427,12 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
                 "LoadBankMemoryCopy");
         TryHook(api.LoadBankMemoryView, &Hook_LoadBankMemoryView, &g_orig_load_bank_view,
                 "LoadBankMemoryView");
+        TryHook(api.SetDefaultListeners, &Hook_SetDefaultListeners, &g_orig_set_default_listeners,
+                "SetDefaultListeners");
+        TryHook(api.AddDefaultListener, &Hook_AddDefaultListener, &g_orig_add_default_listener,
+                "AddDefaultListener");
+        TryHook(api.SetListeners, &Hook_SetListeners, &g_orig_set_listeners, "SetListeners");
+        TryHook(api.AddListener, &Hook_AddListener, &g_orig_add_listener, "AddListener");
     }
 #else
     (void)api;
@@ -375,6 +463,7 @@ void WwiseRecon::Uninstall() {
         g_log_stream.close();
     }
     g_dedup.Clear();
+    g_captured_listener_id.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
 }
 
 void WwiseRecon::LogLine(const std::string& line) {
@@ -383,5 +472,23 @@ void WwiseRecon::LogLine(const std::string& line) {
 }
 
 bool WwiseRecon::IsInstalled() noexcept { return g_installed.load(std::memory_order_acquire); }
+
+void WwiseRecon::RecordCapturedListener(wwise::AkGameObjectID listener_id) noexcept {
+    if (listener_id != wwise::AK_INVALID_GAME_OBJECT) {
+        g_captured_listener_id.store(listener_id, std::memory_order_release);
+    }
+}
+
+wwise::AkGameObjectID WwiseRecon::CapturedListenerId() noexcept {
+    return g_captured_listener_id.load(std::memory_order_acquire);
+}
+
+bool WwiseRecon::HasCapturedListener() noexcept {
+    return g_captured_listener_id.load(std::memory_order_acquire) != wwise::AK_INVALID_GAME_OBJECT;
+}
+
+void WwiseRecon::ResetCapturedListener() noexcept {
+    g_captured_listener_id.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+}
 
 }  // namespace edmp

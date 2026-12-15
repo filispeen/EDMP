@@ -7,9 +7,8 @@ namespace edmp::wwise {
 
 // ============================================================================
 // Audiokinetic Wwise ABI Shims (2019.2.x - 2021.1.x family, Windows x64)
-// Matches the PE Export Table of EliteDangerous64.exe (4.5.0.0 / 337337).
-// Any struct layout marked [CERTIFY IN PHASE 1] must be verified against live
-// runtime telemetry or Ghidra before relying on it for live injection.
+// Matches the PE Export Table of EliteDangerous64.exe (4.5.0.0 / 337337) and
+// Wwise SDK AkCommonDefs.h / IAkPlugin.h / IAkRTPCSubscriber.h.
 // ============================================================================
 
 using AkUInt8 = std::uint8_t;
@@ -32,6 +31,7 @@ using AkSwitchGroupID = AkUInt32;
 using AkSwitchStateID = AkUInt32;
 using AkAuxBusID = AkUInt32;
 using AkPluginID = AkUInt32;
+using AkPluginParamID = AkUInt16;
 using AkChannelMask = AkUInt32;
 using AkTimeMs = AkInt32;
 using AkRtpcValue = AkReal32;
@@ -164,14 +164,17 @@ struct AkChannelConfig {
 };
 static_assert(sizeof(AkChannelConfig) == 4, "AkChannelConfig must be 4 bytes");
 
+// Matches Wwise SDK AkCommonDefs.h
+inline constexpr AkUInt32 AK_INT = 0;
 inline constexpr AkUInt32 AK_FLOAT = 1;
-inline constexpr AkUInt32 AK_NONINTERLEAVED = 0;
+inline constexpr AkUInt32 AK_INTERLEAVED = 0;
+inline constexpr AkUInt32 AK_NONINTERLEAVED = 1;
 
 struct AkAudioFormat {
     AkUInt32 uSampleRate = 48000;
     AkChannelConfig channelConfig{};
     AkUInt32 uBitsPerSample : 6;
-    AkUInt32 uBlockAlign : 5;
+    AkUInt32 uBlockAlign : 10;
     AkUInt32 uTypeID : 2;
     AkUInt32 uInterleaveID : 1;
 
@@ -188,14 +191,16 @@ struct AkAudioFormat {
         uSampleRate = sampleRate;
         channelConfig = cfg;
         uBitsPerSample = bitsPerSample & 0x3Fu;
-        uBlockAlign = blockAlign & 0x1Fu;
+        uBlockAlign = blockAlign & 0x3FFu;
         uTypeID = typeID & 0x3u;
         uInterleaveID = interleaveID & 0x1u;
     }
 };
+static_assert(offsetof(AkAudioFormat, uSampleRate) == 0, "AkAudioFormat::uSampleRate offset");
+static_assert(offsetof(AkAudioFormat, channelConfig) == 4, "AkAudioFormat::channelConfig offset");
 static_assert(sizeof(AkAudioFormat) == 12, "AkAudioFormat must be 12 bytes");
 
-// [CERTIFY IN PHASE 1/2] Wwise 2019.2 - 2021.1 x64 AkAudioBuffer layout
+// Wwise 2019.2 - 2021.1 x64 AkAudioBuffer layout (AkCommonDefs.h)
 struct AkAudioBuffer {
     void* pData = nullptr;
     AkChannelConfig channelConfig{};
@@ -231,25 +236,37 @@ struct AkVector {
     AkReal32 Y = 0.0f;
     AkReal32 Z = 0.0f;
 };
+static_assert(sizeof(AkVector) == 12, "AkVector must be 12 bytes");
 
 struct AkTransform {
     AkVector position{};
     AkVector orientationFront{0.0f, 0.0f, 1.0f};
     AkVector orientationTop{0.0f, 1.0f, 0.0f};
 };
+static_assert(sizeof(AkTransform) == 36, "AkTransform must be 36 bytes");
 
 struct AkAuxSendValue {
     AkGameObjectID listenerID = AK_INVALID_GAME_OBJECT;
     AkAuxBusID auxBusID = AK_INVALID_UNIQUE_ID;
     AkReal32 fControlValue = 1.0f;
 };
+static_assert(offsetof(AkAuxSendValue, listenerID) == 0, "AkAuxSendValue::listenerID offset");
+static_assert(offsetof(AkAuxSendValue, auxBusID) == 8, "AkAuxSendValue::auxBusID offset");
+static_assert(offsetof(AkAuxSendValue, fControlValue) == 12, "AkAuxSendValue::fControlValue offset");
+static_assert(sizeof(AkAuxSendValue) == 16, "AkAuxSendValue must be 16 bytes on x64");
 
+// Wwise 2019.2 - 2021.1 AkPluginInfo layout (IAkPlugin.h)
 struct AkPluginInfo {
     AkPluginType eType = AkPluginTypeNone;
-    bool bIsInPlace = false;
-    bool bCanProcessObjects = false;
-    bool bIsAsynchronous = false;
+    bool bIsInPlace = true;
+    bool bCanChangeRate = false;
+    bool bReserved = false;
 };
+static_assert(offsetof(AkPluginInfo, eType) == 0, "AkPluginInfo::eType offset");
+static_assert(offsetof(AkPluginInfo, bIsInPlace) == 4, "AkPluginInfo::bIsInPlace offset");
+static_assert(offsetof(AkPluginInfo, bCanChangeRate) == 5, "AkPluginInfo::bCanChangeRate offset");
+static_assert(offsetof(AkPluginInfo, bReserved) == 6, "AkPluginInfo::bReserved offset");
+static_assert(sizeof(AkPluginInfo) == 8, "AkPluginInfo must be 8 bytes");
 
 // Forward declarations for opaque Wwise callback/context types
 struct AkCallbackInfo;
@@ -273,44 +290,58 @@ public:
                                  AkUInt32 in_uLine) = 0;
 };
 
-class IAkPluginParam {
+// Wwise IAkRTPCSubscriber (IAkRTPCSubscriber.h): puts SetParam at vtable slot 1 before IAkPluginParam methods.
+class IAkRTPCSubscriber {
 public:
-    virtual ~IAkPluginParam() = default;
+    virtual ~IAkRTPCSubscriber() = default;
+    virtual AKRESULT SetParam(AkPluginParamID in_paramID, const void* in_pParam,
+                              AkUInt32 in_uParamSize) = 0;
+};
+
+// Wwise IAkPluginParam (IAkPlugin.h) vtable order:
+//   [0] ~IAkPluginParam, [1] SetParam (from IAkRTPCSubscriber),
+//   [2] Clone, [3] Init, [4] Term, [5] SetParamsBlock
+class IAkPluginParam : public IAkRTPCSubscriber {
+public:
+    ~IAkPluginParam() override = default;
     virtual IAkPluginParam* Clone(IAkPluginMemAlloc* in_pAllocator) = 0;
     virtual AKRESULT Init(IAkPluginMemAlloc* in_pAllocator, const void* in_pParamsBlock,
                           AkUInt32 in_uBlockSize) = 0;
     virtual AKRESULT Term(IAkPluginMemAlloc* in_pAllocator) = 0;
     virtual AKRESULT SetParamsBlock(const void* in_pParamsBlock, AkUInt32 in_uBlockSize) = 0;
-    virtual AKRESULT SetParam(AkUInt16 in_paramID, const void* in_pValue,
-                              AkUInt32 in_uParamSize) = 0;
 };
 
-// [CERTIFY IN PHASE 1/2] Wwise 2019.2 - 2021.1 IAkPlugin / IAkSourcePlugin vtable order
+// Wwise 2019.2 - 2021.1 IAkPlugin (IAkPlugin.h) vtable order:
+//   [0] ~IAkPlugin, [1] Term, [2] Reset, [3] GetPluginInfo,
+//   [4] SupportMediaRelocation, [5] RelocateMedia
 class IAkPlugin {
 public:
     virtual ~IAkPlugin() = default;
     virtual AKRESULT Term(IAkPluginMemAlloc* in_pAllocator) = 0;
     virtual AKRESULT Reset() = 0;
     virtual AKRESULT GetPluginInfo(AkPluginInfo& out_rPluginInfo) = 0;
-    virtual AKRESULT TimeSkip(AkUInt32 in_uFrames) {
-        (void)in_uFrames;
-        return AK_DataReady;
+    virtual bool SupportMediaRelocation() const { return false; }
+    virtual AKRESULT RelocateMedia(AkUInt8* /*in_pNewMedia*/, AkUInt8* /*in_pOldMedia*/) {
+        return AK_NotImplemented;
     }
 };
 
+// Wwise 2019.2 - 2021.1 IAkSourcePlugin (IAkPlugin.h) vtable order:
+//   [0..5] IAkPlugin,
+//   [6] Init, [7] GetDuration, [8] GetEnvelope, [9] StopLooping,
+//   [10] Seek, [11] TimeSkip(AkUInt32&), [12] Execute(AkAudioBuffer*)
 class IAkSourcePlugin : public IAkPlugin {
 public:
+    ~IAkSourcePlugin() override = default;
     virtual AKRESULT Init(IAkPluginMemAlloc* in_pAllocator,
                           IAkSourcePluginContext* in_pSourceFXContext, IAkPluginParam* in_pParams,
                           AkAudioFormat& io_rFormat) = 0;
-    virtual void Execute(AkAudioBuffer* io_pBuffer) = 0;
     virtual AkReal32 GetDuration() const = 0;
     virtual AkReal32 GetEnvelope() const { return 1.0f; }
     virtual AKRESULT StopLooping() { return AK_Success; }
-    virtual AKRESULT Seek(AkUInt32 in_uPosition) {
-        (void)in_uPosition;
-        return AK_NotImplemented;
-    }
+    virtual AKRESULT Seek(AkUInt32 /*in_uPosition*/) { return AK_Success; }
+    virtual AKRESULT TimeSkip(AkUInt32& /*io_uFrames*/) { return AK_NotImplemented; }
+    virtual void Execute(AkAudioBuffer* io_pBuffer) = 0;
 };
 
 // Plugin factory callback signatures for AK::SoundEngine::RegisterPlugin
