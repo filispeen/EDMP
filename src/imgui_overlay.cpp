@@ -47,6 +47,15 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     ui->text(line);
 
     std::snprintf(line, sizeof(line),
+                  "Wwise Plugin: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu",
+                  static_cast<unsigned long long>(snap.create_plugin_calls),
+                  static_cast<unsigned long long>(snap.create_param_calls),
+                  static_cast<unsigned long long>(snap.param_init_calls),
+                  static_cast<unsigned long long>(snap.get_plugin_info_calls),
+                  static_cast<unsigned long long>(snap.term_calls));
+    ui->text(line);
+
+    std::snprintf(line, sizeof(line),
                   "Wwise RT: init=%llu exec=%llu frames=%llu underruns=%llu peak=%.3f",
                   static_cast<unsigned long long>(snap.init_calls),
                   static_cast<unsigned long long>(snap.execute_calls),

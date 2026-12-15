@@ -32,6 +32,11 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     shared.muted.store(false, std::memory_order_release);
     shared.debug_test_tone.store(cfg.debug_test_tone, std::memory_order_release);
     shared.disconnect_timeout_ms.store(cfg.disconnect_timeout_ms, std::memory_order_release);
+    shared.create_plugin_calls.store(0u, std::memory_order_relaxed);
+    shared.create_param_calls.store(0u, std::memory_order_relaxed);
+    shared.param_init_calls.store(0u, std::memory_order_relaxed);
+    shared.get_plugin_info_calls.store(0u, std::memory_order_relaxed);
+    shared.term_calls.store(0u, std::memory_order_relaxed);
     shared.init_calls.store(0u, std::memory_order_relaxed);
     shared.execute_calls.store(0u, std::memory_order_relaxed);
     shared.frames_read.store(0u, std::memory_order_relaxed);
@@ -428,6 +433,11 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
 
     const auto& shared = GetGlobalAudioState();
     snap.debug_tone_enabled = shared.debug_test_tone.load(std::memory_order_relaxed);
+    snap.create_plugin_calls = shared.create_plugin_calls.load(std::memory_order_relaxed);
+    snap.create_param_calls = shared.create_param_calls.load(std::memory_order_relaxed);
+    snap.param_init_calls = shared.param_init_calls.load(std::memory_order_relaxed);
+    snap.get_plugin_info_calls = shared.get_plugin_info_calls.load(std::memory_order_relaxed);
+    snap.term_calls = shared.term_calls.load(std::memory_order_relaxed);
     snap.init_calls = shared.init_calls.load(std::memory_order_relaxed);
     snap.execute_calls = shared.execute_calls.load(std::memory_order_relaxed);
     snap.frames_read = shared.frames_read.load(std::memory_order_relaxed);

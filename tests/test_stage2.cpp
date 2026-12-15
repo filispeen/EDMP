@@ -5,6 +5,7 @@
 #include "test_check.h"
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -224,11 +225,57 @@ void TestSourcePluginFadeOutTelemetryAndTestTone() {
 
 }  // namespace
 
+void TestFactoryAndLifecycleCounters() {
+    class SimpleAlloc final : public edmp::wwise::IAkPluginMemAlloc {
+    public:
+        void* Malloc(std::size_t sz, const char*, edmp::wwise::AkUInt32) override {
+            return std::malloc(sz);
+        }
+        void Free(void* p) override { std::free(p); }
+        void* Malign(std::size_t sz, std::size_t, const char*, edmp::wwise::AkUInt32) override {
+            return std::malloc(sz);
+        }
+        void* Realloc(void* p, std::size_t sz, const char*, edmp::wwise::AkUInt32) override {
+            return std::realloc(p, sz);
+        }
+        void* ReallocAligned(void* p, std::size_t sz, std::size_t, const char*,
+                             edmp::wwise::AkUInt32) override {
+            return std::realloc(p, sz);
+        }
+    };
+
+    auto& shared = edmp::GetGlobalAudioState();
+    shared.create_plugin_calls.store(0u, std::memory_order_relaxed);
+    shared.create_param_calls.store(0u, std::memory_order_relaxed);
+    shared.param_init_calls.store(0u, std::memory_order_relaxed);
+    shared.get_plugin_info_calls.store(0u, std::memory_order_relaxed);
+    shared.term_calls.store(0u, std::memory_order_relaxed);
+
+    SimpleAlloc alloc;
+    auto* param = edmp::CreateEdmpSourcePluginParam(&alloc);
+    EDMP_CHECK(param != nullptr);
+    EDMP_CHECK(shared.create_param_calls.load() == 1u);
+    EDMP_CHECK(param->Init(&alloc, nullptr, 0u) == edmp::wwise::AK_Success);
+    EDMP_CHECK(shared.param_init_calls.load() == 1u);
+    EDMP_CHECK(param->Term(&alloc) == edmp::wwise::AK_Success);
+
+    auto* plugin = edmp::CreateEdmpSourcePlugin(&alloc);
+    EDMP_CHECK(plugin != nullptr);
+    EDMP_CHECK(shared.create_plugin_calls.load() == 1u);
+    edmp::wwise::AkPluginInfo info{};
+    EDMP_CHECK(plugin->GetPluginInfo(info) == edmp::wwise::AK_Success);
+    EDMP_CHECK(info.eType == edmp::wwise::AkPluginTypeSource);
+    EDMP_CHECK(shared.get_plugin_info_calls.load() == 1u);
+    EDMP_CHECK(plugin->Term(&alloc) == edmp::wwise::AK_Success);
+    EDMP_CHECK(shared.term_calls.load() == 1u);
+}
+
 int main() {
     TestRingWrapAroundAndCapacity();
     TestSpscMultithreadedStress();
     TestResampler44100To48000();
     TestSourcePluginFadeOutTelemetryAndTestTone();
+    TestFactoryAndLifecycleCounters();
     std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, RT fade-out, telemetry, 440Hz tone)\n";
     return 0;
 }

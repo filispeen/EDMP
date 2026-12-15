@@ -200,6 +200,12 @@ int main() {
     TestIniParser();
     TestExportsAgainstBaseline();
     TestReconDeduplicator();
+    {
+        const std::uint8_t sample_code[4] = {0x48, 0x89, 0x5C, 0x0A};
+        EDMP_CHECK(edmp::FormatCodeBytesHex(sample_code, sizeof(sample_code)) == "48 89 5c 0a");
+        EDMP_CHECK(edmp::FormatCodeBytesHex(nullptr, 4u).empty());
+        EDMP_CHECK(edmp::FormatCodeBytesHex(sample_code, 0u).empty());
+    }
     TestBkhdParser();
     std::cout << "[PASS] Stage 1 tests (edmp.ini, Wwise baseline exports, ReconDeduplicator, BKHD)\n";
     return 0;

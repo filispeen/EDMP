@@ -353,6 +353,16 @@ using AkCallbackFunc = void (*)(AkCallbackType in_eType, AkCallbackInfo* in_pCal
 using AkGlobalCallbackFunc = void (*)(IAkGlobalPluginContext* in_pContext,
                                       AkGlobalCallbackLocation in_eLocation, void* in_pCookie);
 
+using AkMonitorErrorCode = AkInt32;
+using AkMonitorErrorLevel = AkUInt32;
+inline constexpr AkMonitorErrorLevel AK_MonitorErrorLevel_Message = (1u << 0);
+inline constexpr AkMonitorErrorLevel AK_MonitorErrorLevel_Error = (1u << 1);
+inline constexpr AkMonitorErrorLevel AK_MonitorErrorLevel_All =
+    AK_MonitorErrorLevel_Message | AK_MonitorErrorLevel_Error;
+using AkLocalOutputFunc = void (*)(AkMonitorErrorCode in_eErrorCode, const AkOSChar* in_pszError,
+                                   AkMonitorErrorLevel in_eErrorLevel, AkPlayingID in_playingID,
+                                   AkGameObjectID in_gameObjID);
+
 // EDMP custom Wwise plugin identifiers (Company ID 64..255 reserved for custom plugins)
 inline constexpr AkUInt32 EDMP_WWISE_COMPANY_ID = 247;
 inline constexpr AkUInt32 EDMP_WWISE_PLUGIN_ID = 1;

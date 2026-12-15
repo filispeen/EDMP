@@ -71,6 +71,7 @@ wwise::IAkPluginParam* EdmpSourcePluginParam::Clone(wwise::IAkPluginMemAlloc* in
 
 wwise::AKRESULT EdmpSourcePluginParam::Init(wwise::IAkPluginMemAlloc*, const void*,
                                             wwise::AkUInt32) {
+    g_shared_audio_state.param_init_calls.fetch_add(1u, std::memory_order_relaxed);
     return wwise::AK_Success;
 }
 
@@ -112,6 +113,9 @@ wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSour
 }
 
 wwise::AKRESULT EdmpSourcePlugin::Term(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    if (state_) {
+        state_->term_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
     if (in_pAllocator) {
         this->~EdmpSourcePlugin();
         in_pAllocator->Free(this);
@@ -129,6 +133,9 @@ wwise::AKRESULT EdmpSourcePlugin::Reset() {
 }
 
 wwise::AKRESULT EdmpSourcePlugin::GetPluginInfo(wwise::AkPluginInfo& out_rPluginInfo) {
+    if (state_) {
+        state_->get_plugin_info_calls.fetch_add(1u, std::memory_order_relaxed);
+    }
     out_rPluginInfo.eType = wwise::AkPluginTypeSource;
     out_rPluginInfo.bIsInPlace = true;
     out_rPluginInfo.bCanChangeRate = false;
@@ -363,6 +370,7 @@ wwise::AKRESULT EdmpSourcePlugin::TimeSkip(wwise::AkUInt32&) {
 }
 
 wwise::IAkPlugin* CreateEdmpSourcePlugin(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    g_shared_audio_state.create_plugin_calls.fetch_add(1u, std::memory_order_relaxed);
     if (!in_pAllocator) {
         return nullptr;
     }
@@ -371,6 +379,7 @@ wwise::IAkPlugin* CreateEdmpSourcePlugin(wwise::IAkPluginMemAlloc* in_pAllocator
 }
 
 wwise::IAkPluginParam* CreateEdmpSourcePluginParam(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    g_shared_audio_state.create_param_calls.fetch_add(1u, std::memory_order_relaxed);
     if (!in_pAllocator) {
         return nullptr;
     }

@@ -98,6 +98,22 @@ const std::vector<ExportBinding>& GetBindings() {
           "?RegisterGlobalCallback@SoundEngine@AK@@YA?AW4AKRESULT@@P6AXPEAVIAkGlobalPluginContext@2@W4AkGlobalCallbackLocation@@PEAX@ZK2W4AkPluginType@@KK@Z",
           false},
          &AssignMember<WwiseApi::FnRegisterGlobalCallback, &WwiseApi::RegisterGlobalCallback>},
+        {{"Monitor::SetLocalOutput",
+          "?SetLocalOutput@Monitor@AK@@YA?AW4AKRESULT@@KP6AXW4ErrorCode@12@PEB_WW4ErrorLevel@12@K_K@Z@Z",
+          false},
+         &AssignMember<WwiseApi::FnMonitorSetLocalOutput, &WwiseApi::MonitorSetLocalOutput>},
+        {{"Monitor::PostCode",
+          "?PostCode@Monitor@AK@@YA?AW4AKRESULT@@W4ErrorCode@12@W4ErrorLevel@12@K_KK_N@Z",
+          false},
+         &AssignMember<WwiseApi::FnMonitorPostCode, &WwiseApi::MonitorPostCode>},
+        {{"Monitor::PostString(ANSI)",
+          "?PostString@Monitor@AK@@YA?AW4AKRESULT@@PEBDW4ErrorLevel@12@K_KK_N@Z",
+          false},
+         &AssignMember<WwiseApi::FnMonitorPostStringAnsi, &WwiseApi::MonitorPostStringAnsi>},
+        {{"Monitor::PostString(Wide)",
+          "?PostString@Monitor@AK@@YA?AW4AKRESULT@@PEB_WW4ErrorLevel@12@K_KK_N@Z",
+          false},
+         &AssignMember<WwiseApi::FnMonitorPostStringWide, &WwiseApi::MonitorPostStringWide>},
     };
     return kBindings;
 }

@@ -71,12 +71,18 @@ std::filesystem::path GetConfigPath() {
 }
 
 void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
-    char buf[384]{};
+    char buf[512]{};
     std::snprintf(
         buf, sizeof(buf),
-        "Telemetry: init=%llu exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
+        "Telemetry: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu init=%llu "
+        "exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
         "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d listener=%d(0x%llx) "
         "playingId=%u mode=%s",
+        static_cast<unsigned long long>(snap.create_plugin_calls),
+        static_cast<unsigned long long>(snap.create_param_calls),
+        static_cast<unsigned long long>(snap.param_init_calls),
+        static_cast<unsigned long long>(snap.get_plugin_info_calls),
+        static_cast<unsigned long long>(snap.term_calls),
         static_cast<unsigned long long>(snap.init_calls),
         static_cast<unsigned long long>(snap.execute_calls),
         static_cast<unsigned long long>(snap.frames_read),
@@ -161,6 +167,17 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         return;
     }
 
+    if (cfg.recon_enabled) {
+        WwiseRecon::LogExportBytes("PlaySourcePlugin",
+                                   reinterpret_cast<const void*>(g_wwise_api.PlaySourcePlugin),
+                                   96u);
+        WwiseRecon::LogExportBytes("StopSourcePlugin",
+                                   reinterpret_cast<const void*>(g_wwise_api.StopSourcePlugin),
+                                   96u);
+        WwiseRecon::LogExportBytes("RegisterPlugin",
+                                   reinterpret_cast<const void*>(g_wwise_api.RegisterPlugin), 96u);
+    }
+
     LogMessage("Wwise PE exports resolved; waiting for AK::SoundEngine::IsInitialized()");
 
     while (!g_stop_requested.load(std::memory_order_acquire)) {
@@ -182,6 +199,10 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             << " sampleRate=" << settings.uNumSamplesPerSecond
             << " samplesPerFrame=" << settings.uNumSamplesPerFrame;
         LogMessage(oss.str());
+    }
+
+    if (cfg.recon_enabled) {
+        WwiseRecon::InstallMonitorLocalOutput(g_wwise_api);
     }
 
     const bool engine_ok = g_engine.Initialize(g_wwise_api, cfg);
@@ -233,6 +254,12 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             const TelemetrySnapshot snap =
                 g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
             const bool changed = !has_logged_telemetry ||
+                                 snap.create_plugin_calls != prev_logged.create_plugin_calls ||
+                                 snap.create_param_calls != prev_logged.create_param_calls ||
+                                 snap.param_init_calls != prev_logged.param_init_calls ||
+                                 snap.get_plugin_info_calls != prev_logged.get_plugin_info_calls ||
+                                 snap.term_calls != prev_logged.term_calls ||
+                                 snap.init_calls != prev_logged.init_calls ||
                                  snap.execute_calls != prev_logged.execute_calls ||
                                  snap.ring_write_idx != prev_logged.ring_write_idx ||
                                  snap.ipc_connected != prev_logged.ipc_connected ||

@@ -33,6 +33,9 @@ struct DiskBkhdDiscovery {
 [[nodiscard]] std::optional<DiskBkhdDiscovery> ScanDirectoryForBkhdVersion(
     const std::filesystem::path& root_dir, std::size_t max_files = 64u);
 
+// Formats a raw byte span as lowercase space-separated hex ("48 89 5c ...").
+[[nodiscard]] std::string FormatCodeBytesHex(const void* data, std::size_t len);
+
 struct ReconKey {
     std::uint8_t kind = 0;
     std::uint32_t id1 = 0;
@@ -85,6 +88,12 @@ public:
     static void Uninstall();
     static void LogLine(const std::string& line);
     static bool IsInstalled() noexcept;
+
+    // Registers AK::Monitor::SetLocalOutput to capture internal Wwise errors (cleared on Uninstall).
+    static bool InstallMonitorLocalOutput(const WwiseApi& api);
+
+    // Safely dumps leading machine-code bytes of a resolved Wwise export into edmp_recon.log.
+    static void LogExportBytes(const char* label, const void* fn_ptr, std::size_t max_bytes = 96u);
 
     // Active Wwise listener captured from SetDefaultListeners/AddDefaultListener/SetListeners/AddListener.
     static void RecordCapturedListener(wwise::AkGameObjectID listener_id) noexcept;

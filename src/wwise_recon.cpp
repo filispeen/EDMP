@@ -8,6 +8,13 @@
 #include <mutex>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
+
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
 #include <MinHook.h>
 #endif
@@ -86,6 +93,24 @@ std::optional<DiskBkhdDiscovery> ScanDirectoryForBkhdVersion(
     return std::nullopt;
 }
 
+std::string FormatCodeBytesHex(const void* data, std::size_t len) {
+    if (!data || len == 0u) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    std::string out;
+    out.reserve(len * 3u);
+    for (std::size_t i = 0; i < len; ++i) {
+        if (i > 0u) {
+            out.push_back(' ');
+        }
+        out.push_back(kHex[(bytes[i] >> 4u) & 0x0Fu]);
+        out.push_back(kHex[bytes[i] & 0x0Fu]);
+    }
+    return out;
+}
+
 ReconDecision ReconDeduplicator::Check(const ReconKey& key, std::uint64_t now_ms) {
     if (window_ms_ == 0) {
         return ReconDecision{true, 0};
@@ -122,6 +147,9 @@ ReconDeduplicator g_dedup(1000);
 std::atomic<bool> g_installed{false};
 std::uint64_t g_start_ms = 0;
 std::atomic<wwise::AkGameObjectID> g_captured_listener_id{wwise::AK_INVALID_GAME_OBJECT};
+WwiseApi::FnMonitorSetLocalOutput g_monitor_set_local_output = nullptr;
+std::atomic<bool> g_monitor_local_output_installed{false};
+
 
 std::uint64_t NowMs() noexcept {
     using namespace std::chrono;
@@ -136,6 +164,38 @@ void WriteLogLocked(const std::string& line) {
     const std::uint64_t elapsed = NowMs() - g_start_ms;
     g_log_stream << "[" << std::setw(8) << elapsed << "ms] " << line << '\n';
     g_log_stream.flush();
+}
+
+std::string WideToAsciiBounded(const wwise::AkOSChar* src, std::size_t max_chars = 256u) {
+    if (!src) {
+        return "<null>";
+    }
+    std::string out;
+    for (const wwise::AkOSChar* p = src; *p != 0 && out.size() < max_chars; ++p) {
+        out.push_back((*p >= 32 && *p < 127) ? static_cast<char>(*p) : '?');
+    }
+    return out;
+}
+
+void MonitorLocalOutputCallback(wwise::AkMonitorErrorCode error_code,
+                                const wwise::AkOSChar* error_text,
+                                wwise::AkMonitorErrorLevel error_level,
+                                wwise::AkPlayingID playing_id,
+                                wwise::AkGameObjectID game_obj_id) {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check(
+        {20u, static_cast<std::uint32_t>(error_code), playing_id, game_obj_id}, NowMs());
+    if (!d.should_log) {
+        return;
+    }
+    std::ostringstream oss;
+    oss << "WwiseMonitor::LocalOutput code=" << error_code << " level=0x" << std::hex
+        << error_level << " playingId=" << std::dec << playing_id << " gameObj=0x" << std::hex
+        << game_obj_id << " msg=\"" << WideToAsciiBounded(error_text) << "\"";
+    if (d.suppressed_before_this > 0u) {
+        oss << " (suppressed=" << std::dec << d.suppressed_before_this << ")";
+    }
+    WriteLogLocked(oss.str());
 }
 
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
@@ -159,6 +219,9 @@ enum ReconKind : std::uint8_t {
     kLoadBankAnsi = 16,
     kLoadBankWide = 17,
     kLoadBankId = 18,
+    kMonitorPostCode = 19,
+    kMonitorPostStringAnsi = 21,
+    kMonitorPostStringWide = 22,
 };
 
 WwiseApi::FnPostEventById g_orig_post_event_id = nullptr;
@@ -179,6 +242,9 @@ WwiseApi::FnAddListener g_orig_add_listener = nullptr;
 WwiseApi::FnLoadBankAnsi g_orig_load_bank_ansi = nullptr;
 WwiseApi::FnLoadBankWide g_orig_load_bank_wide = nullptr;
 WwiseApi::FnLoadBankId g_orig_load_bank_id = nullptr;
+WwiseApi::FnMonitorPostCode g_orig_monitor_post_code = nullptr;
+WwiseApi::FnMonitorPostStringAnsi g_orig_monitor_post_string_ansi = nullptr;
+WwiseApi::FnMonitorPostStringWide g_orig_monitor_post_string_wide = nullptr;
 
 std::vector<void*> g_hooked_targets;
 
@@ -467,6 +533,73 @@ wwise::AKRESULT Hook_LoadBankId(wwise::AkBankID bankId) {
     return res;
 }
 
+wwise::AKRESULT Hook_MonitorPostCode(wwise::AkMonitorErrorCode error_code,
+                                     wwise::AkMonitorErrorLevel error_level,
+                                     wwise::AkPlayingID playing_id,
+                                     wwise::AkGameObjectID game_obj_id,
+                                     wwise::AkUniqueID audio_node_id, bool is_bus) {
+    const auto res = g_orig_monitor_post_code(error_code, error_level, playing_id, game_obj_id,
+                                              audio_node_id, is_bus);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check(
+        {kMonitorPostCode, static_cast<std::uint32_t>(error_code), playing_id, game_obj_id},
+        NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "WwiseMonitor::PostCode code=" << error_code << " level=0x" << std::hex
+            << error_level << " playingId=" << std::dec << playing_id << " gameObj=0x" << std::hex
+            << game_obj_id << " node=0x" << audio_node_id << " isBus=" << (is_bus ? 1 : 0);
+        if (d.suppressed_before_this > 0u) {
+            oss << " (suppressed=" << std::dec << d.suppressed_before_this << ")";
+        }
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_MonitorPostStringAnsi(const char* text, wwise::AkMonitorErrorLevel error_level,
+                                           wwise::AkPlayingID playing_id,
+                                           wwise::AkGameObjectID game_obj_id,
+                                           wwise::AkUniqueID audio_node_id, bool is_bus) {
+    const auto res = g_orig_monitor_post_string_ansi(text, error_level, playing_id, game_obj_id,
+                                                     audio_node_id, is_bus);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const std::uint32_t h =
+        text ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(text)) : 0u;
+    const auto d = g_dedup.Check({kMonitorPostStringAnsi, h, playing_id, game_obj_id}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "WwiseMonitor::PostString(ANSI) level=0x" << std::hex << error_level
+            << " playingId=" << std::dec << playing_id << " gameObj=0x" << std::hex << game_obj_id
+            << " node=0x" << audio_node_id << " isBus=" << (is_bus ? 1 : 0) << " msg=\""
+            << (text ? text : "<null>") << "\"";
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_MonitorPostStringWide(const wwise::AkOSChar* text,
+                                           wwise::AkMonitorErrorLevel error_level,
+                                           wwise::AkPlayingID playing_id,
+                                           wwise::AkGameObjectID game_obj_id,
+                                           wwise::AkUniqueID audio_node_id, bool is_bus) {
+    const auto res = g_orig_monitor_post_string_wide(text, error_level, playing_id, game_obj_id,
+                                                     audio_node_id, is_bus);
+    const std::string ascii = WideToAsciiBounded(text);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const std::uint32_t h = static_cast<std::uint32_t>(std::hash<std::string>{}(ascii));
+    const auto d = g_dedup.Check({kMonitorPostStringWide, h, playing_id, game_obj_id}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "WwiseMonitor::PostString(Wide) level=0x" << std::hex << error_level
+            << " playingId=" << std::dec << playing_id << " gameObj=0x" << std::hex << game_obj_id
+            << " node=0x" << audio_node_id << " isBus=" << (is_bus ? 1 : 0) << " msg=\"" << ascii
+            << "\"";
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
 template <typename Fn>
 void TryHook(Fn target, Fn detour, Fn* original, const char* label) {
     if (!target) {
@@ -533,6 +666,12 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         TryHook(api.LoadBankAnsi, &Hook_LoadBankAnsi, &g_orig_load_bank_ansi, "LoadBank(ANSI)");
         TryHook(api.LoadBankWide, &Hook_LoadBankWide, &g_orig_load_bank_wide, "LoadBank(Wide)");
         TryHook(api.LoadBankId, &Hook_LoadBankId, &g_orig_load_bank_id, "LoadBank(ID)");
+        TryHook(api.MonitorPostCode, &Hook_MonitorPostCode, &g_orig_monitor_post_code,
+                "Monitor::PostCode");
+        TryHook(api.MonitorPostStringAnsi, &Hook_MonitorPostStringAnsi,
+                &g_orig_monitor_post_string_ansi, "Monitor::PostString(ANSI)");
+        TryHook(api.MonitorPostStringWide, &Hook_MonitorPostStringWide,
+                &g_orig_monitor_post_string_wide, "Monitor::PostString(Wide)");
     }
 #else
     (void)api;
@@ -543,7 +682,66 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     return true;
 }
 
+bool WwiseRecon::InstallMonitorLocalOutput(const WwiseApi& api) {
+    if (!api.MonitorSetLocalOutput) {
+        LogLine("WwiseMonitor::SetLocalOutput unavailable (fail-open)");
+        return false;
+    }
+    const wwise::AKRESULT res =
+        api.MonitorSetLocalOutput(wwise::AK_MonitorErrorLevel_All, &MonitorLocalOutputCallback);
+    std::ostringstream oss;
+    oss << "WwiseMonitor::SetLocalOutput(level=0x" << std::hex << wwise::AK_MonitorErrorLevel_All
+        << ") -> AKRESULT=" << std::dec << static_cast<int>(res);
+    LogLine(oss.str());
+    if (res == wwise::AK_Success) {
+        g_monitor_set_local_output = api.MonitorSetLocalOutput;
+        g_monitor_local_output_installed.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void WwiseRecon::LogExportBytes(const char* label, const void* fn_ptr, std::size_t max_bytes) {
+    if (!label || !fn_ptr || max_bytes == 0u) {
+        return;
+    }
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (::VirtualQuery(fn_ptr, &mbi, sizeof(mbi)) == 0u || mbi.State != MEM_COMMIT) {
+        LogLine(std::string("ExportBytes ") + label + ": unreadable memory");
+        return;
+    }
+    const DWORD prot = mbi.Protect & 0xFFu;
+    const bool readable = (prot == PAGE_READONLY || prot == PAGE_READWRITE ||
+                           prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ ||
+                           prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+    if (!readable || (mbi.Protect & PAGE_GUARD) != 0u) {
+        LogLine(std::string("ExportBytes ") + label + ": page not readable");
+        return;
+    }
+    const auto base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+    const auto addr = reinterpret_cast<std::uintptr_t>(fn_ptr);
+    const std::size_t avail = static_cast<std::size_t>((base + mbi.RegionSize) - addr);
+    const std::size_t count = (avail < max_bytes) ? avail : max_bytes;
+    std::ostringstream oss;
+    oss << "ExportBytes " << label << " (" << count << "B @ 0x" << std::hex << addr << "): "
+        << FormatCodeBytesHex(fn_ptr, count);
+    LogLine(oss.str());
+#else
+    (void)label;
+    (void)fn_ptr;
+    (void)max_bytes;
+#endif
+}
+
 void WwiseRecon::Uninstall() {
+    if (g_monitor_local_output_installed.exchange(false, std::memory_order_acq_rel)) {
+        if (g_monitor_set_local_output) {
+            g_monitor_set_local_output(0u, nullptr);
+            g_monitor_set_local_output = nullptr;
+        }
+    }
+
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }

@@ -94,6 +94,19 @@ struct WwiseApi {
                                                          wwise::AkPluginType, wwise::AkUInt32,
                                                          wwise::AkUInt32);
 
+    // Monitor diagnostics (optional)
+    using FnMonitorSetLocalOutput = wwise::AKRESULT (*)(wwise::AkUInt32, wwise::AkLocalOutputFunc);
+    using FnMonitorPostCode = wwise::AKRESULT (*)(wwise::AkMonitorErrorCode,
+                                                  wwise::AkMonitorErrorLevel, wwise::AkPlayingID,
+                                                  wwise::AkGameObjectID, wwise::AkUniqueID, bool);
+    using FnMonitorPostStringAnsi = wwise::AKRESULT (*)(const char*, wwise::AkMonitorErrorLevel,
+                                                        wwise::AkPlayingID, wwise::AkGameObjectID,
+                                                        wwise::AkUniqueID, bool);
+    using FnMonitorPostStringWide = wwise::AKRESULT (*)(const wwise::AkOSChar*,
+                                                        wwise::AkMonitorErrorLevel,
+                                                        wwise::AkPlayingID, wwise::AkGameObjectID,
+                                                        wwise::AkUniqueID, bool);
+
     FnIsInitialized IsInitialized = nullptr;
     FnGetAudioSettings GetAudioSettings = nullptr;
     FnGetIDFromStringAnsi GetIDFromStringAnsi = nullptr;
@@ -126,6 +139,10 @@ struct WwiseApi {
     FnSetSwitchById SetSwitchById = nullptr;
     FnSetSwitchByAnsi SetSwitchByAnsi = nullptr;
     FnRegisterGlobalCallback RegisterGlobalCallback = nullptr;
+    FnMonitorSetLocalOutput MonitorSetLocalOutput = nullptr;
+    FnMonitorPostCode MonitorPostCode = nullptr;
+    FnMonitorPostStringAnsi MonitorPostStringAnsi = nullptr;
+    FnMonitorPostStringWide MonitorPostStringWide = nullptr;
 
     // Resolves all exports using a custom resolver (for offline unit tests).
     [[nodiscard]] WwiseResolveResult ResolveWith(SymbolResolverFn resolver, void* user_ctx);

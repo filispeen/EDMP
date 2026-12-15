@@ -36,6 +36,11 @@ struct AudioEngineSharedState {
     std::atomic<float*> ring_samples{nullptr};
 
     // Lock-free RT telemetry counters (written exclusively via relaxed atomics on Wwise RT thread).
+    std::atomic<std::uint64_t> create_plugin_calls{0u};
+    std::atomic<std::uint64_t> create_param_calls{0u};
+    std::atomic<std::uint64_t> param_init_calls{0u};
+    std::atomic<std::uint64_t> get_plugin_info_calls{0u};
+    std::atomic<std::uint64_t> term_calls{0u};
     std::atomic<std::uint64_t> init_calls{0u};
     std::atomic<std::uint64_t> execute_calls{0u};
     std::atomic<std::uint64_t> frames_read{0u};
