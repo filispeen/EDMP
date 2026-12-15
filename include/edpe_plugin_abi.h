@@ -3,11 +3,27 @@
 #include <cstdint>
 
 inline constexpr std::uint32_t EDPE_PLUGIN_ABI_VERSION = 1u;
+inline constexpr std::uint32_t EDPE_UI_API_VERSION = 1u;
 
 struct EdpeHostApi {
     std::uint32_t abiVersion;
     void* imguiContext;  // ImGuiContext* (nullable if headless)
     void (*logFn)(const char* pluginName, const char* msg);
+};
+
+// Host-provided ImGui bridge so plugins can render inside the Plugins tab
+// without linking a duplicate Dear ImGui copy across DLL boundaries.
+struct EdpeUiApi {
+    std::uint32_t uiAbiVersion;
+    void (*text)(const char* utf8Text);
+    void (*textDisabled)(const char* utf8Text);
+    void (*separator)();
+    void (*sameLine)();
+    bool (*button)(const char* label);
+    bool (*checkbox)(const char* label, bool* value);
+    bool (*sliderFloat)(const char* label, float* value, float minVal, float maxVal,
+                        const char* format);
+    bool (*combo)(const char* label, int* currentItem, const char* const* items, int itemsCount);
 };
 
 struct EdpePluginInfo {
@@ -20,6 +36,7 @@ extern "C" {
 using PFN_EdpePlugin_GetInfo = bool (*)(EdpePluginInfo* outInfo);
 using PFN_EdpePlugin_Init = bool (*)(const EdpeHostApi* hostApi);
 using PFN_EdpePlugin_OnImGui = void (*)();
+using PFN_EdpePlugin_OnImGuiEx = void (*)(const EdpeUiApi* ui);
 using PFN_EdpePlugin_Shutdown = void (*)();
 }
 
@@ -34,6 +51,14 @@ namespace edmp {
 [[nodiscard]] inline bool ValidateHostApi(const EdpeHostApi* host_api,
                                           std::uint32_t expected_abi = EDPE_PLUGIN_ABI_VERSION) noexcept {
     return host_api != nullptr && host_api->abiVersion == expected_abi;
+}
+
+[[nodiscard]] inline bool ValidateUiApi(const EdpeUiApi* ui,
+                                        std::uint32_t expected_ui_abi = EDPE_UI_API_VERSION) noexcept {
+    return ui != nullptr && ui->uiAbiVersion == expected_ui_abi && ui->text != nullptr &&
+           ui->textDisabled != nullptr && ui->separator != nullptr && ui->sameLine != nullptr &&
+           ui->button != nullptr && ui->checkbox != nullptr && ui->sliderFloat != nullptr &&
+           ui->combo != nullptr;
 }
 
 }  // namespace edmp

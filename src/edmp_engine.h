@@ -5,10 +5,36 @@
 #include "ipc_audio_receiver.h"
 #include "wwise_api.h"
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
 namespace edmp {
+
+struct TelemetrySnapshot {
+    bool initialized = false;
+    bool ipc_connected = false;
+    bool debug_tone_enabled = false;
+    bool listener_bound = false;
+    RoutingMode routing_mode = RoutingMode::Direct;
+    wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
+    wwise::AkGameObjectID bound_listener_id = wwise::AK_INVALID_GAME_OBJECT;
+
+    std::uint64_t init_calls = 0u;
+    std::uint64_t execute_calls = 0u;
+    std::uint64_t frames_read = 0u;
+    std::uint64_t underruns = 0u;
+    float last_peak_abs = 0.0f;
+    AudioRenderState render_state = AudioRenderState::Idle;
+    std::uint32_t output_sample_rate = 0u;
+
+    bool ring_valid = false;
+    std::uint32_t ring_available_frames = 0u;
+    std::uint64_t ring_write_idx = 0u;
+    std::uint64_t ring_read_idx = 0u;
+    std::uint32_t ring_flags = 0u;
+    std::uint32_t ring_producer_sample_rate = 0u;
+};
 
 // Coordinates EDMP plugin registration, in-memory SoundBank Bus routing,
 // fail-open fallback to PlaySourcePlugin, and clean shutdown teardown.
@@ -29,6 +55,9 @@ public:
     // Automatically fails open to Direct (PlaySourcePlugin) if BKHD/Bus ID is unverified or bank load fails.
     bool SetRoutingMode(RoutingMode mode);
 
+    // Stops and restarts the active voice cleanly (e.g. after listener change or manual UI trigger).
+    bool RestartVoice();
+
     // Stops active playback, unloads custom bank, unregisters GameObject, closes SHM.
     void Shutdown();
 
@@ -37,9 +66,17 @@ public:
     void SetDebugTestTone(bool enabled);
     void UpdateClockTick(std::uint64_t now_ms) noexcept;
 
-    [[nodiscard]] bool IsInitialized() const noexcept { return initialized_; }
-    [[nodiscard]] RoutingMode ActiveRoutingMode() const noexcept { return active_mode_; }
-    [[nodiscard]] wwise::AkPlayingID ActivePlayingId() const noexcept { return playing_id_; }
+    [[nodiscard]] TelemetrySnapshot GetTelemetrySnapshot(bool ipc_connected) const noexcept;
+
+    [[nodiscard]] bool IsInitialized() const noexcept {
+        return initialized_atomic_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] RoutingMode ActiveRoutingMode() const noexcept {
+        return static_cast<RoutingMode>(active_mode_atomic_.load(std::memory_order_acquire));
+    }
+    [[nodiscard]] wwise::AkPlayingID ActivePlayingId() const noexcept {
+        return playing_id_atomic_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] wwise::AkBankID LoadedBankId() const noexcept { return loaded_bank_id_; }
     [[nodiscard]] const IpcAudioReceiver& AudioReceiver() const noexcept { return audio_receiver_; }
 
@@ -61,6 +98,12 @@ private:
     RoutingMode active_mode_ = RoutingMode::Direct;
     wwise::AkBankID loaded_bank_id_ = wwise::AK_INVALID_BANK_ID;
     wwise::AkPlayingID playing_id_ = wwise::AK_INVALID_PLAYING_ID;
+
+    std::atomic<bool> initialized_atomic_{false};
+    std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
+    std::atomic<wwise::AkPlayingID> playing_id_atomic_{wwise::AK_INVALID_PLAYING_ID};
+    std::atomic<bool> listener_bound_atomic_{false};
+    std::atomic<wwise::AkGameObjectID> bound_listener_id_atomic_{wwise::AK_INVALID_GAME_OBJECT};
 };
 
 }  // namespace edmp

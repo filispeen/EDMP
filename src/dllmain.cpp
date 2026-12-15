@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
@@ -67,6 +68,26 @@ std::filesystem::path GetModuleDirectory() {
 
 std::filesystem::path GetConfigPath() {
     return GetModuleDirectory() / "edmp.ini";
+}
+
+void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
+    char buf[384]{};
+    std::snprintf(
+        buf, sizeof(buf),
+        "Telemetry: init=%llu exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
+        "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d listener=%d(0x%llx) "
+        "playingId=%u mode=%s",
+        static_cast<unsigned long long>(snap.init_calls),
+        static_cast<unsigned long long>(snap.execute_calls),
+        static_cast<unsigned long long>(snap.frames_read),
+        static_cast<unsigned long long>(snap.underruns), static_cast<double>(snap.last_peak_abs),
+        AudioRenderStateToString(snap.render_state), snap.ring_valid ? 1 : 0,
+        snap.ring_available_frames, static_cast<unsigned long long>(snap.ring_write_idx),
+        static_cast<unsigned long long>(snap.ring_read_idx), snap.ring_flags,
+        snap.ipc_connected ? 1 : 0, snap.debug_tone_enabled ? 1 : 0, snap.listener_bound ? 1 : 0,
+        static_cast<unsigned long long>(snap.bound_listener_id), snap.playing_id,
+        RoutingModeToString(snap.routing_mode));
+    WwiseRecon::LogLine(buf);
 }
 
 void RuntimeWorker(bool wait_for_edpe_handshake) {
@@ -169,10 +190,35 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     bool prev_f10 = false;
 #endif
 
-    // Lightweight background loop: refreshes atomic wall clock for RT heartbeat check
+    std::uint64_t last_telemetry_log_ms = 0u;
+    bool has_logged_telemetry = false;
+    TelemetrySnapshot prev_logged{};
+
+    // Lightweight background loop: refreshes atomic wall clock for RT heartbeat check,
+    // flushes periodic diagnostic telemetry to edmp_recon.log (never from RT thread),
     // and polls standalone hotkeys (F8 Prev / F9 Play-Pause / F10 Next) when not managed by EDPE.
     while (!g_stop_requested.load(std::memory_order_acquire)) {
-        g_engine.UpdateClockTick(EpochMs());
+        const std::uint64_t now_ms = EpochMs();
+        g_engine.UpdateClockTick(now_ms);
+
+        if (now_ms >= last_telemetry_log_ms + 2500u) {
+            last_telemetry_log_ms = now_ms;
+            const TelemetrySnapshot snap =
+                g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
+            const bool changed = !has_logged_telemetry ||
+                                 snap.execute_calls != prev_logged.execute_calls ||
+                                 snap.ring_write_idx != prev_logged.ring_write_idx ||
+                                 snap.ipc_connected != prev_logged.ipc_connected ||
+                                 snap.debug_tone_enabled != prev_logged.debug_tone_enabled ||
+                                 snap.listener_bound != prev_logged.listener_bound ||
+                                 snap.render_state != prev_logged.render_state ||
+                                 snap.playing_id != prev_logged.playing_id;
+            if (changed || snap.ipc_connected || snap.debug_tone_enabled) {
+                LogTelemetrySnapshot(snap);
+                prev_logged = snap;
+                has_logged_telemetry = true;
+            }
+        }
 
 #ifdef _WIN32
         if (!g_managed_by_edpe.load(std::memory_order_acquire)) {
@@ -248,6 +294,10 @@ EDMP_EXPORT bool EdpePlugin_Init(const EdpeHostApi* hostApi) {
 
 EDMP_EXPORT void EdpePlugin_OnImGuiTab() {
     edmp::RenderEdmpImGuiTab(edmp::g_engine, edmp::g_control_server);
+}
+
+EDMP_EXPORT void EdpePlugin_OnImGuiTabEx(const EdpeUiApi* ui) {
+    edmp::RenderEdmpUi(ui, edmp::g_engine, edmp::g_control_server);
 }
 
 EDMP_EXPORT void EdpePlugin_Shutdown() {

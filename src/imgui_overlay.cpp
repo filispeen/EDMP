@@ -18,62 +18,138 @@ void SetImGuiContext(void* imgui_ctx) noexcept {
 #endif
 }
 
-void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {
-#ifdef EDMP_HAS_IMGUI
+void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& control) {
+    if (!ValidateUiApi(ui)) {
+        return;
+    }
+
     const TrackMetadata meta = control.LatestMetadata();
     const bool connected = control.IsClientConnected();
+    const TelemetrySnapshot snap = engine.GetTelemetrySnapshot(connected);
 
-    ImGui::Text("IPC Status: %s", connected ? "Connected (ytm-rs)" : "Disconnected");
-    ImGui::Text("Active Bus: %s", RoutingModeToString(engine.ActiveRoutingMode()));
+    char line[256]{};
+
+    std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Bus: %s | PlayingID: %u",
+                  connected ? "Connected (ytm-rs)" : "Disconnected",
+                  snap.initialized ? "Ready" : "Waiting for Wwise",
+                  RoutingModeToString(snap.routing_mode), snap.playing_id);
+    ui->text(line);
+
+    if (snap.listener_bound) {
+        std::snprintf(line, sizeof(line), "Listener: Bound (0x%llx) | Render: %s | OutRate: %u Hz",
+                      static_cast<unsigned long long>(snap.bound_listener_id),
+                      AudioRenderStateToString(snap.render_state), snap.output_sample_rate);
+    } else {
+        std::snprintf(line, sizeof(line), "Listener: Default/Unbound | Render: %s | OutRate: %u Hz",
+                      AudioRenderStateToString(snap.render_state), snap.output_sample_rate);
+    }
+    ui->text(line);
+
+    std::snprintf(line, sizeof(line),
+                  "Wwise RT: init=%llu exec=%llu frames=%llu underruns=%llu peak=%.3f",
+                  static_cast<unsigned long long>(snap.init_calls),
+                  static_cast<unsigned long long>(snap.execute_calls),
+                  static_cast<unsigned long long>(snap.frames_read),
+                  static_cast<unsigned long long>(snap.underruns),
+                  static_cast<double>(snap.last_peak_abs));
+    ui->text(line);
+
+    if (snap.ring_valid) {
+        std::snprintf(line, sizeof(line),
+                      "SHM Ring: avail=%u write=%llu read=%llu flags=0x%x srcRate=%u Hz",
+                      snap.ring_available_frames,
+                      static_cast<unsigned long long>(snap.ring_write_idx),
+                      static_cast<unsigned long long>(snap.ring_read_idx), snap.ring_flags,
+                      snap.ring_producer_sample_rate);
+        ui->text(line);
+    } else {
+        ui->textDisabled("SHM Ring: not mapped");
+    }
+
+    ui->separator();
 
     if (!meta.title.empty()) {
-        ImGui::Text("Track: %s", meta.title.c_str());
+        std::snprintf(line, sizeof(line), "Track: %s", meta.title.c_str());
+        ui->text(line);
         if (!meta.artist.empty()) {
-            ImGui::Text("Artist: %s", meta.artist.c_str());
-        }
-        if (!meta.album.empty()) {
-            ImGui::Text("Album: %s", meta.album.c_str());
+            std::snprintf(line, sizeof(line), "Artist: %s", meta.artist.c_str());
+            ui->text(line);
         }
         const unsigned long long pos_s = meta.position_ms / 1000ULL;
         const unsigned long long dur_s = meta.duration_ms / 1000ULL;
-        ImGui::Text("State: %s (%llu:%02llu / %llu:%02llu)",
-                    PlaybackStateToString(meta.state), pos_s / 60ULL, pos_s % 60ULL,
-                    dur_s / 60ULL, dur_s % 60ULL);
+        std::snprintf(line, sizeof(line), "State: %s (%llu:%02llu / %llu:%02llu)",
+                      PlaybackStateToString(meta.state), pos_s / 60ULL, pos_s % 60ULL,
+                      dur_s / 60ULL, dur_s % 60ULL);
+        ui->text(line);
     } else {
-        ImGui::TextDisabled("No active track metadata from ytm-rs");
+        ui->textDisabled("No active track metadata from ytm-rs");
     }
 
-    if (ImGui::Button("Prev")) {
+    if (ui->button("Prev##edmp_prev")) {
         control.EnqueueCommand({ControlCommandType::Prev, 0, 0.0f, {}});
     }
-    ImGui::SameLine();
-    if (ImGui::Button(meta.state == PlaybackState::Playing ? "Pause" : "Play")) {
+    ui->sameLine();
+    if (ui->button(meta.state == PlaybackState::Playing ? "Pause##edmp_pp" : "Play##edmp_pp")) {
         control.EnqueueCommand({ControlCommandType::PlayPause, 0, 0.0f, {}});
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Next")) {
+    ui->sameLine();
+    if (ui->button("Next##edmp_next")) {
         control.EnqueueCommand({ControlCommandType::Next, 0, 0.0f, {}});
     }
 
     float vol = GetGlobalAudioState().volume.load(std::memory_order_relaxed);
-    if (ImGui::SliderFloat("Volume", &vol, 0.0f, 1.0f, "%.2f")) {
+    if (ui->sliderFloat("Volume##edmp_vol", &vol, 0.0f, 1.0f, "%.2f")) {
         engine.SetVolume(vol);
         control.EnqueueCommand({ControlCommandType::SetVolume, 0, vol, {}});
     }
 
     const char* modes[] = {"Direct", "Music", "GalNet", "Cockpit"};
-    int current_mode = static_cast<int>(engine.ActiveRoutingMode());
-    if (ImGui::Combo("Bus Mode", &current_mode, modes, 4)) {
+    int current_mode = static_cast<int>(snap.routing_mode);
+    if (ui->combo("Bus Mode##edmp_bus", &current_mode, modes, 4)) {
         const auto next_mode = static_cast<RoutingMode>(current_mode);
         engine.SetRoutingMode(next_mode);
-        control.EnqueueCommand(
-            {ControlCommandType::StatusUpdate, 0, 0.0f, RoutingModeToString(engine.ActiveRoutingMode())});
+        control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
+                                RoutingModeToString(engine.ActiveRoutingMode())});
     }
 
-    bool tone = GetGlobalAudioState().debug_test_tone.load(std::memory_order_relaxed);
-    if (ImGui::Checkbox("440 Hz Debug Tone", &tone)) {
+    bool tone = snap.debug_tone_enabled;
+    if (ui->checkbox("440 Hz Debug Tone##edmp_tone", &tone)) {
         engine.SetDebugTestTone(tone);
     }
+    ui->sameLine();
+    if (ui->button("Restart Voice / Re-bind Listener##edmp_restart")) {
+        engine.RestartVoice();
+    }
+}
+
+void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {
+#ifdef EDMP_HAS_IMGUI
+    static const EdpeUiApi kDirectImGuiApi{
+        EDPE_UI_API_VERSION,
+        [](const char* text) {
+            if (text) ImGui::TextUnformatted(text);
+        },
+        [](const char* text) {
+            if (text) ImGui::TextDisabled("%s", text);
+        },
+        []() { ImGui::Separator(); },
+        []() { ImGui::SameLine(); },
+        [](const char* label) { return label ? ImGui::Button(label) : false; },
+        [](const char* label, bool* value) {
+            return (label && value) ? ImGui::Checkbox(label, value) : false;
+        },
+        [](const char* label, float* value, float minVal, float maxVal, const char* fmt) {
+            return (label && value)
+                       ? ImGui::SliderFloat(label, value, minVal, maxVal, fmt ? fmt : "%.2f")
+                       : false;
+        },
+        [](const char* label, int* currentItem, const char* const* items, int itemsCount) {
+            return (label && currentItem && items && itemsCount > 0)
+                       ? ImGui::Combo(label, currentItem, items, itemsCount)
+                       : false;
+        },
+    };
+    RenderEdmpUi(&kDirectImGuiApi, engine, control);
 #else
     (void)engine;
     (void)control;

@@ -127,7 +127,7 @@ void TestResampler44100To48000() {
     }
 }
 
-void TestSourcePluginFadeOutAndTestTone() {
+void TestSourcePluginFadeOutTelemetryAndTestTone() {
     edmp::AudioEngineSharedState state{};
     edmp::OwnedSpscAudioRing owned(48000u, 2048u);
     auto ring = owned.View();
@@ -154,6 +154,8 @@ void TestSourcePluginFadeOutAndTestTone() {
     edmp::wwise::AkAudioFormat fmt{};
     fmt.uSampleRate = 48000u;
     EDMP_CHECK(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+    EDMP_CHECK(state.init_calls.load() == 1u);
+    EDMP_CHECK(state.output_sample_rate.load() == 48000u);
 
     // Prepare 512-frame planar stereo buffer
     std::vector<float> planar(512u * 2u, 0.0f);
@@ -165,6 +167,12 @@ void TestSourcePluginFadeOutAndTestTone() {
     plugin.Execute(&buf);
     EDMP_CHECK(buf.eState == edmp::wwise::AK_DataReady);
     EDMP_CHECK(buf.uValidFrames == 512u);
+    EDMP_CHECK(state.execute_calls.load() == 1u);
+    EDMP_CHECK(state.frames_read.load() == 128u);
+    EDMP_CHECK(state.underruns.load() == 1u);
+    EDMP_CHECK(std::fabs(state.last_peak_abs.load() - 0.8f) < 1e-4f);
+    EDMP_CHECK(state.last_render_state.load() ==
+               static_cast<std::uint32_t>(edmp::AudioRenderState::PlayingPcm));
 
     const float* ch_l = buf.GetChannel(0u);
     const float* ch_r = buf.GetChannel(1u);
@@ -180,12 +188,18 @@ void TestSourcePluginFadeOutAndTestTone() {
     EDMP_CHECK(ch_l[511] == 0.0f);
     EDMP_CHECK(owned.Header()->underrun_count.load() == 1u);
 
-    // Heartbeat timeout (> 250ms) -> pure silence
+    // Heartbeat timeout (> 250ms) -> pure silence + HeartbeatTimeout telemetry
     state.current_time_ms.store(1500u, std::memory_order_release);
     plugin.Execute(&buf);
     EDMP_CHECK(ch_l[0] == 0.0f && ch_l[511] == 0.0f);
+    EDMP_CHECK(state.execute_calls.load() == 2u);
+    EDMP_CHECK(state.last_peak_abs.load() == 0.0f);
+    EDMP_CHECK(state.last_render_state.load() ==
+               static_cast<std::uint32_t>(edmp::AudioRenderState::HeartbeatTimeout));
 
-    // Debug 440Hz test tone mode
+    // Debug 440Hz test tone mode works even with empty/disconnected ring
+    state.ring_header.store(nullptr, std::memory_order_release);
+    state.ring_samples.store(nullptr, std::memory_order_release);
     state.debug_test_tone.store(true, std::memory_order_release);
     plugin.Execute(&buf);
     float peak = 0.0f;
@@ -193,6 +207,19 @@ void TestSourcePluginFadeOutAndTestTone() {
         peak = std::max(peak, std::fabs(ch_l[i]));
     }
     EDMP_CHECK(peak > 0.15f && peak <= 0.21f);
+    EDMP_CHECK(std::fabs(state.last_peak_abs.load() - peak) < 1e-4f);
+    EDMP_CHECK(state.last_render_state.load() ==
+               static_cast<std::uint32_t>(edmp::AudioRenderState::DebugTone));
+
+    // Turning off 440Hz debug tone fades out cleanly to silence (after 256-sample fade)
+    state.debug_test_tone.store(false, std::memory_order_release);
+    plugin.Execute(&buf);
+    EDMP_CHECK(ch_l[511] == 0.0f);
+    plugin.Execute(&buf);
+    EDMP_CHECK(ch_l[0] == 0.0f && ch_l[511] == 0.0f);
+    EDMP_CHECK(state.last_peak_abs.load() == 0.0f);
+    EDMP_CHECK(state.last_render_state.load() ==
+               static_cast<std::uint32_t>(edmp::AudioRenderState::NoRing));
 }
 
 }  // namespace
@@ -201,7 +228,7 @@ int main() {
     TestRingWrapAroundAndCapacity();
     TestSpscMultithreadedStress();
     TestResampler44100To48000();
-    TestSourcePluginFadeOutAndTestTone();
-    std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, RT fade-out, 440Hz tone)\n";
+    TestSourcePluginFadeOutTelemetryAndTestTone();
+    std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, RT fade-out, telemetry, 440Hz tone)\n";
     return 0;
 }

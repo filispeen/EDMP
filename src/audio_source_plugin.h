@@ -8,7 +8,22 @@
 
 namespace edmp {
 
-// Shared atomic runtime state read by EdmpSourcePlugin::Execute() without locks.
+enum class AudioRenderState : std::uint32_t {
+    Idle = 0,
+    PlayingPcm = 1,
+    DebugTone = 2,
+    Muted = 3,
+    NoRing = 4,
+    RingInactive = 5,
+    RingPaused = 6,
+    NoHeartbeat = 7,
+    HeartbeatTimeout = 8,
+    GenReset = 9,
+};
+
+[[nodiscard]] const char* AudioRenderStateToString(AudioRenderState state) noexcept;
+
+// Shared atomic runtime state read/written by EdmpSourcePlugin::Execute() without locks.
 struct AudioEngineSharedState {
     std::atomic<float> volume{0.85f};
     std::atomic<bool> muted{false};
@@ -19,6 +34,15 @@ struct AudioEngineSharedState {
     std::atomic<std::uint64_t> current_time_ms{0u};
     std::atomic<ipc::AudioRingHeader*> ring_header{nullptr};
     std::atomic<float*> ring_samples{nullptr};
+
+    // Lock-free RT telemetry counters (written exclusively via relaxed atomics on Wwise RT thread).
+    std::atomic<std::uint64_t> init_calls{0u};
+    std::atomic<std::uint64_t> execute_calls{0u};
+    std::atomic<std::uint64_t> frames_read{0u};
+    std::atomic<std::uint64_t> underruns{0u};
+    std::atomic<float> last_peak_abs{0.0f};
+    std::atomic<std::uint32_t> last_render_state{static_cast<std::uint32_t>(AudioRenderState::Idle)};
+    std::atomic<std::uint32_t> output_sample_rate{0u};
 };
 
 // Global shared state accessor bound before RegisterPlugin().
@@ -37,8 +61,8 @@ public:
 };
 
 // Real-time safe Wwise IAkSourcePlugin implementation.
-// Invariant 2: Execute() performs ZERO heap allocations, ZERO mutex locks, ZERO I/O, ZERO syscalls.
-// Invariant 3: Click-free linear fade-out (256 samples ~= 5.3ms @ 48kHz) on underrun/disconnect/seek.
+// Invariant 1: Execute() performs ZERO heap allocations, ZERO mutex locks, ZERO I/O, ZERO syscalls.
+// Click-free linear fade-out (256 samples ~= 5.3ms @ 48kHz) on underrun/disconnect/seek.
 class EdmpSourcePlugin final : public wwise::IAkSourcePlugin {
 public:
     static constexpr std::uint32_t kFadeOutSamples = 256u;

@@ -13,7 +13,51 @@ constexpr float kTestToneAmplitude = 0.2f;
 
 AudioEngineSharedState g_shared_audio_state{};
 
+float ComputePeakAbs(const float* out_l, const float* out_r, std::uint32_t frames) noexcept {
+    float peak = 0.0f;
+    for (std::uint32_t i = 0; i < frames; ++i) {
+        const float al = std::fabs(out_l[i]);
+        if (al > peak) {
+            peak = al;
+        }
+        if (out_r) {
+            const float ar = std::fabs(out_r[i]);
+            if (ar > peak) {
+                peak = ar;
+            }
+        }
+    }
+    return peak;
+}
+
 }  // namespace
+
+const char* AudioRenderStateToString(AudioRenderState state) noexcept {
+    switch (state) {
+        case AudioRenderState::Idle:
+            return "Idle";
+        case AudioRenderState::PlayingPcm:
+            return "PlayingPCM";
+        case AudioRenderState::DebugTone:
+            return "DebugTone440Hz";
+        case AudioRenderState::Muted:
+            return "Muted";
+        case AudioRenderState::NoRing:
+            return "NoRing";
+        case AudioRenderState::RingInactive:
+            return "RingInactive";
+        case AudioRenderState::RingPaused:
+            return "RingPaused";
+        case AudioRenderState::NoHeartbeat:
+            return "NoHeartbeat";
+        case AudioRenderState::HeartbeatTimeout:
+            return "HeartbeatTimeout";
+        case AudioRenderState::GenReset:
+            return "GenReset";
+        default:
+            return "Unknown";
+    }
+}
 
 AudioEngineSharedState& GetGlobalAudioState() noexcept { return g_shared_audio_state; }
 
@@ -60,6 +104,8 @@ wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSour
     stereo.SetStandard(wwise::AK_SPEAKER_SETUP_STEREO);
     io_rFormat.SetAll(output_sample_rate_, stereo, 32u, 4u, wwise::AK_FLOAT,
                       wwise::AK_NONINTERLEAVED);
+    state_->init_calls.fetch_add(1u, std::memory_order_relaxed);
+    state_->output_sample_rate.store(output_sample_rate_, std::memory_order_relaxed);
     Reset();
     return wwise::AK_Success;
 }
@@ -125,12 +171,15 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         return;
     }
 
+    state_->execute_calls.fetch_add(1u, std::memory_order_relaxed);
+
     const std::uint32_t max_frames = io_pBuffer->MaxFrames();
     float* out_l = io_pBuffer->GetChannel(0u);
     float* out_r = (io_pBuffer->NumChannels() >= 2u) ? io_pBuffer->GetChannel(1u) : nullptr;
     if (!out_l) {
         io_pBuffer->uValidFrames = 0u;
         io_pBuffer->eState = wwise::AK_NoDataReady;
+        state_->last_peak_abs.store(0.0f, std::memory_order_relaxed);
         return;
     }
 
@@ -140,6 +189,10 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
 
     if (muted) {
         FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+                                    std::memory_order_relaxed);
+        state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::Muted),
+                                        std::memory_order_relaxed);
         io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
         io_pBuffer->eState = wwise::AK_DataReady;
         return;
@@ -147,12 +200,17 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
 
     if (test_tone) {
         const double inc = (kTwoPi * kTestToneHz) / static_cast<double>(output_sample_rate_);
+        float peak = 0.0f;
         for (std::uint32_t i = 0; i < max_frames; ++i) {
             const float sample =
                 static_cast<float>(std::sin(tone_phase_)) * kTestToneAmplitude * volume;
             out_l[i] = sample;
             if (out_r) {
                 out_r[i] = sample;
+            }
+            const float abs_s = std::fabs(sample);
+            if (abs_s > peak) {
+                peak = abs_s;
             }
             tone_phase_ += inc;
             if (tone_phase_ >= kTwoPi) {
@@ -162,6 +220,9 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         last_l_ = out_l[max_frames - 1u];
         last_r_ = out_r ? out_r[max_frames - 1u] : last_l_;
         fade_remaining_ = 0u;
+        state_->last_peak_abs.store(peak, std::memory_order_relaxed);
+        state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::DebugTone),
+                                        std::memory_order_relaxed);
         io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
         io_pBuffer->eState = wwise::AK_DataReady;
         return;
@@ -173,6 +234,10 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
 
     if (!ring.IsValid()) {
         FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+                                    std::memory_order_relaxed);
+        state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::NoRing),
+                                        std::memory_order_relaxed);
         io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
         io_pBuffer->eState = wwise::AK_DataReady;
         return;
@@ -187,11 +252,23 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
 
     const bool hb_timed_out =
         (now_ms > 0u && hb_ms > 0u && now_ms > hb_ms && (now_ms - hb_ms) > timeout_ms);
-    const bool inactive = ((flags & ipc::kAudioFlagActive) == 0u) ||
-                          ((flags & ipc::kAudioFlagPaused) != 0u) || (hb_ms == 0u) || hb_timed_out;
+    AudioRenderState inactive_reason = AudioRenderState::PlayingPcm;
+    if ((flags & ipc::kAudioFlagActive) == 0u) {
+        inactive_reason = AudioRenderState::RingInactive;
+    } else if ((flags & ipc::kAudioFlagPaused) != 0u) {
+        inactive_reason = AudioRenderState::RingPaused;
+    } else if (hb_ms == 0u) {
+        inactive_reason = AudioRenderState::NoHeartbeat;
+    } else if (hb_timed_out) {
+        inactive_reason = AudioRenderState::HeartbeatTimeout;
+    }
 
-    if (inactive) {
+    if (inactive_reason != AudioRenderState::PlayingPcm) {
         FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+                                    std::memory_order_relaxed);
+        state_->last_render_state.store(static_cast<std::uint32_t>(inactive_reason),
+                                        std::memory_order_relaxed);
         io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
         io_pBuffer->eState = wwise::AK_DataReady;
         return;
@@ -204,6 +281,10 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         resampler_.Reset();
         ring.FlushConsumer();
         FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+                                    std::memory_order_relaxed);
+        state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::GenReset),
+                                        std::memory_order_relaxed);
         io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
         io_pBuffer->eState = wwise::AK_DataReady;
         return;
@@ -248,14 +329,20 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         last_l_ = out_l[produced - 1u];
         last_r_ = out_r ? out_r[produced - 1u] : last_l_;
         fade_remaining_ = 0u;
+        state_->frames_read.fetch_add(produced, std::memory_order_relaxed);
     }
 
     // Underrun handling: smooth linear fade-out to silence
     if (produced < max_frames) {
         hdr->underrun_count.fetch_add(1u, std::memory_order_relaxed);
+        state_->underruns.fetch_add(1u, std::memory_order_relaxed);
         FillFadeOutOrSilence(out_l, out_r, produced, max_frames);
     }
 
+    state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+                                std::memory_order_relaxed);
+    state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::PlayingPcm),
+                                    std::memory_order_relaxed);
     io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
     io_pBuffer->eState = wwise::AK_DataReady;
 }

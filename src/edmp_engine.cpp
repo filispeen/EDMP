@@ -28,6 +28,13 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     shared.muted.store(false, std::memory_order_release);
     shared.debug_test_tone.store(cfg.debug_test_tone, std::memory_order_release);
     shared.disconnect_timeout_ms.store(cfg.disconnect_timeout_ms, std::memory_order_release);
+    shared.init_calls.store(0u, std::memory_order_relaxed);
+    shared.execute_calls.store(0u, std::memory_order_relaxed);
+    shared.frames_read.store(0u, std::memory_order_relaxed);
+    shared.underruns.store(0u, std::memory_order_relaxed);
+    shared.last_peak_abs.store(0.0f, std::memory_order_relaxed);
+    shared.last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::Idle),
+                                   std::memory_order_relaxed);
 
     if (cfg.ipc_enabled) {
         if (audio_receiver_.Open(48000u, ipc::kDefaultCapacityFrames)) {
@@ -46,11 +53,14 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     const wwise::AKRESULT reg_res = api_.RegisterPlugin(
         wwise::AkPluginTypeSource, wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID,
         &CreateEdmpSourcePlugin, &CreateEdmpSourcePluginParam, nullptr);
-    if (reg_res != wwise::AK_Success && reg_res != wwise::AK_DuplicateUniqueID) {
+    {
         std::ostringstream oss;
-        oss << "EdmpEngine: RegisterPlugin failed AKRESULT=" << static_cast<int>(reg_res)
-            << " (fail-open)";
+        oss << "EdmpEngine: RegisterPlugin(company=" << wwise::EDMP_WWISE_COMPANY_ID
+            << ", plugin=" << wwise::EDMP_WWISE_PLUGIN_ID << ") -> AKRESULT="
+            << static_cast<int>(reg_res);
         WwiseRecon::LogLine(oss.str());
+    }
+    if (reg_res != wwise::AK_Success && reg_res != wwise::AK_DuplicateUniqueID) {
         audio_receiver_.Close();
         shared.ring_header.store(nullptr, std::memory_order_release);
         shared.ring_samples.store(nullptr, std::memory_order_release);
@@ -62,9 +72,14 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
         const wwise::AKRESULT go_res =
             api_.RegisterGameObjAnsi(kEdmpGameObjectId, "EDMP_MusicPlayer");
         game_obj_registered_ = (go_res == wwise::AK_Success);
+        std::ostringstream oss;
+        oss << "EdmpEngine: RegisterGameObj(0x" << std::hex << kEdmpGameObjectId
+            << ") -> AKRESULT=" << std::dec << static_cast<int>(go_res);
+        WwiseRecon::LogLine(oss.str());
     }
 
     initialized_ = true;
+    initialized_atomic_.store(true, std::memory_order_release);
     const std::uint32_t bus_id = ResolveBusIdForMode(cfg_.routing_mode);
     if (cfg_.routing_mode != RoutingMode::Direct && bus_id != 0u &&
         cfg_.bank_generator_version != 0u) {
@@ -101,6 +116,7 @@ void EdmpEngine::StopCurrentPlaybackLocked() {
             api_.StopPlayingID(playing_id_, 20, wwise::AkCurveInterpolation_Linear);
         }
         playing_id_ = wwise::AK_INVALID_PLAYING_ID;
+        playing_id_atomic_.store(wwise::AK_INVALID_PLAYING_ID, std::memory_order_release);
     }
 
     if (loaded_bank_id_ != wwise::AK_INVALID_BANK_ID && api_.UnloadBankById) {
@@ -118,6 +134,8 @@ bool EdmpEngine::StartDirectPlaybackLocked() {
                                         target_go);
     using_direct_source_ = true;
     active_mode_ = RoutingMode::Direct;
+    active_mode_atomic_.store(static_cast<int>(active_mode_), std::memory_order_release);
+    playing_id_atomic_.store(playing_id_, std::memory_order_release);
 
     std::ostringstream oss;
     oss << "EdmpEngine: Direct PlaySourcePlugin playingId=" << playing_id_ << " gameObj=0x"
@@ -176,6 +194,8 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
 
     using_direct_source_ = false;
     active_mode_ = mode;
+    active_mode_atomic_.store(static_cast<int>(active_mode_), std::memory_order_release);
+    playing_id_atomic_.store(playing_id_, std::memory_order_release);
 
     std::ostringstream oss;
     oss << "EdmpEngine: routed via in-memory .bnk mode=" << RoutingModeToString(mode)
@@ -201,6 +221,21 @@ bool EdmpEngine::SetRoutingMode(RoutingMode mode) {
     return StartDirectPlaybackLocked();
 }
 
+bool EdmpEngine::RestartVoice() {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return false;
+    }
+    if (active_mode_ != RoutingMode::Direct) {
+        const std::uint32_t bus_id = ResolveBusIdForMode(active_mode_);
+        if (bus_id != 0u && cfg_.bank_generator_version != 0u &&
+            StartBankRoutedPlaybackLocked(active_mode_, bus_id)) {
+            return true;
+        }
+    }
+    return StartDirectPlaybackLocked();
+}
+
 void EdmpEngine::Shutdown() {
     std::lock_guard<std::mutex> lk(mutex_);
     if (!initialized_) {
@@ -220,6 +255,9 @@ void EdmpEngine::Shutdown() {
 
     initialized_ = false;
     plugin_registered_ = false;
+    initialized_atomic_.store(false, std::memory_order_release);
+    listener_bound_atomic_.store(false, std::memory_order_release);
+    bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
 }
 
 void EdmpEngine::SetVolume(float volume) {
@@ -236,6 +274,42 @@ void EdmpEngine::SetDebugTestTone(bool enabled) {
 
 void EdmpEngine::UpdateClockTick(std::uint64_t now_ms) noexcept {
     GetGlobalAudioState().current_time_ms.store(now_ms, std::memory_order_relaxed);
+}
+
+TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noexcept {
+    TelemetrySnapshot snap{};
+    snap.initialized = initialized_atomic_.load(std::memory_order_acquire);
+    snap.ipc_connected = ipc_connected;
+    snap.routing_mode =
+        static_cast<RoutingMode>(active_mode_atomic_.load(std::memory_order_acquire));
+    snap.playing_id = playing_id_atomic_.load(std::memory_order_acquire);
+    snap.listener_bound = listener_bound_atomic_.load(std::memory_order_acquire);
+    snap.bound_listener_id = bound_listener_id_atomic_.load(std::memory_order_acquire);
+
+    const auto& shared = GetGlobalAudioState();
+    snap.debug_tone_enabled = shared.debug_test_tone.load(std::memory_order_relaxed);
+    snap.init_calls = shared.init_calls.load(std::memory_order_relaxed);
+    snap.execute_calls = shared.execute_calls.load(std::memory_order_relaxed);
+    snap.frames_read = shared.frames_read.load(std::memory_order_relaxed);
+    snap.underruns = shared.underruns.load(std::memory_order_relaxed);
+    snap.last_peak_abs = shared.last_peak_abs.load(std::memory_order_relaxed);
+    snap.render_state =
+        static_cast<AudioRenderState>(shared.last_render_state.load(std::memory_order_relaxed));
+    snap.output_sample_rate = shared.output_sample_rate.load(std::memory_order_relaxed);
+
+    auto* hdr = shared.ring_header.load(std::memory_order_acquire);
+    auto* samples = shared.ring_samples.load(std::memory_order_acquire);
+    SpscAudioRingView ring(hdr, samples);
+    if (ring.IsValid()) {
+        snap.ring_valid = true;
+        snap.ring_available_frames = ring.AvailableToRead();
+        snap.ring_write_idx = hdr->write_pos.load(std::memory_order_acquire);
+        snap.ring_read_idx = hdr->read_pos.load(std::memory_order_acquire);
+        snap.ring_flags = hdr->flags.load(std::memory_order_acquire);
+        snap.ring_producer_sample_rate = hdr->producer_sample_rate.load(std::memory_order_relaxed);
+    }
+
+    return snap;
 }
 
 }  // namespace edmp
