@@ -109,7 +109,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
 
     float vol = GetGlobalAudioState().volume.load(std::memory_order_relaxed);
     if (ui->sliderFloat("Volume##edmp_vol", &vol, 0.0f, 1.0f, "%.2f")) {
-        engine.SetVolume(vol);
+        engine.SetVolumeLocal(vol, GetGlobalAudioState().current_time_ms.load(std::memory_order_relaxed));
         control.EnqueueCommand({ControlCommandType::SetVolume, 0, vol, {}});
     }
 

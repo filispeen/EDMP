@@ -3,6 +3,7 @@
 #include "wwise_recon.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <utility>
 
@@ -51,6 +52,7 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
 
     auto& shared = GetGlobalAudioState();
     shared.volume.store(std::clamp(cfg.volume, 0.0f, 1.0f), std::memory_order_release);
+    shared.ipc_volume_controlled.store(false, std::memory_order_release);
     shared.muted.store(false, std::memory_order_release);
     shared.debug_test_tone.store(cfg.debug_test_tone, std::memory_order_release);
     shared.disconnect_timeout_ms.store(cfg.disconnect_timeout_ms, std::memory_order_release);
@@ -111,6 +113,12 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
 
     initialized_ = true;
     initialized_atomic_.store(true, std::memory_order_release);
+    bank_generation_ = 0u;
+    {
+        std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
+        last_remote_volume_.reset();
+        last_local_volume_edit_ms_ = 0u;
+    }
     direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
     source_arg_order_atomic_.store(static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst),
                                    std::memory_order_release);
@@ -152,18 +160,30 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     return true;
 }
 
-std::uint32_t EdmpEngine::ResolveBusIdForMode(RoutingMode mode) const noexcept {
+std::uint32_t EdmpEngine::ResolveBusIdForMode(RoutingMode mode) const {
+    std::uint32_t configured = 0u;
+    std::uint32_t verified_default = 0u;
     switch (mode) {
         case RoutingMode::Cockpit:
-            return cfg_.cockpit_bus_id;
+            configured = cfg_.cockpit_bus_id;
+            verified_default = kDefaultCockpitBusId;
+            break;
         case RoutingMode::GalNet:
-            return cfg_.galnet_bus_id;
+            configured = cfg_.galnet_bus_id;
+            verified_default = kDefaultGalNetBusId;
+            break;
         case RoutingMode::Music:
-            return cfg_.music_bus_id;
+            configured = cfg_.music_bus_id;
+            verified_default = kDefaultMusicBusId;
+            break;
         case RoutingMode::Direct:
         default:
             return 0u;
     }
+    if (configured != 0u) {
+        return configured;
+    }
+    return WwiseRecon::HasCapturedBusId(verified_default) ? verified_default : 0u;
 }
 
 std::uint32_t EdmpEngine::EffectiveBankVersionLocked() const noexcept {
@@ -226,7 +246,7 @@ void EdmpEngine::StopCurrentPlaybackLocked() {
             const auto [arg1, arg2] = ResolveSourcePluginArgs(direct_arg_order_);
             api_.StopSourcePlugin(arg1, arg2, playing_id_);
         } else if (api_.StopPlayingID) {
-            api_.StopPlayingID(playing_id_, 20, wwise::AkCurveInterpolation_Linear);
+            api_.StopPlayingID(playing_id_, 0, wwise::AkCurveInterpolation_Linear);
         }
         playing_id_ = wwise::AK_INVALID_PLAYING_ID;
         playing_id_atomic_.store(wwise::AK_INVALID_PLAYING_ID, std::memory_order_release);
@@ -282,6 +302,17 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
     BankBuildParams params{};
     params.bank_generator_version = EffectiveBankVersionLocked();
     params.override_bus_id = bus_id;
+    const std::uint32_t gen = bank_generation_++;
+    if (gen > 0u) {
+        const std::uint32_t salt = gen * 0x9E3779B1u;
+        params.bank_id ^= salt;
+        params.fx_custom_id ^= salt;
+        params.sound_id ^= salt;
+        params.play_action_id ^= salt;
+        params.stop_action_id ^= salt;
+        params.play_event_id ^= salt;
+        params.stop_event_id ^= salt;
+    }
 
     const std::vector<std::uint8_t> bank = BuildRoutingSoundBank(params);
     if (bank.empty()) {
@@ -325,8 +356,9 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
 
     std::ostringstream oss;
     oss << "EdmpEngine: routed via in-memory .bnk mode=" << RoutingModeToString(mode)
-        << " bus=0x" << std::hex << bus_id << " bankId=0x" << loaded_bank_id_
-        << " playingId=" << std::dec << playing_id_;
+        << " bankVer=" << params.bank_generator_version << " bus=0x" << std::hex << bus_id
+        << " bankId=0x" << loaded_bank_id_ << " fxId=0x" << params.fx_custom_id
+        << " eventId=0x" << params.play_event_id << " playingId=" << std::dec << playing_id_;
     WwiseRecon::LogLine(oss.str());
     return true;
 }
@@ -443,12 +475,14 @@ void EdmpEngine::Shutdown() {
     }
 
     auto& shared = GetGlobalAudioState();
+    shared.ipc_volume_controlled.store(false, std::memory_order_release);
     shared.ring_header.store(nullptr, std::memory_order_release);
     shared.ring_samples.store(nullptr, std::memory_order_release);
     audio_receiver_.Close();
 
     initialized_ = false;
     plugin_registered_ = false;
+    bank_generation_ = 0u;
     direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
     source_arg_order_atomic_.store(static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst),
                                    std::memory_order_release);
@@ -456,10 +490,56 @@ void EdmpEngine::Shutdown() {
     listener_bound_atomic_.store(false, std::memory_order_release);
     bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     aux_send_enabled_atomic_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
+        last_remote_volume_.reset();
+        last_local_volume_edit_ms_ = 0u;
+    }
 }
 
 void EdmpEngine::SetVolume(float volume) {
     GetGlobalAudioState().volume.store(std::clamp(volume, 0.0f, 1.0f), std::memory_order_release);
+}
+
+void EdmpEngine::SetIpcVolumeControlled(bool controlled) noexcept {
+    GetGlobalAudioState().ipc_volume_controlled.store(controlled, std::memory_order_release);
+}
+
+void EdmpEngine::SetVolumeLocal(float volume, std::uint64_t now_ms) {
+    const float clamped = std::clamp(volume, 0.0f, 1.0f);
+    {
+        std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
+        last_local_volume_edit_ms_ = now_ms;
+    }
+    SetVolume(clamped);
+}
+
+bool EdmpEngine::SyncRemoteVolume(float remote_volume, std::uint64_t now_ms) {
+    if (!std::isfinite(remote_volume)) {
+        return false;
+    }
+    const float clamped = std::clamp(remote_volume, 0.0f, 1.0f);
+    std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
+    if (!last_remote_volume_.has_value()) {
+        last_remote_volume_ = clamped;
+        SetVolume(clamped);
+        return true;
+    }
+    if (std::fabs(clamped - *last_remote_volume_) < 0.0005f) {
+        return false;
+    }
+    last_remote_volume_ = clamped;
+    if (last_local_volume_edit_ms_ > 0u && now_ms >= last_local_volume_edit_ms_ &&
+        (now_ms - last_local_volume_edit_ms_) < 300u) {
+        return false;
+    }
+    SetVolume(clamped);
+    return true;
+}
+
+void EdmpEngine::ResetRemoteVolumeSync() {
+    std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
+    last_remote_volume_.reset();
 }
 
 void EdmpEngine::SetMuted(bool muted) {
@@ -490,6 +570,7 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.aux_send_gain = aux_send_gain_atomic_.load(std::memory_order_acquire);
 
     const auto& shared = GetGlobalAudioState();
+    snap.volume = shared.volume.load(std::memory_order_relaxed);
     snap.debug_tone_enabled = shared.debug_test_tone.load(std::memory_order_relaxed);
     snap.create_plugin_calls = shared.create_plugin_calls.load(std::memory_order_relaxed);
     snap.create_param_calls = shared.create_param_calls.load(std::memory_order_relaxed);

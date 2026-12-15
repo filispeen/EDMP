@@ -31,6 +31,7 @@ struct TrackMetadata {
     std::uint64_t duration_ms = 0;
     std::uint64_t position_ms = 0;
     PlaybackState state = PlaybackState::Stopped;
+    std::optional<float> volume;
 };
 
 enum class ControlCommandType {

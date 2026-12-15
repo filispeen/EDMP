@@ -19,12 +19,12 @@ struct BkhdHeader {
 };
 
 struct HircBusEntry {
-    std::uint8_t hirc_type = 0;  // 0x07 = CAkBus, 0x08 = CAkAuxBus
+    std::uint8_t hirc_type = 0;  // 0x08 = CAkBus, 0x11 = CAkAuxBus
     std::uint32_t bus_id = 0;
     std::uint32_t parent_bus_id = 0;
 };
 
-// Parses HIRC CAkBus (0x07) and CAkAuxBus (0x08) IDs and parent OverrideBusIds from an in-memory .bnk buffer.
+// Parses HIRC CAkBus (0x08) and CAkAuxBus (0x11) IDs and parent OverrideBusIds from an in-memory .bnk buffer.
 [[nodiscard]] std::vector<HircBusEntry> ParseBankBusEntries(const void* data,
                                                             std::uint32_t size_bytes);
 
@@ -119,6 +119,11 @@ public:
     static void RecordCapturedBankGeneratorVersion(std::uint32_t version) noexcept;
     [[nodiscard]] static std::uint32_t CapturedBankGeneratorVersion() noexcept;
     static void ResetCapturedBankGeneratorVersion() noexcept;
+
+    // Tracks live CAkBus (0x08) IDs captured from Init.bnk.
+    static void RecordCapturedBusId(std::uint32_t bus_id);
+    [[nodiscard]] static bool HasCapturedBusId(std::uint32_t bus_id);
+    static void ResetCapturedBusIds();
 };
 
 }  // namespace edmp

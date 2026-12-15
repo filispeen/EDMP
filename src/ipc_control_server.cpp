@@ -56,7 +56,8 @@ public:
     explicit MiniJsonObjectParser(std::string_view src) : src_(src) {}
 
     bool Parse(const std::function<void(std::string_view key, std::string_view str_val,
-                                        std::optional<std::uint64_t> uint_val)>& on_field) {
+                                        std::optional<std::uint64_t> uint_val,
+                                        std::optional<double> num_val)>& on_field) {
         SkipWs();
         if (!Consume('{')) {
             return false;
@@ -89,13 +90,14 @@ public:
                 if (!ParseString(val)) {
                     return false;
                 }
-                on_field(key, val, std::nullopt);
+                on_field(key, val, std::nullopt, std::nullopt);
             } else if (std::isdigit(static_cast<unsigned char>(c))) {
-                std::uint64_t num = 0;
-                if (!ParseUint(num)) {
+                std::optional<std::uint64_t> uint_num;
+                double dbl_num = 0.0;
+                if (!ParseNumber(uint_num, dbl_num)) {
                     return false;
                 }
-                on_field(key, {}, num);
+                on_field(key, {}, uint_num, dbl_num);
             } else if (c == 't' || c == 'f' || c == 'n' || c == '-') {
                 if (!SkipPrimitive()) {
                     return false;
@@ -202,7 +204,7 @@ private:
         return false;
     }
 
-    bool ParseUint(std::uint64_t& out) noexcept {
+    bool ParseNumber(std::optional<std::uint64_t>& out_uint, double& out_double) noexcept {
         const std::size_t start = pos_;
         while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
             ++pos_;
@@ -210,8 +212,48 @@ private:
         if (pos_ == start) {
             return false;
         }
+        bool is_float = false;
+        if (pos_ < src_.size() && src_[pos_] == '.') {
+            is_float = true;
+            ++pos_;
+            const std::size_t frac_start = pos_;
+            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+                ++pos_;
+            }
+            if (pos_ == frac_start) {
+                return false;
+            }
+        }
+        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            is_float = true;
+            ++pos_;
+            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) {
+                ++pos_;
+            }
+            const std::size_t exp_start = pos_;
+            while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+                ++pos_;
+            }
+            if (pos_ == exp_start) {
+                return false;
+            }
+        }
+
+        if (!is_float) {
+            std::uint64_t u = 0;
+            const auto [ptr, ec] =
+                std::from_chars(src_.data() + start, src_.data() + pos_, u, 10);
+            if (ec != std::errc{} || ptr != src_.data() + pos_) {
+                return false;
+            }
+            out_uint = u;
+            out_double = static_cast<double>(u);
+            return true;
+        }
+
+        out_uint = std::nullopt;
         const auto [ptr, ec] =
-            std::from_chars(src_.data() + start, src_.data() + pos_, out, 10);
+            std::from_chars(src_.data() + start, src_.data() + pos_, out_double);
         return ec == std::errc{} && ptr == src_.data() + pos_;
     }
 
@@ -274,22 +316,25 @@ std::optional<ParsedControlMessage> ParseControlMessageLine(std::string_view lin
     ParsedControlMessage msg{};
     MiniJsonObjectParser parser(line);
     const bool ok = parser.Parse(
-        [&](std::string_view key, std::string_view str_val, std::optional<std::uint64_t> uint_val) {
+        [&](std::string_view key, std::string_view str_val, std::optional<std::uint64_t> uint_val,
+            std::optional<double> num_val) {
             // Allow-list strictly public metadata fields (Invariant 6)
-            if (key == "type" && !uint_val.has_value()) {
+            if (key == "type" && !num_val.has_value()) {
                 msg.type = std::string(str_val);
-            } else if (key == "title" && !uint_val.has_value()) {
+            } else if (key == "title" && !num_val.has_value()) {
                 msg.metadata.title = std::string(str_val);
-            } else if (key == "artist" && !uint_val.has_value()) {
+            } else if (key == "artist" && !num_val.has_value()) {
                 msg.metadata.artist = std::string(str_val);
-            } else if (key == "album" && !uint_val.has_value()) {
+            } else if (key == "album" && !num_val.has_value()) {
                 msg.metadata.album = std::string(str_val);
-            } else if (key == "state" && !uint_val.has_value()) {
+            } else if (key == "state" && !num_val.has_value()) {
                 msg.metadata.state = ParsePlaybackState(str_val);
             } else if (key == "duration_ms" && uint_val.has_value()) {
                 msg.metadata.duration_ms = *uint_val;
             } else if (key == "position_ms" && uint_val.has_value()) {
                 msg.metadata.position_ms = *uint_val;
+            } else if (key == "volume" && num_val.has_value() && std::isfinite(*num_val)) {
+                msg.metadata.volume = std::clamp(static_cast<float>(*num_val), 0.0f, 1.0f);
             }
         });
 
@@ -408,10 +453,17 @@ bool IpcControlServer::HandleIncomingLine(std::string_view line) {
     {
         std::lock_guard<std::mutex> lk(state_mutex_);
         if (parsed->type == "now_playing") {
+            const std::optional<float> prev_vol = latest_metadata_.volume;
             latest_metadata_ = parsed->metadata;
+            if (!latest_metadata_.volume.has_value()) {
+                latest_metadata_.volume = prev_vol;
+            }
         } else if (parsed->type == "state_changed") {
             latest_metadata_.state = parsed->metadata.state;
             latest_metadata_.position_ms = parsed->metadata.position_ms;
+            if (parsed->metadata.volume.has_value()) {
+                latest_metadata_.volume = parsed->metadata.volume;
+            }
         }
         snapshot = latest_metadata_;
         cb_copy = on_metadata_;

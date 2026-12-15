@@ -26,6 +26,7 @@ enum class AudioRenderState : std::uint32_t {
 // Shared atomic runtime state read/written by EdmpSourcePlugin::Execute() without locks.
 struct AudioEngineSharedState {
     std::atomic<float> volume{0.85f};
+    std::atomic<bool> ipc_volume_controlled{false};
     std::atomic<bool> muted{false};
     std::atomic<bool> debug_test_tone{false};
     std::atomic<std::uint32_t> disconnect_timeout_ms{250u};

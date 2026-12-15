@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 
 namespace edmp {
 
@@ -26,6 +27,7 @@ struct TelemetrySnapshot {
     bool aux_send_enabled = false;
     std::uint32_t aux_bus_id = 0u;
     float aux_send_gain = 0.5f;
+    float volume = 0.85f;
     RoutingMode routing_mode = RoutingMode::Direct;
     SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
     wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
@@ -57,6 +59,10 @@ struct TelemetrySnapshot {
 class EdmpEngine {
 public:
     static constexpr wwise::AkGameObjectID kEdmpGameObjectId = 0x45444D5000000001ULL;
+    // Verified from Elite Dangerous 4.5.0.0 Init.bnk (0x50c63a23, BKHD v135)
+    static constexpr std::uint32_t kDefaultMusicBusId = 0xEDF036D6u;    // "Music"
+    static constexpr std::uint32_t kDefaultGalNetBusId = 0xD4FC004Au;   // "Voice_Ship"
+    static constexpr std::uint32_t kDefaultCockpitBusId = 0x80C77EB0u;  // "CockpitAmbience"
 
     EdmpEngine() = default;
     ~EdmpEngine();
@@ -92,6 +98,10 @@ public:
     void Shutdown();
 
     void SetVolume(float volume);
+    void SetIpcVolumeControlled(bool controlled) noexcept;
+    void SetVolumeLocal(float volume, std::uint64_t now_ms);
+    bool SyncRemoteVolume(float remote_volume, std::uint64_t now_ms);
+    void ResetRemoteVolumeSync();
     void SetMuted(bool muted);
     void SetDebugTestTone(bool enabled);
     void UpdateClockTick(std::uint64_t now_ms) noexcept;
@@ -122,7 +132,7 @@ public:
 
 private:
     wwise::AkGameObjectID TargetGameObjectLocked() const noexcept;
-    std::uint32_t ResolveBusIdForMode(RoutingMode mode) const noexcept;
+    std::uint32_t ResolveBusIdForMode(RoutingMode mode) const;
     std::uint32_t EffectiveBankVersionLocked() const noexcept;
     bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
     void StopCurrentPlaybackLocked();
@@ -143,6 +153,7 @@ private:
     SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
     wwise::AkBankID loaded_bank_id_ = wwise::AK_INVALID_BANK_ID;
     wwise::AkPlayingID playing_id_ = wwise::AK_INVALID_PLAYING_ID;
+    std::uint32_t bank_generation_ = 0u;
 
     std::atomic<bool> initialized_atomic_{false};
     std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
@@ -154,6 +165,10 @@ private:
     std::atomic<bool> aux_send_enabled_atomic_{false};
     std::atomic<std::uint32_t> aux_bus_id_atomic_{0u};
     std::atomic<float> aux_send_gain_atomic_{0.5f};
+
+    mutable std::mutex volume_sync_mutex_;
+    std::optional<float> last_remote_volume_;
+    std::uint64_t last_local_volume_edit_ms_ = 0u;
 };
 
 }  // namespace edmp

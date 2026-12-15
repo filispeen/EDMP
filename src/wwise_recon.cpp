@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -75,7 +76,7 @@ std::vector<HircBusEntry> ParseBankBusEntries(const void* data, std::uint32_t si
                 if (sec_size < 4u || sec_size > chunk_end - payload_start) {
                     break;
                 }
-                if ((hirc_type == 0x07u || hirc_type == 0x08u) && sec_size >= 8u) {
+                if ((hirc_type == 0x08u || hirc_type == 0x12u) && sec_size >= 8u) {
                     const std::uint32_t bus_id = read_le32(bytes + payload_start);
                     const std::uint32_t parent_bus_id = read_le32(bytes + payload_start + 4u);
                     out.push_back(HircBusEntry{hirc_type, bus_id, parent_bus_id});
@@ -198,6 +199,8 @@ std::atomic<wwise::AkGameObjectID> g_captured_listener_id{wwise::AK_INVALID_GAME
 constexpr wwise::AkGameObjectID kEdmpOwnGameObjectId = 0x45444D5000000001ULL;
 std::atomic<bool> g_observed_game_event{false};
 std::atomic<std::uint32_t> g_captured_bank_version{0u};
+std::mutex g_bus_set_mutex;
+std::unordered_set<std::uint32_t> g_captured_bus_ids;
 
 
 std::uint64_t NowMs() noexcept {
@@ -416,6 +419,11 @@ void LogBankLoad(const char* tag, const void* data, wwise::AkUInt32 size, wwise:
         WwiseRecon::RecordCapturedBankGeneratorVersion(bkhd->bank_generator_version);
     }
     const auto buses = ParseBankBusEntries(data, size);
+    for (const auto& entry : buses) {
+        if (entry.hirc_type == 0x08u) {
+            WwiseRecon::RecordCapturedBusId(entry.bus_id);
+        }
+    }
 
     std::lock_guard<std::mutex> lk(g_log_mutex);
     std::ostringstream oss;
@@ -433,7 +441,7 @@ void LogBankLoad(const char* tag, const void* data, wwise::AkUInt32 size, wwise:
 
     for (const auto& entry : buses) {
         std::ostringstream bss;
-        bss << "InitBus type=" << (entry.hirc_type == 0x08u ? "AuxBus" : "Bus") << " id=0x"
+        bss << "InitBus type=" << (entry.hirc_type == 0x12u ? "AuxBus" : "Bus") << " id=0x"
             << std::hex << entry.bus_id << " parent=0x" << entry.parent_bus_id;
         WriteLogLocked(bss.str());
     }
@@ -618,6 +626,7 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
 
     g_observed_game_event.store(false, std::memory_order_release);
     g_captured_bank_version.store(0u, std::memory_order_release);
+    ResetCapturedBusIds();
 
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
@@ -733,6 +742,7 @@ void WwiseRecon::Uninstall() {
     g_captured_listener_id.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     g_observed_game_event.store(false, std::memory_order_release);
     g_captured_bank_version.store(0u, std::memory_order_release);
+    ResetCapturedBusIds();
 }
 
 void WwiseRecon::LogLine(const std::string& line) {
@@ -787,6 +797,26 @@ std::uint32_t WwiseRecon::CapturedBankGeneratorVersion() noexcept {
 
 void WwiseRecon::ResetCapturedBankGeneratorVersion() noexcept {
     g_captured_bank_version.store(0u, std::memory_order_release);
+}
+
+void WwiseRecon::RecordCapturedBusId(std::uint32_t bus_id) {
+    if (bus_id != 0u) {
+        std::lock_guard<std::mutex> lk(g_bus_set_mutex);
+        g_captured_bus_ids.insert(bus_id);
+    }
+}
+
+bool WwiseRecon::HasCapturedBusId(std::uint32_t bus_id) {
+    if (bus_id == 0u) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_bus_set_mutex);
+    return g_captured_bus_ids.find(bus_id) != g_captured_bus_ids.end();
+}
+
+void WwiseRecon::ResetCapturedBusIds() {
+    std::lock_guard<std::mutex> lk(g_bus_set_mutex);
+    g_captured_bus_ids.clear();
 }
 
 }  // namespace edmp

@@ -30,6 +30,7 @@ struct BankBuildParams {
     std::uint32_t plugin_company_id = wwise::EDMP_WWISE_COMPANY_ID;
     std::uint32_t plugin_id = wwise::EDMP_WWISE_PLUGIN_ID;
 
+    std::uint32_t fx_custom_id = WwiseFnv1_32("EDMP_Stream_FX");
     std::uint32_t sound_id = WwiseFnv1_32("EDMP_Stream_Sound");
     std::uint32_t play_action_id = WwiseFnv1_32("EDMP_Action_Play");
     std::uint32_t stop_action_id = WwiseFnv1_32("EDMP_Action_Stop");
@@ -47,7 +48,7 @@ struct BankValidationSummary {
 };
 
 // Builds a minimal in-memory Wwise SoundBank (.bnk) containing BKHD + HIRC
-// (CAkSound referencing EDMP's IAkSourcePlugin + OverrideBusID, Play/Stop Actions, Play/Stop Events).
+// (CAkFxCustom + CAkSound referencing EDMP's IAkSourcePlugin + OverrideBusID, Play/Stop Actions, Play/Stop Events).
 // Returns empty vector if bank_generator_version == 0 or override_bus_id == 0.
 [[nodiscard]] std::vector<std::uint8_t> BuildRoutingSoundBank(const BankBuildParams& params);
 

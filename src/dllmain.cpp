@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <mutex>
@@ -76,8 +77,8 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         buf, sizeof(buf),
         "Telemetry: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu init=%llu "
         "exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
-        "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d listener=%d(0x%llx) "
-        "playingId=%u mode=%s argOrder=%s",
+        "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d vol=%.2f "
+        "listener=%d(0x%llx) playingId=%u mode=%s argOrder=%s",
         static_cast<unsigned long long>(snap.create_plugin_calls),
         static_cast<unsigned long long>(snap.create_param_calls),
         static_cast<unsigned long long>(snap.param_init_calls),
@@ -90,7 +91,8 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         AudioRenderStateToString(snap.render_state), snap.ring_valid ? 1 : 0,
         snap.ring_available_frames, static_cast<unsigned long long>(snap.ring_write_idx),
         static_cast<unsigned long long>(snap.ring_read_idx), snap.ring_flags,
-        snap.ipc_connected ? 1 : 0, snap.debug_tone_enabled ? 1 : 0, snap.listener_bound ? 1 : 0,
+        snap.ipc_connected ? 1 : 0, snap.debug_tone_enabled ? 1 : 0,
+        static_cast<double>(snap.volume), snap.listener_bound ? 1 : 0,
         static_cast<unsigned long long>(snap.bound_listener_id), snap.playing_id,
         RoutingModeToString(snap.routing_mode),
         SourcePluginArgOrderToString(snap.source_arg_order));
@@ -211,7 +213,11 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     }
 
     if (engine_ok && cfg.ipc_enabled) {
-        const bool ipc_ok = g_control_server.Start();
+        const bool ipc_ok = g_control_server.Start([](const TrackMetadata& meta) {
+            if (meta.volume.has_value()) {
+                g_engine.SyncRemoteVolume(*meta.volume, EpochMs());
+            }
+        });
         LogMessage(std::string("IpcControlServer::Start=") + (ipc_ok ? "true" : "false") +
                    " pipe=\\\\.\\pipe\\EDMP_Control_v1");
         if (ipc_ok) {
@@ -229,6 +235,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
 
     std::uint64_t last_telemetry_log_ms = 0u;
     bool has_logged_telemetry = false;
+    bool prev_ipc_connected = false;
     TelemetrySnapshot prev_logged{};
 
     enum class PostInitProbeState : std::uint8_t {
@@ -249,6 +256,12 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         const std::uint64_t now_ms = EpochMs();
         g_engine.UpdateClockTick(now_ms);
+        const bool ipc_connected = g_control_server.IsClientConnected();
+        g_engine.SetIpcVolumeControlled(ipc_connected);
+        if (prev_ipc_connected && !ipc_connected) {
+            g_engine.ResetRemoteVolumeSync();
+        }
+        prev_ipc_connected = ipc_connected;
 
         // Deferred listener binding: once the game registers its active listener, bind EDMP's gameObj.
         if (WwiseRecon::HasCapturedListener()) {
@@ -345,7 +358,8 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                                  snap.listener_bound != prev_logged.listener_bound ||
                                  snap.render_state != prev_logged.render_state ||
                                  snap.playing_id != prev_logged.playing_id ||
-                                 snap.source_arg_order != prev_logged.source_arg_order;
+                                 snap.source_arg_order != prev_logged.source_arg_order ||
+                                 std::fabs(snap.volume - prev_logged.volume) > 0.005f;
             if (changed || snap.ipc_connected || snap.debug_tone_enabled) {
                 LogTelemetrySnapshot(snap);
                 prev_logged = snap;

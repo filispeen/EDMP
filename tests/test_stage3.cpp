@@ -3,6 +3,7 @@
 #include "wwise_recon.h"
 
 #include "test_check.h"
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -35,6 +36,7 @@ struct MockWwiseState {
     edmp::wwise::AkUInt32 last_play_arg2 = 0u;
     edmp::wwise::AkUInt32 last_stop_arg1 = 0u;
     edmp::wwise::AkUInt32 last_stop_arg2 = 0u;
+    std::vector<edmp::wwise::AkBankID> seen_bank_ids;
 };
 
 MockWwiseState g_mock{};
@@ -65,9 +67,12 @@ edmp::wwise::AKRESULT MockStopSourcePlugin(edmp::wwise::AkUInt32 arg1, edmp::wwi
     return edmp::wwise::AK_Success;
 }
 
-edmp::wwise::AKRESULT MockLoadBankCopy(const void*, edmp::wwise::AkUInt32,
+edmp::wwise::AKRESULT MockLoadBankCopy(const void* data, edmp::wwise::AkUInt32 size,
                                        edmp::wwise::AkBankID& out_id) {
     ++g_mock.load_bank_calls;
+    if (const auto hdr = edmp::ParseBkhdHeader(data, size); hdr.has_value()) {
+        g_mock.seen_bank_ids.push_back(hdr->bank_id);
+    }
     if (g_mock.next_load_bank_result == edmp::wwise::AK_Success) {
         out_id = 0xCAFEBABEu;
     }
@@ -211,7 +216,23 @@ void TestSoundBankBuilder() {
     EDMP_CHECK(summary.bank_generator_version == 135u);
     EDMP_CHECK(summary.bank_id == good.bank_id);
     EDMP_CHECK(summary.bkhd_chunk_size == 20u);
-    EDMP_CHECK(summary.hirc_object_count == 5u);
+    EDMP_CHECK(summary.hirc_object_count == 6u);
+
+    auto read_u32 = [&](std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(bytes[off]) |
+               (static_cast<std::uint32_t>(bytes[off + 1u]) << 8u) |
+               (static_cast<std::uint32_t>(bytes[off + 2u]) << 16u) |
+               (static_cast<std::uint32_t>(bytes[off + 3u]) << 24u);
+    };
+    const std::size_t obj0 = 8u + summary.bkhd_chunk_size + 12u;
+    EDMP_CHECK(bytes[obj0] == 0x11u);                   // CAkFxCustom first
+    EDMP_CHECK(read_u32(obj0 + 1u) == 19u);            // sec_size = ulID(4) + payload(15)
+    EDMP_CHECK(read_u32(obj0 + 5u) == good.fx_custom_id);
+    const std::size_t obj1 = obj0 + 5u + read_u32(obj0 + 1u);
+    EDMP_CHECK(bytes[obj1] == 0x02u);                   // CAkSound second
+    EDMP_CHECK(read_u32(obj1 + 5u) == good.sound_id);
+    // CAkSound AkBankSourceData: ulID(4) + ulPluginID(4) + StreamType(1) -> ulSourceID at +9
+    EDMP_CHECK(read_u32(obj1 + 5u + 9u) == good.fx_custom_id);
 }
 
 void TestEngineRoutingAndFailOpen() {
@@ -358,6 +379,87 @@ void TestSourcePluginArgOrderAndObservedGameEvent() {
     EDMP_CHECK(engine.ActiveSourcePluginArgOrder() == edmp::SourcePluginArgOrder::PluginFirst);
 }
 
+void TestLiveInitBusAutoRouting() {
+    g_mock = MockWwiseState{};
+    edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
+    edmp::WwiseRecon::ResetCapturedBusIds();
+
+    const auto api = MakeMockApi();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.routing_mode = edmp::RoutingMode::Direct;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Direct);
+
+    // Without live Init.bnk version or captured Bus IDs, switching to Music fails open to Direct
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Direct);
+    EDMP_CHECK(g_mock.load_bank_calls == 0);
+
+    // Simulate live Init.bnk discovery (version 135 + verified ED Bus IDs)
+    edmp::WwiseRecon::RecordCapturedBankGeneratorVersion(135u);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultMusicBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultGalNetBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultCockpitBusId);
+
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Music);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::GalNet));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::GalNet);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Cockpit);
+
+    EDMP_CHECK(g_mock.load_bank_calls == 3);
+    EDMP_CHECK(g_mock.post_event_calls == 3);
+    EDMP_CHECK(g_mock.seen_bank_ids.size() == 3u);
+    EDMP_CHECK(g_mock.seen_bank_ids[0] != g_mock.seen_bank_ids[1]);
+    EDMP_CHECK(g_mock.seen_bank_ids[1] != g_mock.seen_bank_ids[2]);
+    EDMP_CHECK(g_mock.seen_bank_ids[0] != g_mock.seen_bank_ids[2]);
+
+    engine.Shutdown();
+    edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
+    edmp::WwiseRecon::ResetCapturedBusIds();
+}
+
+void TestBidirectionalVolumeSync() {
+    g_mock = MockWwiseState{};
+    const auto api = MakeMockApi();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.volume = 0.85f;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(std::fabs(engine.GetTelemetrySnapshot(true).volume - 0.85f) < 1e-4f);
+
+    // 1. Initial remote sync overrides EDMP default to match ytm-rs
+    EDMP_CHECK(engine.SyncRemoteVolume(0.42f, 1000u));
+    EDMP_CHECK(std::fabs(engine.GetTelemetrySnapshot(true).volume - 0.42f) < 1e-4f);
+
+    // 2. Repeated identical remote ticks are ignored
+    EDMP_CHECK(!engine.SyncRemoteVolume(0.42f, 1250u));
+
+    // 3. Local EDMP slider edit sets volume and blocks stale remote values inside 300ms grace window
+    engine.SetVolumeLocal(0.75f, 2000u);
+    EDMP_CHECK(std::fabs(engine.GetTelemetrySnapshot(true).volume - 0.75f) < 1e-4f);
+    EDMP_CHECK(!engine.SyncRemoteVolume(0.45f, 2100u));
+    EDMP_CHECK(std::fabs(engine.GetTelemetrySnapshot(true).volume - 0.75f) < 1e-4f);
+
+    // 4. Remote change after 300ms grace window updates EDMP slider
+    EDMP_CHECK(engine.SyncRemoteVolume(0.30f, 2400u));
+    EDMP_CHECK(std::fabs(engine.GetTelemetrySnapshot(true).volume - 0.30f) < 1e-4f);
+
+    // 5. ResetRemoteVolumeSync allows re-syncing the same value on reconnect
+    engine.SetVolumeLocal(0.60f, 3000u);
+    engine.ResetRemoteVolumeSync();
+    EDMP_CHECK(engine.SyncRemoteVolume(0.30f, 4000u));
+    EDMP_CHECK(std::fabs(engine.GetTelemetrySnapshot(true).volume - 0.30f) < 1e-4f);
+
+    engine.Shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +468,8 @@ int main() {
     TestSoundBankBuilder();
     TestEngineRoutingAndFailOpen();
     TestSourcePluginArgOrderAndObservedGameEvent();
+    TestLiveInitBusAutoRouting();
+    TestBidirectionalVolumeSync();
     std::cout << "[PASS] Stage 3 tests (Wwise ABI layout, FNV-1-32, BKHD+HIRC builder, listener binding, EdmpEngine routing & fail-open)\n";
     return 0;
 }

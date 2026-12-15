@@ -327,12 +327,16 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         }
     }
 
-    // Apply volume gain
+    // Apply volume gain (skip PCM scaling when ytm-rs already controls stream volume pre-tap)
     if (produced > 0u) {
-        for (std::uint32_t i = 0; i < produced; ++i) {
-            out_l[i] *= volume;
-            if (out_r) {
-                out_r[i] *= volume;
+        const float pcm_gain =
+            state_->ipc_volume_controlled.load(std::memory_order_relaxed) ? 1.0f : volume;
+        if (pcm_gain != 1.0f) {
+            for (std::uint32_t i = 0; i < produced; ++i) {
+                out_l[i] *= pcm_gain;
+                if (out_r) {
+                    out_r[i] *= pcm_gain;
+                }
             }
         }
         last_l_ = out_l[produced - 1u];

@@ -212,31 +212,31 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     push_u32(bank, 0u);
     push_u32(bank, 0u);
 
-    // HIRC chunk with 4 objects: CAkSound(0x02), CAkBus(0x07), CAkBus(0x07), CAkAuxBus(0x08)
+    // HIRC chunk with 4 objects: CAkActorMixer(0x07), CAkBus(0x08), CAkBus(0x08), CAkAuxBus(0x12)
     std::vector<std::uint8_t> hirc;
     push_u32(hirc, 4u);
 
-    // 1) CAkSound (ignored by ParseBankBusEntries)
-    hirc.push_back(0x02u);
+    // 1) CAkActorMixer (0x07 - ignored by ParseBankBusEntries)
+    hirc.push_back(0x07u);
     push_u32(hirc, 8u);
     push_u32(hirc, 0xAAAAAAAAu);
     push_u32(hirc, 0xBBBBBBBBu);
 
-    // 2) Master Bus (0x07)
-    hirc.push_back(0x07u);
+    // 2) Master Bus (0x08)
+    hirc.push_back(0x08u);
     push_u32(hirc, 12u);
     push_u32(hirc, 0x8E9EFDA3u);
     push_u32(hirc, 0u);
     push_u32(hirc, 0u);
 
-    // 3) Child Bus (0x07)
-    hirc.push_back(0x07u);
+    // 3) Child Bus (0x08)
+    hirc.push_back(0x08u);
     push_u32(hirc, 8u);
     push_u32(hirc, 0x11223344u);
     push_u32(hirc, 0x8E9EFDA3u);
 
-    // 4) AuxBus (0x08)
-    hirc.push_back(0x08u);
+    // 4) AuxBus (0x12)
+    hirc.push_back(0x12u);
     push_u32(hirc, 8u);
     push_u32(hirc, 0x31E1F146u);
     push_u32(hirc, 0x8E9EFDA3u);
@@ -247,9 +247,9 @@ void TestParseBankBusEntriesAndCapturedVersion() {
 
     const auto buses = edmp::ParseBankBusEntries(bank.data(), static_cast<std::uint32_t>(bank.size()));
     EDMP_CHECK(buses.size() == 3u);
-    EDMP_CHECK(buses[0].hirc_type == 0x07u && buses[0].bus_id == 0x8E9EFDA3u && buses[0].parent_bus_id == 0u);
-    EDMP_CHECK(buses[1].hirc_type == 0x07u && buses[1].bus_id == 0x11223344u && buses[1].parent_bus_id == 0x8E9EFDA3u);
-    EDMP_CHECK(buses[2].hirc_type == 0x08u && buses[2].bus_id == 0x31E1F146u && buses[2].parent_bus_id == 0x8E9EFDA3u);
+    EDMP_CHECK(buses[0].hirc_type == 0x08u && buses[0].bus_id == 0x8E9EFDA3u && buses[0].parent_bus_id == 0u);
+    EDMP_CHECK(buses[1].hirc_type == 0x08u && buses[1].bus_id == 0x11223344u && buses[1].parent_bus_id == 0x8E9EFDA3u);
+    EDMP_CHECK(buses[2].hirc_type == 0x12u && buses[2].bus_id == 0x31E1F146u && buses[2].parent_bus_id == 0x8E9EFDA3u);
 
     EDMP_CHECK(edmp::ParseBankBusEntries(nullptr, 100u).empty());
     EDMP_CHECK(edmp::ParseBankBusEntries(bank.data(), 10u).empty());
@@ -262,6 +262,16 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     EDMP_CHECK(edmp::WwiseRecon::CapturedBankGeneratorVersion() == 135u);
     edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
     EDMP_CHECK(edmp::WwiseRecon::CapturedBankGeneratorVersion() == 0u);
+
+    edmp::WwiseRecon::ResetCapturedBusIds();
+    EDMP_CHECK(!edmp::WwiseRecon::HasCapturedBusId(0xEDF036D6u));
+    edmp::WwiseRecon::RecordCapturedBusId(0u);
+    EDMP_CHECK(!edmp::WwiseRecon::HasCapturedBusId(0u));
+    edmp::WwiseRecon::RecordCapturedBusId(0xEDF036D6u);
+    EDMP_CHECK(edmp::WwiseRecon::HasCapturedBusId(0xEDF036D6u));
+    EDMP_CHECK(!edmp::WwiseRecon::HasCapturedBusId(0x12345678u));
+    edmp::WwiseRecon::ResetCapturedBusIds();
+    EDMP_CHECK(!edmp::WwiseRecon::HasCapturedBusId(0xEDF036D6u));
 }
 
 }  // namespace

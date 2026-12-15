@@ -52,6 +52,21 @@ void AppendHircObject(ByteWriter& hirc, std::uint8_t hirc_type, std::uint32_t ob
     hirc.WriteBytes(body);
 }
 
+// Builds minimal CAkFxCustom (type 0x11) payload matching CAkFxBase::SetInitialValues (Wwise 2019.2 v135).
+std::vector<std::uint8_t> BuildFxCustomPayload(const BankBuildParams& params) {
+    ByteWriter w;
+    const std::uint32_t fx_id = wwise::MakeWwisePluginId(
+        wwise::AkPluginTypeSource, params.plugin_company_id, params.plugin_id);
+    w.WriteU32(fx_id);  // fxID (CAkEffectsMgr::AllocParams)
+    w.WriteU32(0u);     // uSize = 0 (EdmpSourcePluginParam has no serialized block)
+    w.WriteU8(0u);      // uNumBankData = 0
+    w.WriteU16(0u);     // uNumRTPC = 0
+    w.WriteU8(0u);      // StateChunk::ulNumStateProps = 0
+    w.WriteU8(0u);      // StateChunk::ulNumStateGroups = 0
+    w.WriteU16(0u);     // uNumPropertyValues = 0
+    return w.Take();
+}
+
 // Builds minimal CAkSound (type 0x02) payload referencing EDMP's IAkSourcePlugin + OverrideBusID.
 // Targets Wwise 2019.2 - 2021.1 HIRC v134..141 schema.
 std::vector<std::uint8_t> BuildSoundPayload(const BankBuildParams& params) {
@@ -60,17 +75,18 @@ std::vector<std::uint8_t> BuildSoundPayload(const BankBuildParams& params) {
     // AkBankSourceData:
     // - ulPluginID (encoded type | company | plugin)
     // - StreamType (0 = Embedded / Source Plugin)
-    // - ulSourceID
+    // - ulSourceID (CAkFxCustom object ID)
     // - uInMemoryMediaSize (0 for source plugin)
     // - uSourceBits (0)
-    // - uParamSize (0 — EdmpSourcePluginParam has no serialized block)
+    // - uParamSize (0 — causes SetInitialValues to resolve CAkFxCustom by ulSourceID)
     const std::uint32_t encoded_plugin_id = wwise::MakeWwisePluginId(
         wwise::AkPluginTypeSource, params.plugin_company_id, params.plugin_id);
     w.WriteU32(encoded_plugin_id);
     w.WriteU8(0u);
-    w.WriteU32(params.sound_id);
+    w.WriteU32(params.fx_custom_id);
     w.WriteU32(0u);
     w.WriteU8(0u);
+    w.WriteU32(0u);  // uParamSize (required for AkPluginTypeSource, verified in LoadSource)
 
     // NodeBaseParams (minimal Wwise 2019.2+ layout):
     // - NodeInitialFxParams: bIsOverrideParentFX(0), uNumFx(0)
@@ -90,8 +106,9 @@ std::vector<std::uint8_t> BuildSoundPayload(const BankBuildParams& params) {
     w.WriteU8(0u);
     // - PositioningParams: uBitsPositioning (0 = 2D / non-spatialized default)
     w.WriteU8(0u);
-    // - AuxParams: byBitVector (0)
+    // - AuxParams: byBitVector (0), reflectionsAuxBus (0)
     w.WriteU8(0u);
+    w.WriteU32(0u);  // reflectionsAuxBus (unconditional in Wwise 2019.2 v135 SetAuxParams)
     // - AdvSettingsParams: byBitVector(0), eVirtualQueueBehavior(0), u16MaxNumInstance(0),
     //   eBelowThresholdBehavior(0), byBitVector2(0)
     w.WriteU8(0u);
@@ -155,10 +172,11 @@ std::vector<std::uint8_t> BuildRoutingSoundBank(const BankBuildParams& params) {
     bkhd_body.WriteU16(0u);   // bDeviceAllocated
     bkhd_body.WriteU32(0u);   // dwProjectID
 
-    // 2. HIRC chunk (5 objects: CAkSound, Play Action, Stop Action, Play Event, Stop Event)
+    // 2. HIRC chunk (6 objects: CAkFxCustom, CAkSound, Play Action, Stop Action, Play Event, Stop Event)
     ByteWriter hirc_body;
-    hirc_body.WriteU32(5u);
+    hirc_body.WriteU32(6u);
 
+    AppendHircObject(hirc_body, 0x11u, params.fx_custom_id, BuildFxCustomPayload(params));
     AppendHircObject(hirc_body, 0x02u, params.sound_id, BuildSoundPayload(params));
     AppendHircObject(hirc_body, 0x03u, params.play_action_id,
                      BuildActionPayload(0x0403u, params.sound_id, params.bank_id));

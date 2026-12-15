@@ -3,6 +3,7 @@
 #include "test_check.h"
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -37,16 +38,37 @@ void TestValidNowPlayingAndStateChanged() {
 
     // Extra unknown fields (e.g. accidental private fields) must be ignored cleanly
     const char* msg1 =
-        R"({"type":"now_playing","title":"Blue Danube","artist":"Johann Strauss II","album":"Frontier Classics","duration_ms":594000,"position_ms":12345,"state":"playing","ignored_secret":"never_stored"})";
+        R"({"type":"now_playing","title":"Blue Danube","artist":"Johann Strauss II","album":"Frontier Classics","duration_ms":594000,"position_ms":12345,"state":"playing","volume":0.625,"ignored_secret":"never_stored"})";
     EDMP_CHECK(server.HandleIncomingLine(msg1));
+    EDMP_CHECK(server.LatestMetadata().volume.has_value());
+    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 0.625f) < 1e-4f);
 
+    // Omitting volume preserves the previously synchronized volume
     const char* msg2 = R"({"type":"state_changed","state":"paused","position_ms":45000})";
     EDMP_CHECK(server.HandleIncomingLine(msg2));
+    EDMP_CHECK(server.LatestMetadata().volume.has_value());
+    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 0.625f) < 1e-4f);
+
+    // state_changed with explicit integer or out-of-range volume updates & clamps to [0, 1]
+    const char* msg3 = R"({"type":"state_changed","state":"playing","position_ms":46000,"volume":1})";
+    EDMP_CHECK(server.HandleIncomingLine(msg3));
+    EDMP_CHECK(server.LatestMetadata().volume.has_value());
+    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 1.0f) < 1e-4f);
+
+    const char* msg4 = R"({"type":"state_changed","state":"paused","position_ms":45000,"volume":2.5})";
+    EDMP_CHECK(server.HandleIncomingLine(msg4));
+    EDMP_CHECK(server.LatestMetadata().volume.has_value());
+    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 1.0f) < 1e-4f);
+
+    const char* msg5 = R"({"type":"state_changed","state":"paused","position_ms":45000,"volume":0.35})";
+    EDMP_CHECK(server.HandleIncomingLine(msg5));
 
     const auto latest = server.LatestMetadata();
     EDMP_CHECK(latest.title == "Blue Danube");
     EDMP_CHECK(latest.state == edmp::PlaybackState::Paused);
     EDMP_CHECK(latest.position_ms == 45000u);
+    EDMP_CHECK(latest.volume.has_value());
+    EDMP_CHECK(std::fabs(*latest.volume - 0.35f) < 1e-4f);
     server.Stop();
 }
 
