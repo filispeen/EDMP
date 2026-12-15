@@ -1,0 +1,554 @@
+#include "ipc_control_server.h"
+#include "wwise_recon.h"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <iomanip>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
+
+namespace edmp {
+namespace {
+
+constexpr std::size_t kMaxOutgoingQueue = 64u;
+constexpr std::size_t kMaxFieldBytes = 512u;
+
+std::string EscapeJsonString(std::string_view input) {
+    std::string out;
+    out.reserve(input.size() + 8u);
+    for (char ch : input) {
+        switch (ch) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (static_cast<unsigned char>(ch) >= 0x20u) {
+                    out.push_back(ch);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+class MiniJsonObjectParser {
+public:
+    explicit MiniJsonObjectParser(std::string_view src) : src_(src) {}
+
+    bool Parse(const std::function<void(std::string_view key, std::string_view str_val,
+                                        std::optional<std::uint64_t> uint_val)>& on_field) {
+        SkipWs();
+        if (!Consume('{')) {
+            return false;
+        }
+        SkipWs();
+        if (Consume('}')) {
+            SkipWs();
+            return pos_ == src_.size();
+        }
+
+        while (pos_ < src_.size()) {
+            SkipWs();
+            std::string key;
+            if (!ParseString(key)) {
+                return false;
+            }
+            SkipWs();
+            if (!Consume(':')) {
+                return false;
+            }
+            SkipWs();
+
+            if (pos_ >= src_.size()) {
+                return false;
+            }
+
+            const char c = src_[pos_];
+            if (c == '"') {
+                std::string val;
+                if (!ParseString(val)) {
+                    return false;
+                }
+                on_field(key, val, std::nullopt);
+            } else if (std::isdigit(static_cast<unsigned char>(c))) {
+                std::uint64_t num = 0;
+                if (!ParseUint(num)) {
+                    return false;
+                }
+                on_field(key, {}, num);
+            } else if (c == 't' || c == 'f' || c == 'n' || c == '-') {
+                if (!SkipPrimitive()) {
+                    return false;
+                }
+            } else {
+                // Reject nested objects/arrays in control protocol lines
+                return false;
+            }
+
+            SkipWs();
+            if (Consume(',')) {
+                continue;
+            }
+            if (Consume('}')) {
+                SkipWs();
+                return pos_ == src_.size();
+            }
+            return false;
+        }
+        return false;
+    }
+
+private:
+    void SkipWs() noexcept {
+        while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) {
+            ++pos_;
+        }
+    }
+
+    bool Consume(char expected) noexcept {
+        if (pos_ < src_.size() && src_[pos_] == expected) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+
+    bool ParseString(std::string& out) {
+        if (!Consume('"')) {
+            return false;
+        }
+        out.clear();
+        while (pos_ < src_.size()) {
+            const char ch = src_[pos_++];
+            if (ch == '"') {
+                return true;
+            }
+            if (ch == '\\') {
+                if (pos_ >= src_.size()) {
+                    return false;
+                }
+                const char esc = src_[pos_++];
+                char decoded = esc;
+                switch (esc) {
+                    case '"':
+                    case '\\':
+                    case '/':
+                        decoded = esc;
+                        break;
+                    case 'n':
+                        decoded = '\n';
+                        break;
+                    case 'r':
+                        decoded = '\r';
+                        break;
+                    case 't':
+                        decoded = '\t';
+                        break;
+                    case 'u': {
+                        if (pos_ + 4u > src_.size()) {
+                            return false;
+                        }
+                        std::uint32_t cp = 0;
+                        const auto [ptr, ec] =
+                            std::from_chars(src_.data() + pos_, src_.data() + pos_ + 4u, cp, 16);
+                        if (ec != std::errc{} || ptr != src_.data() + pos_ + 4u) {
+                            return false;
+                        }
+                        pos_ += 4u;
+                        decoded = (cp >= 0x20u && cp < 0x7Fu) ? static_cast<char>(cp) : '?';
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+                if (out.size() < kMaxFieldBytes) {
+                    out.push_back(decoded);
+                }
+            } else {
+                if (static_cast<unsigned char>(ch) < 0x20u) {
+                    return false;
+                }
+                if (out.size() < kMaxFieldBytes) {
+                    out.push_back(ch);
+                }
+            }
+        }
+        return false;
+    }
+
+    bool ParseUint(std::uint64_t& out) noexcept {
+        const std::size_t start = pos_;
+        while (pos_ < src_.size() && std::isdigit(static_cast<unsigned char>(src_[pos_]))) {
+            ++pos_;
+        }
+        if (pos_ == start) {
+            return false;
+        }
+        const auto [ptr, ec] =
+            std::from_chars(src_.data() + start, src_.data() + pos_, out, 10);
+        return ec == std::errc{} && ptr == src_.data() + pos_;
+    }
+
+    bool SkipPrimitive() noexcept {
+        const std::size_t start = pos_;
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_];
+            if (c == ',' || c == '}' || std::isspace(static_cast<unsigned char>(c))) {
+                break;
+            }
+            ++pos_;
+        }
+        const std::string_view token = src_.substr(start, pos_ - start);
+        if (token == "true" || token == "false" || token == "null") {
+            return true;
+        }
+        // Negative/float number
+        if (!token.empty() && token.front() == '-') {
+            return token.size() > 1u;
+        }
+        return false;
+    }
+
+    std::string_view src_;
+    std::size_t pos_ = 0;
+};
+
+}  // namespace
+
+PlaybackState ParsePlaybackState(std::string_view s) noexcept {
+    if (s == "playing") {
+        return PlaybackState::Playing;
+    }
+    if (s == "paused") {
+        return PlaybackState::Paused;
+    }
+    return PlaybackState::Stopped;
+}
+
+const char* PlaybackStateToString(PlaybackState state) noexcept {
+    switch (state) {
+        case PlaybackState::Playing:
+            return "playing";
+        case PlaybackState::Paused:
+            return "paused";
+        case PlaybackState::Stopped:
+        default:
+            return "stopped";
+    }
+}
+
+std::optional<ParsedControlMessage> ParseControlMessageLine(std::string_view line) {
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+        line.remove_suffix(1);
+    }
+    if (line.empty() || line.size() > ipc::kMaxControlLineBytes) {
+        return std::nullopt;
+    }
+
+    ParsedControlMessage msg{};
+    MiniJsonObjectParser parser(line);
+    const bool ok = parser.Parse(
+        [&](std::string_view key, std::string_view str_val, std::optional<std::uint64_t> uint_val) {
+            // Allow-list strictly public metadata fields (Invariant 6)
+            if (key == "type" && !uint_val.has_value()) {
+                msg.type = std::string(str_val);
+            } else if (key == "title" && !uint_val.has_value()) {
+                msg.metadata.title = std::string(str_val);
+            } else if (key == "artist" && !uint_val.has_value()) {
+                msg.metadata.artist = std::string(str_val);
+            } else if (key == "album" && !uint_val.has_value()) {
+                msg.metadata.album = std::string(str_val);
+            } else if (key == "state" && !uint_val.has_value()) {
+                msg.metadata.state = ParsePlaybackState(str_val);
+            } else if (key == "duration_ms" && uint_val.has_value()) {
+                msg.metadata.duration_ms = *uint_val;
+            } else if (key == "position_ms" && uint_val.has_value()) {
+                msg.metadata.position_ms = *uint_val;
+            }
+        });
+
+    if (!ok || (msg.type != "now_playing" && msg.type != "state_changed")) {
+        return std::nullopt;
+    }
+    return msg;
+}
+
+std::string SerializeControlCommand(const ControlCommand& cmd) {
+    std::ostringstream oss;
+    switch (cmd.type) {
+        case ControlCommandType::PlayPause:
+            oss << "{\"cmd\":\"play_pause\"}\n";
+            break;
+        case ControlCommandType::Next:
+            oss << "{\"cmd\":\"next\"}\n";
+            break;
+        case ControlCommandType::Prev:
+            oss << "{\"cmd\":\"prev\"}\n";
+            break;
+        case ControlCommandType::SeekMs:
+            oss << "{\"cmd\":\"seek_ms\",\"value\":" << cmd.seek_ms << "}\n";
+            break;
+        case ControlCommandType::SetVolume: {
+            const float clamped = std::clamp(cmd.volume, 0.0f, 1.0f);
+            oss << "{\"cmd\":\"set_volume\",\"value\":" << std::fixed << std::setprecision(3)
+                << clamped << "}\n";
+            break;
+        }
+        case ControlCommandType::StatusUpdate:
+            oss << "{\"type\":\"edmp_status\",\"bus\":\"" << EscapeJsonString(cmd.active_bus)
+                << "\"}\n";
+            break;
+    }
+    return oss.str();
+}
+
+IpcControlServer::~IpcControlServer() { Stop(); }
+
+bool IpcControlServer::Start(MetadataCallback on_metadata) {
+    if (running_.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        on_metadata_ = std::move(on_metadata);
+    }
+
+#ifdef _WIN32
+    stop_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_event_) {
+        running_.store(false, std::memory_order_release);
+        return false;
+    }
+    worker_ = std::thread(&IpcControlServer::ServerLoop, this);
+#endif
+    return true;
+}
+
+void IpcControlServer::Stop() {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+#ifdef _WIN32
+    if (stop_event_) {
+        ::SetEvent(static_cast<HANDLE>(stop_event_));
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    if (stop_event_) {
+        ::CloseHandle(static_cast<HANDLE>(stop_event_));
+        stop_event_ = nullptr;
+    }
+#endif
+    client_connected_.store(false, std::memory_order_release);
+}
+
+void IpcControlServer::EnqueueCommand(const ControlCommand& cmd) {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if (outgoing_queue_.size() >= kMaxOutgoingQueue) {
+        outgoing_queue_.pop_front();
+    }
+    outgoing_queue_.push_back(SerializeControlCommand(cmd));
+}
+
+bool IpcControlServer::HandleIncomingLine(std::string_view line) {
+    const auto parsed = ParseControlMessageLine(line);
+    if (!parsed.has_value()) {
+        return false;
+    }
+
+    MetadataCallback cb_copy;
+    TrackMetadata snapshot;
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (parsed->type == "now_playing") {
+            latest_metadata_ = parsed->metadata;
+        } else if (parsed->type == "state_changed") {
+            latest_metadata_.state = parsed->metadata.state;
+            latest_metadata_.position_ms = parsed->metadata.position_ms;
+        }
+        snapshot = latest_metadata_;
+        cb_copy = on_metadata_;
+    }
+
+    if (cb_copy) {
+        cb_copy(snapshot);
+    }
+    return true;
+}
+
+TrackMetadata IpcControlServer::LatestMetadata() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return latest_metadata_;
+}
+
+std::size_t IpcControlServer::PendingOutgoingCount() const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    return outgoing_queue_.size();
+}
+
+std::optional<std::string> IpcControlServer::PopOutgoingLocked() {
+    if (outgoing_queue_.empty()) {
+        return std::nullopt;
+    }
+    std::string front = std::move(outgoing_queue_.front());
+    outgoing_queue_.pop_front();
+    return front;
+}
+
+void IpcControlServer::ServerLoop() {
+#ifdef _WIN32
+    HANDLE hStop = static_cast<HANDLE>(stop_event_);
+    HANDLE hIoEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hIoEvent) {
+        return;
+    }
+
+    while (running_.load(std::memory_order_acquire)) {
+        HANDLE hPipe = ::CreateNamedPipeW(
+            ipc::kControlPipeNameW,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            static_cast<DWORD>(ipc::kMaxControlLineBytes * 2u),
+            static_cast<DWORD>(ipc::kMaxControlLineBytes * 2u),
+            0,
+            nullptr);
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            ::WaitForSingleObject(hStop, 250);
+            continue;
+        }
+
+        OVERLAPPED ov{};
+        ov.hEvent = hIoEvent;
+        ::ResetEvent(hIoEvent);
+
+        BOOL connected = ::ConnectNamedPipe(hPipe, &ov);
+        if (!connected) {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {hStop, hIoEvent};
+                const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                if (w != WAIT_OBJECT_0 + 1) {
+                    ::CancelIoEx(hPipe, &ov);
+                    ::CloseHandle(hPipe);
+                    break;
+                }
+                DWORD dummy = 0;
+                connected = ::GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
+            } else if (err == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+            }
+        }
+
+        if (!connected) {
+            ::CloseHandle(hPipe);
+            continue;
+        }
+
+        client_connected_.store(true, std::memory_order_release);
+        std::string read_accum;
+        char chunk[1024];
+
+        while (running_.load(std::memory_order_acquire)) {
+            // Drain outgoing commands first
+            for (;;) {
+                std::optional<std::string> out_msg;
+                {
+                    std::lock_guard<std::mutex> lk(state_mutex_);
+                    out_msg = PopOutgoingLocked();
+                }
+                if (!out_msg.has_value()) {
+                    break;
+                }
+                OVERLAPPED wov{};
+                wov.hEvent = hIoEvent;
+                ::ResetEvent(hIoEvent);
+                DWORD written = 0;
+                BOOL wok = ::WriteFile(hPipe, out_msg->data(), static_cast<DWORD>(out_msg->size()),
+                                       &written, &wov);
+                if (!wok && ::GetLastError() == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = {hStop, hIoEvent};
+                    if (::WaitForMultipleObjects(2, waits, FALSE, 200) == WAIT_OBJECT_0 + 1) {
+                        wok = ::GetOverlappedResult(hPipe, &wov, &written, FALSE);
+                    } else {
+                        ::CancelIoEx(hPipe, &wov);
+                        wok = FALSE;
+                    }
+                }
+                if (!wok) {
+                    goto disconnect_client;
+                }
+            }
+
+            // Non-blocking / timed overlapped read
+            OVERLAPPED rov{};
+            rov.hEvent = hIoEvent;
+            ::ResetEvent(hIoEvent);
+            DWORD bytes_read = 0;
+            BOOL rok = ::ReadFile(hPipe, chunk, sizeof(chunk), &bytes_read, &rov);
+            if (!rok) {
+                const DWORD err = ::GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = {hStop, hIoEvent};
+                    const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, 50);
+                    if (w == WAIT_OBJECT_0) {
+                        ::CancelIoEx(hPipe, &rov);
+                        break;
+                    }
+                    if (w == WAIT_TIMEOUT) {
+                        ::CancelIoEx(hPipe, &rov);
+                        continue;
+                    }
+                    rok = ::GetOverlappedResult(hPipe, &rov, &bytes_read, FALSE);
+                }
+            }
+            if (!rok || bytes_read == 0u) {
+                break;
+            }
+
+            read_accum.append(chunk, bytes_read);
+            if (read_accum.size() > ipc::kMaxControlLineBytes * 2u) {
+                read_accum.clear();  // Drop runaway line safely
+                continue;
+            }
+
+            std::size_t nl = 0;
+            while ((nl = read_accum.find('\n')) != std::string::npos) {
+                const std::string line = read_accum.substr(0, nl);
+                read_accum.erase(0, nl + 1u);
+                HandleIncomingLine(line);
+            }
+        }
+
+    disconnect_client:
+        client_connected_.store(false, std::memory_order_release);
+        ::DisconnectNamedPipe(hPipe);
+        ::CloseHandle(hPipe);
+    }
+
+    ::CloseHandle(hIoEvent);
+#endif
+}
+
+}  // namespace edmp
