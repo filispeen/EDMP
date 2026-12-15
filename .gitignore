@@ -1,0 +1,21 @@
+# Build directories
+build/
+build-*/
+out/
+.vs/
+.vscode/
+*.user
+
+# Compiled artifacts
+*.dll
+*.exe
+*.pdb
+*.map
+*.lib
+*.exp
+*.obj
+*.ilk
+
+# Runtime logs & dumps
+*.log
+wwise_exports_current.txt
