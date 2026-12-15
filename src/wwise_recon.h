@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace edmp {
 
@@ -16,6 +17,16 @@ struct BkhdHeader {
     std::uint32_t bank_generator_version = 0;
     std::uint32_t bank_id = 0;
 };
+
+struct HircBusEntry {
+    std::uint8_t hirc_type = 0;  // 0x07 = CAkBus, 0x08 = CAkAuxBus
+    std::uint32_t bus_id = 0;
+    std::uint32_t parent_bus_id = 0;
+};
+
+// Parses HIRC CAkBus (0x07) and CAkAuxBus (0x08) IDs and parent OverrideBusIds from an in-memory .bnk buffer.
+[[nodiscard]] std::vector<HircBusEntry> ParseBankBusEntries(const void* data,
+                                                            std::uint32_t size_bytes);
 
 // Parses the leading BKHD chunk of a Wwise SoundBank buffer.
 [[nodiscard]] std::optional<BkhdHeader> ParseBkhdHeader(const void* data,
@@ -89,9 +100,6 @@ public:
     static void LogLine(const std::string& line);
     static bool IsInstalled() noexcept;
 
-    // Registers AK::Monitor::SetLocalOutput to capture internal Wwise errors (cleared on Uninstall).
-    static bool InstallMonitorLocalOutput(const WwiseApi& api);
-
     // Safely dumps leading machine-code bytes of a resolved Wwise export into edmp_recon.log.
     static void LogExportBytes(const char* label, const void* fn_ptr, std::size_t max_bytes = 96u);
 
@@ -100,6 +108,17 @@ public:
     [[nodiscard]] static wwise::AkGameObjectID CapturedListenerId() noexcept;
     [[nodiscard]] static bool HasCapturedListener() noexcept;
     static void ResetCapturedListener() noexcept;
+
+    // Tracks whether the game itself has posted a real PostEvent (implying Init.bnk / Master Bus loaded).
+    static void RecordObservedPostEvent(wwise::AkGameObjectID game_obj,
+                                        wwise::AkPlayingID playing_id) noexcept;
+    [[nodiscard]] static bool HasObservedGameEvent() noexcept;
+    static void ResetObservedGameEvent() noexcept;
+
+    // Captures live BKHD dwBankGeneratorVersion from LoadBankMemory* / LoadBank* calls.
+    static void RecordCapturedBankGeneratorVersion(std::uint32_t version) noexcept;
+    [[nodiscard]] static std::uint32_t CapturedBankGeneratorVersion() noexcept;
+    static void ResetCapturedBankGeneratorVersion() noexcept;
 };
 
 }  // namespace edmp

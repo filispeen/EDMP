@@ -77,7 +77,7 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         "Telemetry: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu init=%llu "
         "exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
         "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d listener=%d(0x%llx) "
-        "playingId=%u mode=%s",
+        "playingId=%u mode=%s argOrder=%s",
         static_cast<unsigned long long>(snap.create_plugin_calls),
         static_cast<unsigned long long>(snap.create_param_calls),
         static_cast<unsigned long long>(snap.param_init_calls),
@@ -92,7 +92,8 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         static_cast<unsigned long long>(snap.ring_read_idx), snap.ring_flags,
         snap.ipc_connected ? 1 : 0, snap.debug_tone_enabled ? 1 : 0, snap.listener_bound ? 1 : 0,
         static_cast<unsigned long long>(snap.bound_listener_id), snap.playing_id,
-        RoutingModeToString(snap.routing_mode));
+        RoutingModeToString(snap.routing_mode),
+        SourcePluginArgOrderToString(snap.source_arg_order));
     WwiseRecon::LogLine(buf);
 }
 
@@ -201,10 +202,6 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         LogMessage(oss.str());
     }
 
-    if (cfg.recon_enabled) {
-        WwiseRecon::InstallMonitorLocalOutput(g_wwise_api);
-    }
-
     const bool engine_ok = g_engine.Initialize(g_wwise_api, cfg);
     {
         std::ostringstream oss;
@@ -234,6 +231,18 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     bool has_logged_telemetry = false;
     TelemetrySnapshot prev_logged{};
 
+    enum class PostInitProbeState : std::uint8_t {
+        WaitingForGameEvent,
+        WaitingAfterPluginFirst,
+        WaitingAfterCompanyFirst,
+        Done,
+    };
+    PostInitProbeState probe_state =
+        (engine_ok && g_engine.ActiveRoutingMode() == RoutingMode::Direct)
+            ? PostInitProbeState::WaitingForGameEvent
+            : PostInitProbeState::Done;
+    std::chrono::steady_clock::time_point probe_deadline{};
+
     // Lightweight background loop: refreshes atomic wall clock for RT heartbeat check,
     // flushes periodic diagnostic telemetry to edmp_recon.log (never from RT thread),
     // and polls standalone hotkeys (F8 Prev / F9 Play-Pause / F10 Next) when not managed by EDPE.
@@ -247,6 +256,75 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             if (!g_engine.IsListenerBound() || g_engine.BoundListenerId() != captured) {
                 g_engine.BindListener(captured, /*force=*/false);
             }
+        }
+
+        if (probe_state == PostInitProbeState::WaitingForGameEvent &&
+            WwiseRecon::HasObservedGameEvent()) {
+            if (g_engine.ActiveRoutingMode() != RoutingMode::Direct) {
+                probe_state = PostInitProbeState::Done;
+            } else {
+                const TelemetrySnapshot snap =
+                    g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
+                if (snap.execute_calls > 0u) {
+                    std::ostringstream oss;
+                    oss << "Post-Init probe: plugin already active (createP="
+                        << snap.create_plugin_calls << ", init=" << snap.init_calls
+                        << ", exec=" << snap.execute_calls << ")";
+                    LogMessage(oss.str());
+                    probe_state = PostInitProbeState::Done;
+                } else {
+                    std::ostringstream oss;
+                    oss << "Post-Init probe: observed first game PostEvent with exec=0 (createP="
+                        << snap.create_plugin_calls << ", init=" << snap.init_calls
+                        << "); retrying PlaySourcePlugin(1, 247) [PluginFirst]";
+                    LogMessage(oss.str());
+                    g_engine.StartDirectWithArgOrder(SourcePluginArgOrder::PluginFirst);
+                    probe_deadline =
+                        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                    probe_state = PostInitProbeState::WaitingAfterPluginFirst;
+                }
+            }
+        } else if (probe_state == PostInitProbeState::WaitingAfterPluginFirst &&
+                   std::chrono::steady_clock::now() >= probe_deadline) {
+            const TelemetrySnapshot snap =
+                g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
+            if (snap.execute_calls > 0u) {
+                std::ostringstream oss;
+                oss << "Post-Init probe: PlaySourcePlugin(1, 247) succeeded! createP="
+                    << snap.create_plugin_calls << " init=" << snap.init_calls
+                    << " exec=" << snap.execute_calls << " playingId=" << snap.playing_id;
+                LogMessage(oss.str());
+                probe_state = PostInitProbeState::Done;
+            } else if (snap.create_plugin_calls == 0u &&
+                       g_engine.ActiveRoutingMode() == RoutingMode::Direct) {
+                LogMessage(
+                    "Post-Init probe: PlaySourcePlugin(1, 247) had createP=0 after 500ms; "
+                    "retrying fallback PlaySourcePlugin(247, 1) [CompanyFirst]");
+                g_engine.StartDirectWithArgOrder(SourcePluginArgOrder::CompanyFirst);
+                probe_deadline =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                probe_state = PostInitProbeState::WaitingAfterCompanyFirst;
+            } else {
+                std::ostringstream oss;
+                oss << "Post-Init probe: PlaySourcePlugin(1, 247) lifecycle createP="
+                    << snap.create_plugin_calls << " createParam=" << snap.create_param_calls
+                    << " pInit=" << snap.param_init_calls
+                    << " info=" << snap.get_plugin_info_calls << " init=" << snap.init_calls
+                    << " term=" << snap.term_calls << " exec=" << snap.execute_calls
+                    << " playingId=" << snap.playing_id;
+                LogMessage(oss.str());
+                probe_state = PostInitProbeState::Done;
+            }
+        } else if (probe_state == PostInitProbeState::WaitingAfterCompanyFirst &&
+                   std::chrono::steady_clock::now() >= probe_deadline) {
+            const TelemetrySnapshot snap =
+                g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
+            std::ostringstream oss;
+            oss << "Post-Init probe: fallback PlaySourcePlugin(247, 1) result createP="
+                << snap.create_plugin_calls << " init=" << snap.init_calls
+                << " exec=" << snap.execute_calls << " playingId=" << snap.playing_id;
+            LogMessage(oss.str());
+            probe_state = PostInitProbeState::Done;
         }
 
         if (now_ms >= last_telemetry_log_ms + 2500u) {
@@ -266,7 +344,8 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                                  snap.debug_tone_enabled != prev_logged.debug_tone_enabled ||
                                  snap.listener_bound != prev_logged.listener_bound ||
                                  snap.render_state != prev_logged.render_state ||
-                                 snap.playing_id != prev_logged.playing_id;
+                                 snap.playing_id != prev_logged.playing_id ||
+                                 snap.source_arg_order != prev_logged.source_arg_order;
             if (changed || snap.ipc_connected || snap.debug_tone_enabled) {
                 LogTelemetrySnapshot(snap);
                 prev_logged = snap;

@@ -164,6 +164,12 @@ private:
                     case 't':
                         decoded = '\t';
                         break;
+                    case 'b':
+                        decoded = '\b';
+                        break;
+                    case 'f':
+                        decoded = '\f';
+                        break;
                     case 'u': {
                         if (pos_ + 4u > src_.size()) {
                             return false;
@@ -335,7 +341,16 @@ bool IpcControlServer::Start(MetadataCallback on_metadata) {
 
 #ifdef _WIN32
     stop_event_ = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!stop_event_) {
+    wake_event_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!stop_event_ || !wake_event_) {
+        if (stop_event_) {
+            ::CloseHandle(static_cast<HANDLE>(stop_event_));
+            stop_event_ = nullptr;
+        }
+        if (wake_event_) {
+            ::CloseHandle(static_cast<HANDLE>(wake_event_));
+            wake_event_ = nullptr;
+        }
         running_.store(false, std::memory_order_release);
         return false;
     }
@@ -359,16 +374,27 @@ void IpcControlServer::Stop() {
         ::CloseHandle(static_cast<HANDLE>(stop_event_));
         stop_event_ = nullptr;
     }
+    if (wake_event_) {
+        ::CloseHandle(static_cast<HANDLE>(wake_event_));
+        wake_event_ = nullptr;
+    }
 #endif
     client_connected_.store(false, std::memory_order_release);
 }
 
 void IpcControlServer::EnqueueCommand(const ControlCommand& cmd) {
-    std::lock_guard<std::mutex> lk(state_mutex_);
-    if (outgoing_queue_.size() >= kMaxOutgoingQueue) {
-        outgoing_queue_.pop_front();
+    {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        if (outgoing_queue_.size() >= kMaxOutgoingQueue) {
+            outgoing_queue_.pop_front();
+        }
+        outgoing_queue_.push_back(SerializeControlCommand(cmd));
     }
-    outgoing_queue_.push_back(SerializeControlCommand(cmd));
+#ifdef _WIN32
+    if (wake_event_) {
+        ::SetEvent(static_cast<HANDLE>(wake_event_));
+    }
+#endif
 }
 
 bool IpcControlServer::HandleIncomingLine(std::string_view line) {
@@ -419,10 +445,51 @@ std::optional<std::string> IpcControlServer::PopOutgoingLocked() {
 void IpcControlServer::ServerLoop() {
 #ifdef _WIN32
     HANDLE hStop = static_cast<HANDLE>(stop_event_);
-    HANDLE hIoEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!hIoEvent) {
+    HANDLE hWake = static_cast<HANDLE>(wake_event_);
+    HANDLE hReadEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE hWriteEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!hReadEvent || !hWriteEvent) {
+        if (hReadEvent) {
+            ::CloseHandle(hReadEvent);
+        }
+        if (hWriteEvent) {
+            ::CloseHandle(hWriteEvent);
+        }
         return;
     }
+
+    auto drain_outgoing = [&](HANDLE hPipe) -> bool {
+        for (;;) {
+            std::optional<std::string> out_msg;
+            {
+                std::lock_guard<std::mutex> lk(state_mutex_);
+                out_msg = PopOutgoingLocked();
+            }
+            if (!out_msg.has_value()) {
+                return true;
+            }
+            OVERLAPPED wov{};
+            wov.hEvent = hWriteEvent;
+            ::ResetEvent(hWriteEvent);
+            DWORD written = 0;
+            BOOL wok = ::WriteFile(hPipe, out_msg->data(), static_cast<DWORD>(out_msg->size()),
+                                   &written, &wov);
+            if (!wok && ::GetLastError() == ERROR_IO_PENDING) {
+                HANDLE waits[2] = {hStop, hWriteEvent};
+                if (::WaitForMultipleObjects(2, waits, FALSE, 200) == WAIT_OBJECT_0 + 1) {
+                    wok = ::GetOverlappedResult(hPipe, &wov, &written, FALSE);
+                } else {
+                    ::CancelIoEx(hPipe, &wov);
+                    DWORD dummy = 0;
+                    ::GetOverlappedResult(hPipe, &wov, &dummy, TRUE);
+                    wok = FALSE;
+                }
+            }
+            if (!wok) {
+                return false;
+            }
+        }
+    };
 
     while (running_.load(std::memory_order_acquire)) {
         HANDLE hPipe = ::CreateNamedPipeW(
@@ -439,23 +506,25 @@ void IpcControlServer::ServerLoop() {
             continue;
         }
 
-        OVERLAPPED ov{};
-        ov.hEvent = hIoEvent;
-        ::ResetEvent(hIoEvent);
+        OVERLAPPED cov{};
+        cov.hEvent = hReadEvent;
+        ::ResetEvent(hReadEvent);
 
-        BOOL connected = ::ConnectNamedPipe(hPipe, &ov);
+        BOOL connected = ::ConnectNamedPipe(hPipe, &cov);
         if (!connected) {
             const DWORD err = ::GetLastError();
             if (err == ERROR_IO_PENDING) {
-                HANDLE waits[2] = {hStop, hIoEvent};
+                HANDLE waits[2] = {hStop, hReadEvent};
                 const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
                 if (w != WAIT_OBJECT_0 + 1) {
-                    ::CancelIoEx(hPipe, &ov);
+                    ::CancelIoEx(hPipe, &cov);
+                    DWORD dummy = 0;
+                    ::GetOverlappedResult(hPipe, &cov, &dummy, TRUE);
                     ::CloseHandle(hPipe);
                     break;
                 }
                 DWORD dummy = 0;
-                connected = ::GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
+                connected = ::GetOverlappedResult(hPipe, &cov, &dummy, FALSE);
             } else if (err == ERROR_PIPE_CONNECTED) {
                 connected = TRUE;
             }
@@ -470,84 +539,96 @@ void IpcControlServer::ServerLoop() {
         std::string read_accum;
         char chunk[1024];
 
-        while (running_.load(std::memory_order_acquire)) {
-            // Drain outgoing commands first
-            for (;;) {
-                std::optional<std::string> out_msg;
-                {
-                    std::lock_guard<std::mutex> lk(state_mutex_);
-                    out_msg = PopOutgoingLocked();
-                }
-                if (!out_msg.has_value()) {
-                    break;
-                }
-                OVERLAPPED wov{};
-                wov.hEvent = hIoEvent;
-                ::ResetEvent(hIoEvent);
-                DWORD written = 0;
-                BOOL wok = ::WriteFile(hPipe, out_msg->data(), static_cast<DWORD>(out_msg->size()),
-                                       &written, &wov);
-                if (!wok && ::GetLastError() == ERROR_IO_PENDING) {
-                    HANDLE waits[2] = {hStop, hIoEvent};
-                    if (::WaitForMultipleObjects(2, waits, FALSE, 200) == WAIT_OBJECT_0 + 1) {
-                        wok = ::GetOverlappedResult(hPipe, &wov, &written, FALSE);
-                    } else {
-                        ::CancelIoEx(hPipe, &wov);
-                        wok = FALSE;
-                    }
-                }
-                if (!wok) {
-                    goto disconnect_client;
-                }
-            }
-
-            // Non-blocking / timed overlapped read
-            OVERLAPPED rov{};
-            rov.hEvent = hIoEvent;
-            ::ResetEvent(hIoEvent);
-            DWORD bytes_read = 0;
-            BOOL rok = ::ReadFile(hPipe, chunk, sizeof(chunk), &bytes_read, &rov);
-            if (!rok) {
-                const DWORD err = ::GetLastError();
-                if (err == ERROR_IO_PENDING) {
-                    HANDLE waits[2] = {hStop, hIoEvent};
-                    const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, 50);
-                    if (w == WAIT_OBJECT_0) {
-                        ::CancelIoEx(hPipe, &rov);
-                        break;
-                    }
-                    if (w == WAIT_TIMEOUT) {
-                        ::CancelIoEx(hPipe, &rov);
-                        continue;
-                    }
-                    rok = ::GetOverlappedResult(hPipe, &rov, &bytes_read, FALSE);
-                }
-            }
-            if (!rok || bytes_read == 0u) {
-                break;
-            }
-
+        auto process_read_chunk = [&](DWORD bytes_read) {
             read_accum.append(chunk, bytes_read);
             if (read_accum.size() > ipc::kMaxControlLineBytes * 2u) {
                 read_accum.clear();  // Drop runaway line safely
-                continue;
+                return;
             }
-
             std::size_t nl = 0;
             while ((nl = read_accum.find('\n')) != std::string::npos) {
                 const std::string line = read_accum.substr(0, nl);
                 read_accum.erase(0, nl + 1u);
                 HandleIncomingLine(line);
             }
+        };
+
+        OVERLAPPED rov{};
+        bool read_pending = false;
+
+        auto cancel_pending_read = [&]() {
+            if (read_pending) {
+                ::CancelIoEx(hPipe, &rov);
+                DWORD cancelled_bytes = 0;
+                ::GetOverlappedResult(hPipe, &rov, &cancelled_bytes, TRUE);
+                read_pending = false;
+            }
+        };
+
+        while (running_.load(std::memory_order_acquire)) {
+            if (!drain_outgoing(hPipe)) {
+                cancel_pending_read();
+                break;
+            }
+
+            if (!read_pending) {
+                rov = OVERLAPPED{};
+                rov.hEvent = hReadEvent;
+                ::ResetEvent(hReadEvent);
+                DWORD bytes_read = 0;
+                BOOL rok = ::ReadFile(hPipe, chunk, sizeof(chunk), &bytes_read, &rov);
+                if (rok) {
+                    if (bytes_read == 0u) {
+                        break;
+                    }
+                    process_read_chunk(bytes_read);
+                    continue;
+                }
+                if (::GetLastError() == ERROR_IO_PENDING) {
+                    read_pending = true;
+                } else {
+                    break;
+                }
+            }
+
+            // Drain any command enqueued right between ReadFile and wait
+            if (!drain_outgoing(hPipe)) {
+                cancel_pending_read();
+                break;
+            }
+
+            HANDLE waits[3] = {hStop, hReadEvent, hWake};
+            const DWORD w = ::WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0) {
+                cancel_pending_read();
+                break;
+            }
+            if (w == WAIT_OBJECT_0 + 2) {
+                // New outgoing command arrived — loop to drain_outgoing immediately while read stays pending
+                continue;
+            }
+            if (w == WAIT_OBJECT_0 + 1) {
+                read_pending = false;
+                DWORD bytes_read = 0;
+                if (!::GetOverlappedResult(hPipe, &rov, &bytes_read, FALSE) || bytes_read == 0u) {
+                    break;
+                }
+                process_read_chunk(bytes_read);
+                continue;
+            }
+
+            cancel_pending_read();
+            break;
         }
 
-    disconnect_client:
+        cancel_pending_read();
         client_connected_.store(false, std::memory_order_release);
         ::DisconnectNamedPipe(hPipe);
         ::CloseHandle(hPipe);
     }
 
-    ::CloseHandle(hIoEvent);
+    ::CloseHandle(hReadEvent);
+    ::CloseHandle(hWriteEvent);
 #endif
 }
 

@@ -11,6 +11,13 @@
 
 namespace edmp {
 
+enum class SourcePluginArgOrder : std::uint8_t {
+    CompanyFirst = 0,  // (company_id=247, plugin_id=1)
+    PluginFirst = 1,   // (plugin_id=1, company_id=247)
+};
+
+[[nodiscard]] const char* SourcePluginArgOrderToString(SourcePluginArgOrder order) noexcept;
+
 struct TelemetrySnapshot {
     bool initialized = false;
     bool ipc_connected = false;
@@ -20,6 +27,7 @@ struct TelemetrySnapshot {
     std::uint32_t aux_bus_id = 0u;
     float aux_send_gain = 0.5f;
     RoutingMode routing_mode = RoutingMode::Direct;
+    SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
     wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
     wwise::AkGameObjectID bound_listener_id = wwise::AK_INVALID_GAME_OBJECT;
 
@@ -70,6 +78,9 @@ public:
     // Stops and restarts the active voice cleanly.
     bool RestartVoice();
 
+    // Stops active playback and starts Direct PlaySourcePlugin with an explicit (arg1, arg2) order.
+    bool StartDirectWithArgOrder(SourcePluginArgOrder order);
+
     // Force-rebinds the listener (explicit or default) and restarts the active voice.
     bool RebindAndRestartVoice(wwise::AkGameObjectID listener_id = wwise::AK_INVALID_GAME_OBJECT);
 
@@ -93,6 +104,10 @@ public:
     [[nodiscard]] RoutingMode ActiveRoutingMode() const noexcept {
         return static_cast<RoutingMode>(active_mode_atomic_.load(std::memory_order_acquire));
     }
+    [[nodiscard]] SourcePluginArgOrder ActiveSourcePluginArgOrder() const noexcept {
+        return static_cast<SourcePluginArgOrder>(
+            source_arg_order_atomic_.load(std::memory_order_acquire));
+    }
     [[nodiscard]] wwise::AkPlayingID ActivePlayingId() const noexcept {
         return playing_id_atomic_.load(std::memory_order_acquire);
     }
@@ -108,9 +123,11 @@ public:
 private:
     wwise::AkGameObjectID TargetGameObjectLocked() const noexcept;
     std::uint32_t ResolveBusIdForMode(RoutingMode mode) const noexcept;
+    std::uint32_t EffectiveBankVersionLocked() const noexcept;
     bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
+    bool StartDirectPlaybackLocked(SourcePluginArgOrder order);
     bool StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t bus_id);
 
     mutable std::mutex mutex_;
@@ -123,11 +140,14 @@ private:
     bool game_obj_registered_ = false;
     bool using_direct_source_ = false;
     RoutingMode active_mode_ = RoutingMode::Direct;
+    SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
     wwise::AkBankID loaded_bank_id_ = wwise::AK_INVALID_BANK_ID;
     wwise::AkPlayingID playing_id_ = wwise::AK_INVALID_PLAYING_ID;
 
     std::atomic<bool> initialized_atomic_{false};
     std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
+    std::atomic<std::uint8_t> source_arg_order_atomic_{
+        static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst)};
     std::atomic<wwise::AkPlayingID> playing_id_atomic_{wwise::AK_INVALID_PLAYING_ID};
     std::atomic<bool> listener_bound_atomic_{false};
     std::atomic<wwise::AkGameObjectID> bound_listener_id_atomic_{wwise::AK_INVALID_GAME_OBJECT};

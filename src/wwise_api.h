@@ -43,9 +43,17 @@ struct WwiseApi {
     // Banks & events
     using FnLoadBankMemoryCopy = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
                                                      wwise::AkBankID&);
+    using FnLoadBankMemoryCopyAsync = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
+                                                          wwise::AkBankCallbackFunc, void*,
+                                                          wwise::AkBankID&);
     using FnLoadBankMemoryView = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
                                                      wwise::AkBankID&);
+    using FnLoadBankMemoryViewAsync = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
+                                                          wwise::AkBankCallbackFunc, void*,
+                                                          wwise::AkBankID&);
     using FnLoadBankAnsi = wwise::AKRESULT (*)(const char*, wwise::AkBankID&);
+    using FnLoadBankAnsiAsync = wwise::AKRESULT (*)(const char*, wwise::AkBankCallbackFunc, void*,
+                                                    wwise::AkBankID&);
     using FnLoadBankWide = wwise::AKRESULT (*)(const wwise::AkOSChar*, wwise::AkBankID&);
     using FnLoadBankId = wwise::AKRESULT (*)(wwise::AkBankID);
     using FnUnloadBankById = wwise::AKRESULT (*)(wwise::AkBankID, const void*);
@@ -114,8 +122,11 @@ struct WwiseApi {
     FnPlaySourcePlugin PlaySourcePlugin = nullptr;
     FnStopSourcePlugin StopSourcePlugin = nullptr;
     FnLoadBankMemoryCopy LoadBankMemoryCopy = nullptr;
+    FnLoadBankMemoryCopyAsync LoadBankMemoryCopyAsync = nullptr;
     FnLoadBankMemoryView LoadBankMemoryView = nullptr;
+    FnLoadBankMemoryViewAsync LoadBankMemoryViewAsync = nullptr;
     FnLoadBankAnsi LoadBankAnsi = nullptr;
+    FnLoadBankAnsiAsync LoadBankAnsiAsync = nullptr;
     FnLoadBankWide LoadBankWide = nullptr;
     FnLoadBankId LoadBankId = nullptr;
     FnUnloadBankById UnloadBankById = nullptr;

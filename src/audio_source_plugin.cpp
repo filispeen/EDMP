@@ -137,6 +137,7 @@ wwise::AKRESULT EdmpSourcePlugin::GetPluginInfo(wwise::AkPluginInfo& out_rPlugin
         state_->get_plugin_info_calls.fetch_add(1u, std::memory_order_relaxed);
     }
     out_rPluginInfo.eType = wwise::AkPluginTypeSource;
+    out_rPluginInfo.uBuildVersion = wwise::AK_WWISESDK_VERSION_COMBINED;
     out_rPluginInfo.bIsInPlace = true;
     out_rPluginInfo.bCanChangeRate = false;
     out_rPluginInfo.bReserved = false;

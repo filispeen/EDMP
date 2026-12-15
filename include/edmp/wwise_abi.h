@@ -255,18 +255,22 @@ static_assert(offsetof(AkAuxSendValue, auxBusID) == 8, "AkAuxSendValue::auxBusID
 static_assert(offsetof(AkAuxSendValue, fControlValue) == 12, "AkAuxSendValue::fControlValue offset");
 static_assert(sizeof(AkAuxSendValue) == 16, "AkAuxSendValue must be 16 bytes on x64");
 
-// Wwise 2019.2 - 2021.1 AkPluginInfo layout (IAkPlugin.h)
+// Wwise 2019.2 AkPluginInfo layout (IAkPlugin.h, verified against EliteDangerous64.exe GetPluginInfo)
+inline constexpr AkUInt32 AK_WWISESDK_VERSION_COMBINED = (2019u << 8u) | 2u;
+
 struct AkPluginInfo {
     AkPluginType eType = AkPluginTypeNone;
+    AkUInt32 uBuildVersion = 0;
     bool bIsInPlace = true;
     bool bCanChangeRate = false;
     bool bReserved = false;
 };
 static_assert(offsetof(AkPluginInfo, eType) == 0, "AkPluginInfo::eType offset");
-static_assert(offsetof(AkPluginInfo, bIsInPlace) == 4, "AkPluginInfo::bIsInPlace offset");
-static_assert(offsetof(AkPluginInfo, bCanChangeRate) == 5, "AkPluginInfo::bCanChangeRate offset");
-static_assert(offsetof(AkPluginInfo, bReserved) == 6, "AkPluginInfo::bReserved offset");
-static_assert(sizeof(AkPluginInfo) == 8, "AkPluginInfo must be 8 bytes");
+static_assert(offsetof(AkPluginInfo, uBuildVersion) == 4, "AkPluginInfo::uBuildVersion offset");
+static_assert(offsetof(AkPluginInfo, bIsInPlace) == 8, "AkPluginInfo::bIsInPlace offset");
+static_assert(offsetof(AkPluginInfo, bCanChangeRate) == 9, "AkPluginInfo::bCanChangeRate offset");
+static_assert(offsetof(AkPluginInfo, bReserved) == 10, "AkPluginInfo::bReserved offset");
+static_assert(sizeof(AkPluginInfo) == 12, "AkPluginInfo must be 12 bytes");
 
 // Forward declarations for opaque Wwise callback/context types
 struct AkCallbackInfo;
@@ -350,6 +354,8 @@ using AkCreateParamCallback = IAkPluginParam* (*)(IAkPluginMemAlloc* in_pAllocat
 using AkGetDeviceListCallbackFunc = AKRESULT (*)(AkUInt32& io_maxNumDevices,
                                                  AkDeviceDescription* out_deviceDescriptions);
 using AkCallbackFunc = void (*)(AkCallbackType in_eType, AkCallbackInfo* in_pCallbackInfo);
+using AkBankCallbackFunc = void (*)(AkUInt32 in_bankID, const void* in_pInMemoryBankPtr,
+                                    AKRESULT in_eLoadResult, void* in_pCookie);
 using AkGlobalCallbackFunc = void (*)(IAkGlobalPluginContext* in_pContext,
                                       AkGlobalCallbackLocation in_eLocation, void* in_pCookie);
 

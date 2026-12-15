@@ -1,8 +1,18 @@
 #include "ipc_control_server.h"
 
 #include "test_check.h"
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
 
 namespace {
 
@@ -77,12 +87,72 @@ void TestCommandSerializationAndQueueCap() {
     EDMP_CHECK(server.PendingOutgoingCount() <= 64u);
 }
 
+void TestNamedPipeLowLatencyRoundtrip() {
+#ifdef _WIN32
+    edmp::IpcControlServer server;
+    std::atomic<bool> got_metadata{false};
+    EDMP_CHECK(server.Start([&](const edmp::TrackMetadata& meta) {
+        if (meta.title == "Instant") {
+            got_metadata.store(true, std::memory_order_release);
+        }
+    }));
+
+    HANDLE client = INVALID_HANDLE_VALUE;
+    for (int i = 0; i < 40; ++i) {
+        ::WaitNamedPipeW(edmp::ipc::kControlPipeNameW, 25);
+        client = ::CreateFileW(edmp::ipc::kControlPipeNameW, GENERIC_READ | GENERIC_WRITE, 0,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (client != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EDMP_CHECK(client != INVALID_HANDLE_VALUE);
+
+    for (int i = 0; i < 40 && !server.IsClientConnected(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EDMP_CHECK(server.IsClientConnected());
+
+    // Measure outgoing command wakeup latency while ServerLoop is idle on read
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t0 = std::chrono::steady_clock::now();
+    server.EnqueueCommand({edmp::ControlCommandType::PlayPause, 0, 0.0f, {}});
+
+    char buf[128]{};
+    DWORD bytes_read = 0;
+    EDMP_CHECK(::ReadFile(client, buf, sizeof(buf) - 1, &bytes_read, nullptr));
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    EDMP_CHECK(std::string(buf, bytes_read) == "{\"cmd\":\"play_pause\"}\n");
+    EDMP_CHECK(elapsed_ms < 250);
+
+    // Verify full-duplex incoming metadata while server waits on overlapped read
+    const char* incoming =
+        "{\"type\":\"now_playing\",\"title\":\"Instant\",\"artist\":\"Test\",\"album\":\"\","
+        "\"duration_ms\":1000,\"position_ms\":50,\"state\":\"playing\"}\n";
+    DWORD bytes_written = 0;
+    EDMP_CHECK(::WriteFile(client, incoming, static_cast<DWORD>(std::strlen(incoming)),
+                           &bytes_written, nullptr));
+    for (int i = 0; i < 40 && !got_metadata.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EDMP_CHECK(got_metadata.load(std::memory_order_acquire));
+    EDMP_CHECK(server.LatestMetadata().title == "Instant");
+
+    ::CloseHandle(client);
+    server.Stop();
+#endif
+}
+
 }  // namespace
 
 int main() {
     TestValidNowPlayingAndStateChanged();
     TestMalformedAndOversizedRejection();
     TestCommandSerializationAndQueueCap();
-    std::cout << "[PASS] Stage 4 EDMP tests (JSON-lines control parser, oversized/malformed rejection, queue cap)\n";
+    TestNamedPipeLowLatencyRoundtrip();
+    std::cout << "[PASS] Stage 4 EDMP tests (JSON-lines control parser, oversized/malformed rejection, queue cap, Named Pipe roundtrip)\n";
     return 0;
 }

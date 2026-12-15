@@ -4,8 +4,30 @@
 
 #include <algorithm>
 #include <sstream>
+#include <utility>
 
 namespace edmp {
+namespace {
+
+std::pair<wwise::AkUInt32, wwise::AkUInt32> ResolveSourcePluginArgs(
+    SourcePluginArgOrder order) noexcept {
+    if (order == SourcePluginArgOrder::PluginFirst) {
+        return {wwise::EDMP_WWISE_PLUGIN_ID, wwise::EDMP_WWISE_COMPANY_ID};
+    }
+    return {wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID};
+}
+
+}  // namespace
+
+const char* SourcePluginArgOrderToString(SourcePluginArgOrder order) noexcept {
+    switch (order) {
+        case SourcePluginArgOrder::PluginFirst:
+            return "PluginFirst(1,247)";
+        case SourcePluginArgOrder::CompanyFirst:
+        default:
+            return "CompanyFirst(247,1)";
+    }
+}
 
 EdmpEngine::~EdmpEngine() { Shutdown(); }
 
@@ -89,6 +111,9 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
 
     initialized_ = true;
     initialized_atomic_.store(true, std::memory_order_release);
+    direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
+    source_arg_order_atomic_.store(static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst),
+                                   std::memory_order_release);
 
     // Attempt initial listener binding if a game listener was already captured.
     const wwise::AkGameObjectID captured_listener = WwiseRecon::CapturedListenerId();
@@ -97,8 +122,8 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     }
 
     const std::uint32_t bus_id = ResolveBusIdForMode(cfg_.routing_mode);
-    if (cfg_.routing_mode != RoutingMode::Direct && bus_id != 0u &&
-        cfg_.bank_generator_version != 0u) {
+    const std::uint32_t bank_ver = EffectiveBankVersionLocked();
+    if (cfg_.routing_mode != RoutingMode::Direct && bus_id != 0u && bank_ver != 0u) {
         if (!StartBankRoutedPlaybackLocked(cfg_.routing_mode, bus_id)) {
             StartDirectPlaybackLocked();
         }
@@ -139,6 +164,11 @@ std::uint32_t EdmpEngine::ResolveBusIdForMode(RoutingMode mode) const noexcept {
         default:
             return 0u;
     }
+}
+
+std::uint32_t EdmpEngine::EffectiveBankVersionLocked() const noexcept {
+    return (cfg_.bank_generator_version != 0u) ? cfg_.bank_generator_version
+                                               : WwiseRecon::CapturedBankGeneratorVersion();
 }
 
 bool EdmpEngine::BindListenerLocked(wwise::AkGameObjectID listener_id, bool force) {
@@ -193,8 +223,8 @@ bool EdmpEngine::BindListener(wwise::AkGameObjectID listener_id, bool force) {
 void EdmpEngine::StopCurrentPlaybackLocked() {
     if (playing_id_ != wwise::AK_INVALID_PLAYING_ID) {
         if (using_direct_source_ && api_.StopSourcePlugin) {
-            api_.StopSourcePlugin(wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID,
-                                  playing_id_);
+            const auto [arg1, arg2] = ResolveSourcePluginArgs(direct_arg_order_);
+            api_.StopSourcePlugin(arg1, arg2, playing_id_);
         } else if (api_.StopPlayingID) {
             api_.StopPlayingID(playing_id_, 20, wwise::AkCurveInterpolation_Linear);
         }
@@ -210,20 +240,35 @@ void EdmpEngine::StopCurrentPlaybackLocked() {
 }
 
 bool EdmpEngine::StartDirectPlaybackLocked() {
+    return StartDirectPlaybackLocked(direct_arg_order_);
+}
+
+bool EdmpEngine::StartDirectPlaybackLocked(SourcePluginArgOrder order) {
     StopCurrentPlaybackLocked();
+    direct_arg_order_ = order;
+    source_arg_order_atomic_.store(static_cast<std::uint8_t>(order), std::memory_order_release);
+    const auto [arg1, arg2] = ResolveSourcePluginArgs(order);
     const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
-    playing_id_ = api_.PlaySourcePlugin(wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID,
-                                        target_go);
+    playing_id_ = api_.PlaySourcePlugin(arg1, arg2, target_go);
     using_direct_source_ = true;
     active_mode_ = RoutingMode::Direct;
     active_mode_atomic_.store(static_cast<int>(active_mode_), std::memory_order_release);
     playing_id_atomic_.store(playing_id_, std::memory_order_release);
 
     std::ostringstream oss;
-    oss << "EdmpEngine: Direct PlaySourcePlugin playingId=" << playing_id_ << " gameObj=0x"
-        << std::hex << target_go;
+    oss << "EdmpEngine: Direct PlaySourcePlugin(" << arg1 << ", " << arg2
+        << ", order=" << SourcePluginArgOrderToString(order) << ") playingId=" << playing_id_
+        << " gameObj=0x" << std::hex << target_go;
     WwiseRecon::LogLine(oss.str());
     return playing_id_ != wwise::AK_INVALID_PLAYING_ID;
+}
+
+bool EdmpEngine::StartDirectWithArgOrder(SourcePluginArgOrder order) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return false;
+    }
+    return StartDirectPlaybackLocked(order);
 }
 
 bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t bus_id) {
@@ -235,7 +280,7 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
     }
 
     BankBuildParams params{};
-    params.bank_generator_version = cfg_.bank_generator_version;
+    params.bank_generator_version = EffectiveBankVersionLocked();
     params.override_bus_id = bus_id;
 
     const std::vector<std::uint8_t> bank = BuildRoutingSoundBank(params);
@@ -295,9 +340,17 @@ bool EdmpEngine::SetRoutingMode(RoutingMode mode) {
         return StartDirectPlaybackLocked();
     }
     const std::uint32_t bus_id = ResolveBusIdForMode(mode);
-    if (bus_id != 0u && cfg_.bank_generator_version != 0u &&
-        StartBankRoutedPlaybackLocked(mode, bus_id)) {
-        return true;
+    const std::uint32_t bank_ver = EffectiveBankVersionLocked();
+    if (bus_id != 0u && bank_ver != 0u) {
+        if (StartBankRoutedPlaybackLocked(mode, bus_id)) {
+            return true;
+        }
+    } else {
+        std::ostringstream oss;
+        oss << "EdmpEngine: SetRoutingMode(" << RoutingModeToString(mode) << ") bus_id=0x"
+            << std::hex << bus_id << " bank_ver=" << std::dec << bank_ver
+            << " -> unconfigured in edmp.ini, falling back to Direct";
+        WwiseRecon::LogLine(oss.str());
     }
     return StartDirectPlaybackLocked();
 }
@@ -309,7 +362,7 @@ bool EdmpEngine::RestartVoice() {
     }
     if (active_mode_ != RoutingMode::Direct) {
         const std::uint32_t bus_id = ResolveBusIdForMode(active_mode_);
-        if (bus_id != 0u && cfg_.bank_generator_version != 0u &&
+        if (bus_id != 0u && EffectiveBankVersionLocked() != 0u &&
             StartBankRoutedPlaybackLocked(active_mode_, bus_id)) {
             return true;
         }
@@ -325,7 +378,7 @@ bool EdmpEngine::RebindAndRestartVoice(wwise::AkGameObjectID listener_id) {
     BindListenerLocked(listener_id, /*force=*/true);
     if (active_mode_ != RoutingMode::Direct) {
         const std::uint32_t bus_id = ResolveBusIdForMode(active_mode_);
-        if (bus_id != 0u && cfg_.bank_generator_version != 0u &&
+        if (bus_id != 0u && EffectiveBankVersionLocked() != 0u &&
             StartBankRoutedPlaybackLocked(active_mode_, bus_id)) {
             return true;
         }
@@ -396,6 +449,9 @@ void EdmpEngine::Shutdown() {
 
     initialized_ = false;
     plugin_registered_ = false;
+    direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
+    source_arg_order_atomic_.store(static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst),
+                                   std::memory_order_release);
     initialized_atomic_.store(false, std::memory_order_release);
     listener_bound_atomic_.store(false, std::memory_order_release);
     bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
@@ -424,6 +480,8 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.ipc_connected = ipc_connected;
     snap.routing_mode =
         static_cast<RoutingMode>(active_mode_atomic_.load(std::memory_order_acquire));
+    snap.source_arg_order =
+        static_cast<SourcePluginArgOrder>(source_arg_order_atomic_.load(std::memory_order_acquire));
     snap.playing_id = playing_id_atomic_.load(std::memory_order_acquire);
     snap.listener_bound = listener_bound_atomic_.load(std::memory_order_acquire);
     snap.bound_listener_id = bound_listener_id_atomic_.load(std::memory_order_acquire);

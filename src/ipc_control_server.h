@@ -101,6 +101,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> client_connected_{false};
     void* stop_event_ = nullptr;
+    void* wake_event_ = nullptr;
     std::thread worker_;
 };
 

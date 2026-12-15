@@ -31,6 +31,10 @@ struct MockWwiseState {
     edmp::wwise::AkGameObjectID last_bound_listener = edmp::wwise::AK_INVALID_GAME_OBJECT;
     edmp::wwise::AKRESULT next_load_bank_result = edmp::wwise::AK_Success;
     edmp::wwise::AkPlayingID next_playing_id = 100u;
+    edmp::wwise::AkUInt32 last_play_arg1 = 0u;
+    edmp::wwise::AkUInt32 last_play_arg2 = 0u;
+    edmp::wwise::AkUInt32 last_stop_arg1 = 0u;
+    edmp::wwise::AkUInt32 last_stop_arg2 = 0u;
 };
 
 MockWwiseState g_mock{};
@@ -44,15 +48,20 @@ edmp::wwise::AKRESULT MockRegisterPlugin(edmp::wwise::AkPluginType, edmp::wwise:
     return edmp::wwise::AK_Success;
 }
 
-edmp::wwise::AkPlayingID MockPlaySourcePlugin(edmp::wwise::AkUInt32, edmp::wwise::AkUInt32,
+edmp::wwise::AkPlayingID MockPlaySourcePlugin(edmp::wwise::AkUInt32 arg1,
+                                              edmp::wwise::AkUInt32 arg2,
                                               edmp::wwise::AkGameObjectID) {
     ++g_mock.play_source_calls;
+    g_mock.last_play_arg1 = arg1;
+    g_mock.last_play_arg2 = arg2;
     return ++g_mock.next_playing_id;
 }
 
-edmp::wwise::AKRESULT MockStopSourcePlugin(edmp::wwise::AkUInt32, edmp::wwise::AkUInt32,
+edmp::wwise::AKRESULT MockStopSourcePlugin(edmp::wwise::AkUInt32 arg1, edmp::wwise::AkUInt32 arg2,
                                            edmp::wwise::AkPlayingID) {
     ++g_mock.stop_source_calls;
+    g_mock.last_stop_arg1 = arg1;
+    g_mock.last_stop_arg2 = arg2;
     return edmp::wwise::AK_Success;
 }
 
@@ -156,6 +165,7 @@ void TestWwiseAbiFormatAndPluginInfo() {
     edmp::wwise::AkPluginInfo info{};
     EDMP_CHECK(base->GetPluginInfo(info) == edmp::wwise::AK_Success);
     EDMP_CHECK(info.eType == edmp::wwise::AkPluginTypeSource);
+    EDMP_CHECK(info.uBuildVersion == edmp::wwise::AK_WWISESDK_VERSION_COMBINED);
     EDMP_CHECK(info.bIsInPlace);
     EDMP_CHECK(!info.bCanChangeRate);
     EDMP_CHECK(!info.bReserved);
@@ -276,6 +286,78 @@ void TestEngineRoutingAndFailOpen() {
     EDMP_CHECK(!engine.IsListenerBound());
 }
 
+void TestSourcePluginArgOrderAndObservedGameEvent() {
+    // 1. Observed game PostEvent gate (ignores EDMP's own gameObj and AK_INVALID_PLAYING_ID)
+    edmp::WwiseRecon::ResetObservedGameEvent();
+    EDMP_CHECK(!edmp::WwiseRecon::HasObservedGameEvent());
+
+    edmp::WwiseRecon::RecordObservedPostEvent(edmp::EdmpEngine::kEdmpGameObjectId, 1u);
+    EDMP_CHECK(!edmp::WwiseRecon::HasObservedGameEvent());
+
+    edmp::WwiseRecon::RecordObservedPostEvent(0x10000001ULL, edmp::wwise::AK_INVALID_PLAYING_ID);
+    EDMP_CHECK(!edmp::WwiseRecon::HasObservedGameEvent());
+
+    edmp::WwiseRecon::RecordObservedPostEvent(0x10000001ULL, 2u);
+    EDMP_CHECK(edmp::WwiseRecon::HasObservedGameEvent());
+
+    edmp::WwiseRecon::ResetObservedGameEvent();
+    EDMP_CHECK(!edmp::WwiseRecon::HasObservedGameEvent());
+
+    // 2. EdmpEngine explicit (plugin, company) [default] vs (company, plugin) order
+    g_mock = MockWwiseState{};
+    const auto api = MakeMockApi();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.routing_mode = edmp::RoutingMode::Direct;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(!engine.StartDirectWithArgOrder(edmp::SourcePluginArgOrder::CompanyFirst));
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(g_mock.play_source_calls == 1);
+    EDMP_CHECK(g_mock.last_play_arg1 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(g_mock.last_play_arg2 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(engine.ActiveSourcePluginArgOrder() == edmp::SourcePluginArgOrder::PluginFirst);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).source_arg_order ==
+               edmp::SourcePluginArgOrder::PluginFirst);
+
+    // Switch to CompanyFirst (247, 1): must stop old voice with (1, 247) first
+    EDMP_CHECK(engine.StartDirectWithArgOrder(edmp::SourcePluginArgOrder::CompanyFirst));
+    EDMP_CHECK(g_mock.stop_source_calls == 1);
+    EDMP_CHECK(g_mock.last_stop_arg1 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(g_mock.last_stop_arg2 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(g_mock.play_source_calls == 2);
+    EDMP_CHECK(g_mock.last_play_arg1 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(g_mock.last_play_arg2 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(engine.ActiveSourcePluginArgOrder() == edmp::SourcePluginArgOrder::CompanyFirst);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).source_arg_order ==
+               edmp::SourcePluginArgOrder::CompanyFirst);
+
+    // RestartVoice preserves active CompanyFirst order
+    EDMP_CHECK(engine.RestartVoice());
+    EDMP_CHECK(g_mock.stop_source_calls == 2);
+    EDMP_CHECK(g_mock.last_stop_arg1 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(g_mock.last_stop_arg2 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(g_mock.play_source_calls == 3);
+    EDMP_CHECK(g_mock.last_play_arg1 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(g_mock.last_play_arg2 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+
+    // Switch back to PluginFirst (1, 247)
+    EDMP_CHECK(engine.StartDirectWithArgOrder(edmp::SourcePluginArgOrder::PluginFirst));
+    EDMP_CHECK(g_mock.stop_source_calls == 3);
+    EDMP_CHECK(g_mock.last_stop_arg1 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(g_mock.last_stop_arg2 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(g_mock.play_source_calls == 4);
+    EDMP_CHECK(g_mock.last_play_arg1 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(g_mock.last_play_arg2 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.stop_source_calls == 4);
+    EDMP_CHECK(g_mock.last_stop_arg1 == edmp::wwise::EDMP_WWISE_PLUGIN_ID);
+    EDMP_CHECK(g_mock.last_stop_arg2 == edmp::wwise::EDMP_WWISE_COMPANY_ID);
+    EDMP_CHECK(engine.ActiveSourcePluginArgOrder() == edmp::SourcePluginArgOrder::PluginFirst);
+}
+
 }  // namespace
 
 int main() {
@@ -283,6 +365,7 @@ int main() {
     TestFnv1MatchesPythonScript();
     TestSoundBankBuilder();
     TestEngineRoutingAndFailOpen();
+    TestSourcePluginArgOrderAndObservedGameEvent();
     std::cout << "[PASS] Stage 3 tests (Wwise ABI layout, FNV-1-32, BKHD+HIRC builder, listener binding, EdmpEngine routing & fail-open)\n";
     return 0;
 }
