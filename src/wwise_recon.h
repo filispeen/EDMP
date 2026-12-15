@@ -1,0 +1,77 @@
+#pragma once
+
+#include "config.h"
+#include "wwise_api.h"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+
+namespace edmp {
+
+struct BkhdHeader {
+    std::uint32_t chunk_size = 0;
+    std::uint32_t bank_generator_version = 0;
+    std::uint32_t bank_id = 0;
+};
+
+// Parses the leading BKHD chunk of a Wwise SoundBank buffer.
+[[nodiscard]] std::optional<BkhdHeader> ParseBkhdHeader(const void* data,
+                                                        std::uint32_t size_bytes) noexcept;
+
+struct ReconKey {
+    std::uint8_t kind = 0;
+    std::uint32_t id1 = 0;
+    std::uint32_t id2 = 0;
+    std::uint64_t game_obj = 0;
+
+    bool operator==(const ReconKey& other) const noexcept = default;
+};
+
+struct ReconKeyHash {
+    std::size_t operator()(const ReconKey& k) const noexcept {
+        std::size_t h = static_cast<std::size_t>(k.kind);
+        h ^= static_cast<std::size_t>(k.id1) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<std::size_t>(k.id2) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<std::size_t>(k.game_obj) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct ReconDecision {
+    bool should_log = true;
+    std::uint32_t suppressed_before_this = 0;
+};
+
+// Rate-limits and deduplicates repetitive Wwise recon telemetry so edmp_recon.log
+// never floods disk during high-frequency RTPC/PostEvent bursts.
+class ReconDeduplicator {
+public:
+    explicit ReconDeduplicator(std::uint32_t window_ms = 1000, std::size_t max_entries = 4096)
+        : window_ms_(window_ms), max_entries_(max_entries) {}
+
+    [[nodiscard]] ReconDecision Check(const ReconKey& key, std::uint64_t now_ms);
+    void Clear() noexcept;
+    [[nodiscard]] std::size_t Size() const noexcept { return entries_.size(); }
+
+private:
+    struct Entry {
+        std::uint64_t last_logged_ms = 0;
+        std::uint32_t suppressed_count = 0;
+    };
+
+    std::uint32_t window_ms_;
+    std::size_t max_entries_;
+    std::unordered_map<ReconKey, Entry, ReconKeyHash> entries_;
+};
+
+class WwiseRecon {
+public:
+    static bool Install(const WwiseApi& api, const Config& cfg);
+    static void Uninstall();
+    static void LogLine(const std::string& line);
+    static bool IsInstalled() noexcept;
+};
+
+}  // namespace edmp

@@ -1,0 +1,122 @@
+#pragma once
+
+#include "edmp/wwise_abi.h"
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+namespace edmp {
+
+struct WwiseExportDescriptor {
+    const char* logical_name;
+    const char* mangled_name;
+    bool required;
+};
+
+struct WwiseResolveResult {
+    bool ok = false;
+    std::vector<std::string> missing_required;
+    std::vector<std::string> missing_optional;
+};
+
+using SymbolResolverFn = void* (*)(const char* mangled_name, void* user_ctx);
+
+// Dynamic export-first Wwise API table resolved strictly via GetProcAddress
+// (zero hardcoded .text RVAs).
+struct WwiseApi {
+    // Lifecycle & diagnostics
+    using FnIsInitialized = bool (*)();
+    using FnGetAudioSettings = wwise::AKRESULT (*)(wwise::AkAudioSettings&);
+    using FnGetIDFromStringAnsi = wwise::AkUniqueID (*)(const char*);
+
+    // Plugin registration & direct source playback
+    using FnRegisterPlugin = wwise::AKRESULT (*)(wwise::AkPluginType, wwise::AkUInt32,
+                                                 wwise::AkUInt32, wwise::AkCreatePluginCallback,
+                                                 wwise::AkCreateParamCallback,
+                                                 wwise::AkGetDeviceListCallbackFunc);
+    using FnPlaySourcePlugin = wwise::AkPlayingID (*)(wwise::AkUInt32, wwise::AkUInt32,
+                                                      wwise::AkGameObjectID);
+    using FnStopSourcePlugin = wwise::AKRESULT (*)(wwise::AkUInt32, wwise::AkUInt32,
+                                                   wwise::AkPlayingID);
+
+    // Banks & events
+    using FnLoadBankMemoryCopy = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
+                                                     wwise::AkBankID&);
+    using FnLoadBankMemoryView = wwise::AKRESULT (*)(const void*, wwise::AkUInt32,
+                                                     wwise::AkBankID&);
+    using FnUnloadBankById = wwise::AKRESULT (*)(wwise::AkBankID, const void*);
+    using FnPostEventById = wwise::AkPlayingID (*)(wwise::AkUniqueID, wwise::AkGameObjectID,
+                                                   wwise::AkUInt32, wwise::AkCallbackFunc, void*,
+                                                   wwise::AkUInt32, wwise::AkExternalSourceInfo*,
+                                                   wwise::AkPlayingID);
+    using FnPostEventByAnsi = wwise::AkPlayingID (*)(const char*, wwise::AkGameObjectID,
+                                                     wwise::AkUInt32, wwise::AkCallbackFunc, void*,
+                                                     wwise::AkUInt32, wwise::AkExternalSourceInfo*,
+                                                     wwise::AkPlayingID);
+    using FnStopPlayingID = void (*)(wwise::AkPlayingID, wwise::AkTimeMs,
+                                     wwise::AkCurveInterpolation);
+
+    // Game objects, spatialization & bus routing
+    using FnRegisterGameObjAnsi = wwise::AKRESULT (*)(wwise::AkGameObjectID, const char*);
+    using FnUnregisterGameObj = wwise::AKRESULT (*)(wwise::AkGameObjectID);
+    using FnSetPosition = wwise::AKRESULT (*)(wwise::AkGameObjectID, const wwise::AkTransform&);
+    using FnSetGameObjectAuxSendValues = wwise::AKRESULT (*)(wwise::AkGameObjectID,
+                                                             wwise::AkAuxSendValue*,
+                                                             wwise::AkUInt32);
+    using FnSetBusEffectByAnsi = wwise::AKRESULT (*)(const char*, wwise::AkUInt32,
+                                                     wwise::AkUniqueID);
+
+    // RTPC / State / Switch / Global callback
+    using FnSetRTPCValueById = wwise::AKRESULT (*)(wwise::AkRtpcID, wwise::AkRtpcValue,
+                                                   wwise::AkGameObjectID, wwise::AkTimeMs,
+                                                   wwise::AkCurveInterpolation, bool);
+    using FnSetRTPCValueByAnsi = wwise::AKRESULT (*)(const char*, wwise::AkRtpcValue,
+                                                     wwise::AkGameObjectID, wwise::AkTimeMs,
+                                                     wwise::AkCurveInterpolation, bool);
+    using FnSetStateById = wwise::AKRESULT (*)(wwise::AkStateGroupID, wwise::AkStateID);
+    using FnSetStateByAnsi = wwise::AKRESULT (*)(const char*, const char*);
+    using FnSetSwitchById = wwise::AKRESULT (*)(wwise::AkSwitchGroupID, wwise::AkSwitchStateID,
+                                                wwise::AkGameObjectID);
+    using FnSetSwitchByAnsi = wwise::AKRESULT (*)(const char*, const char*, wwise::AkGameObjectID);
+    using FnRegisterGlobalCallback = wwise::AKRESULT (*)(wwise::AkGlobalCallbackFunc,
+                                                         wwise::AkUInt32, void*,
+                                                         wwise::AkPluginType, wwise::AkUInt32,
+                                                         wwise::AkUInt32);
+
+    FnIsInitialized IsInitialized = nullptr;
+    FnGetAudioSettings GetAudioSettings = nullptr;
+    FnGetIDFromStringAnsi GetIDFromStringAnsi = nullptr;
+    FnRegisterPlugin RegisterPlugin = nullptr;
+    FnPlaySourcePlugin PlaySourcePlugin = nullptr;
+    FnStopSourcePlugin StopSourcePlugin = nullptr;
+    FnLoadBankMemoryCopy LoadBankMemoryCopy = nullptr;
+    FnLoadBankMemoryView LoadBankMemoryView = nullptr;
+    FnUnloadBankById UnloadBankById = nullptr;
+    FnPostEventById PostEventById = nullptr;
+    FnPostEventByAnsi PostEventByAnsi = nullptr;
+    FnStopPlayingID StopPlayingID = nullptr;
+    FnRegisterGameObjAnsi RegisterGameObjAnsi = nullptr;
+    FnUnregisterGameObj UnregisterGameObj = nullptr;
+    FnSetPosition SetPosition = nullptr;
+    FnSetGameObjectAuxSendValues SetGameObjectAuxSendValues = nullptr;
+    FnSetBusEffectByAnsi SetBusEffectByAnsi = nullptr;
+    FnSetRTPCValueById SetRTPCValueById = nullptr;
+    FnSetRTPCValueByAnsi SetRTPCValueByAnsi = nullptr;
+    FnSetStateById SetStateById = nullptr;
+    FnSetStateByAnsi SetStateByAnsi = nullptr;
+    FnSetSwitchById SetSwitchById = nullptr;
+    FnSetSwitchByAnsi SetSwitchByAnsi = nullptr;
+    FnRegisterGlobalCallback RegisterGlobalCallback = nullptr;
+
+    // Resolves all exports using a custom resolver (for offline unit tests).
+    [[nodiscard]] WwiseResolveResult ResolveWith(SymbolResolverFn resolver, void* user_ctx);
+
+    // Resolves all exports from the host process PE Export Table (Windows).
+    [[nodiscard]] WwiseResolveResult Resolve();
+
+    // Returns the full static table of tracked Wwise PE exports.
+    static const std::vector<WwiseExportDescriptor>& Descriptors();
+};
+
+}  // namespace edmp

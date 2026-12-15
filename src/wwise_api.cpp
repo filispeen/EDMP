@@ -1,0 +1,153 @@
+#include "wwise_api.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
+
+namespace edmp {
+namespace {
+
+struct ExportBinding {
+    WwiseExportDescriptor desc;
+    void* (*assign_slot)(WwiseApi&, void*);
+};
+
+template <typename FnPtr, FnPtr WwiseApi::*Member>
+void* AssignMember(WwiseApi& api, void* addr) {
+    api.*Member = reinterpret_cast<FnPtr>(addr);
+    return addr;
+}
+
+const std::vector<ExportBinding>& GetBindings() {
+    static const std::vector<ExportBinding> kBindings = {
+        {{"IsInitialized", "?IsInitialized@SoundEngine@AK@@YA_NXZ", true},
+         &AssignMember<WwiseApi::FnIsInitialized, &WwiseApi::IsInitialized>},
+        {{"GetAudioSettings", "?GetAudioSettings@SoundEngine@AK@@YA?AW4AKRESULT@@AEAUAkAudioSettings@@@Z", true},
+         &AssignMember<WwiseApi::FnGetAudioSettings, &WwiseApi::GetAudioSettings>},
+        {{"GetIDFromString(ANSI)", "?GetIDFromString@SoundEngine@AK@@YAKPEBD@Z", true},
+         &AssignMember<WwiseApi::FnGetIDFromStringAnsi, &WwiseApi::GetIDFromStringAnsi>},
+        {{"RegisterPlugin",
+          "?RegisterPlugin@SoundEngine@AK@@YA?AW4AKRESULT@@W4AkPluginType@@KKP6APEAVIAkPlugin@2@PEAVIAkPluginMemAlloc@2@@ZP6APEAVIAkPluginParam@2@1@ZP6A?AW43@AEAKPEAUAkDeviceDescription@@@Z@Z",
+          true},
+         &AssignMember<WwiseApi::FnRegisterPlugin, &WwiseApi::RegisterPlugin>},
+        {{"PlaySourcePlugin", "?PlaySourcePlugin@SoundEngine@AK@@YAKKK_K@Z", true},
+         &AssignMember<WwiseApi::FnPlaySourcePlugin, &WwiseApi::PlaySourcePlugin>},
+        {{"StopSourcePlugin", "?StopSourcePlugin@SoundEngine@AK@@YA?AW4AKRESULT@@KKK@Z", true},
+         &AssignMember<WwiseApi::FnStopSourcePlugin, &WwiseApi::StopSourcePlugin>},
+        {{"LoadBankMemoryCopy", "?LoadBankMemoryCopy@SoundEngine@AK@@YA?AW4AKRESULT@@PEBXKAEAK@Z", true},
+         &AssignMember<WwiseApi::FnLoadBankMemoryCopy, &WwiseApi::LoadBankMemoryCopy>},
+        {{"LoadBankMemoryView", "?LoadBankMemoryView@SoundEngine@AK@@YA?AW4AKRESULT@@PEBXKAEAK@Z", false},
+         &AssignMember<WwiseApi::FnLoadBankMemoryView, &WwiseApi::LoadBankMemoryView>},
+        {{"UnloadBank(ID)", "?UnloadBank@SoundEngine@AK@@YA?AW4AKRESULT@@KPEBX@Z", true},
+         &AssignMember<WwiseApi::FnUnloadBankById, &WwiseApi::UnloadBankById>},
+        {{"PostEvent(ID)",
+          "?PostEvent@SoundEngine@AK@@YAKK_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z",
+          true},
+         &AssignMember<WwiseApi::FnPostEventById, &WwiseApi::PostEventById>},
+        {{"PostEvent(ANSI)",
+          "?PostEvent@SoundEngine@AK@@YAKPEBD_KKP6AXW4AkCallbackType@@PEAUAkCallbackInfo@@@ZPEAXKPEAUAkExternalSourceInfo@@K@Z",
+          false},
+         &AssignMember<WwiseApi::FnPostEventByAnsi, &WwiseApi::PostEventByAnsi>},
+        {{"StopPlayingID", "?StopPlayingID@SoundEngine@AK@@YAXKJW4AkCurveInterpolation@@@Z", true},
+         &AssignMember<WwiseApi::FnStopPlayingID, &WwiseApi::StopPlayingID>},
+        {{"RegisterGameObj(ANSI)", "?RegisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEBD@Z", true},
+         &AssignMember<WwiseApi::FnRegisterGameObjAnsi, &WwiseApi::RegisterGameObjAnsi>},
+        {{"UnregisterGameObj", "?UnregisterGameObj@SoundEngine@AK@@YA?AW4AKRESULT@@_K@Z", true},
+         &AssignMember<WwiseApi::FnUnregisterGameObj, &WwiseApi::UnregisterGameObj>},
+        {{"SetPosition", "?SetPosition@SoundEngine@AK@@YA?AW4AKRESULT@@_KAEBVAkTransform@@@Z", false},
+         &AssignMember<WwiseApi::FnSetPosition, &WwiseApi::SetPosition>},
+        {{"SetGameObjectAuxSendValues",
+          "?SetGameObjectAuxSendValues@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEAUAkAuxSendValue@@K@Z", false},
+         &AssignMember<WwiseApi::FnSetGameObjectAuxSendValues, &WwiseApi::SetGameObjectAuxSendValues>},
+        {{"SetBusEffect(ANSI)", "?SetBusEffect@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDKK@Z", false},
+         &AssignMember<WwiseApi::FnSetBusEffectByAnsi, &WwiseApi::SetBusEffectByAnsi>},
+        {{"SetRTPCValue(ID)",
+          "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@KM_KJW4AkCurveInterpolation@@_N@Z", false},
+         &AssignMember<WwiseApi::FnSetRTPCValueById, &WwiseApi::SetRTPCValueById>},
+        {{"SetRTPCValue(ANSI)",
+          "?SetRTPCValue@SoundEngine@AK@@YA?AW4AKRESULT@@PEBDM_KJW4AkCurveInterpolation@@_N@Z", false},
+         &AssignMember<WwiseApi::FnSetRTPCValueByAnsi, &WwiseApi::SetRTPCValueByAnsi>},
+        {{"SetState(ID)", "?SetState@SoundEngine@AK@@YA?AW4AKRESULT@@KK@Z", false},
+         &AssignMember<WwiseApi::FnSetStateById, &WwiseApi::SetStateById>},
+        {{"SetState(ANSI)", "?SetState@SoundEngine@AK@@YA?AW4AKRESULT@@PEBD0@Z", false},
+         &AssignMember<WwiseApi::FnSetStateByAnsi, &WwiseApi::SetStateByAnsi>},
+        {{"SetSwitch(ID)", "?SetSwitch@SoundEngine@AK@@YA?AW4AKRESULT@@KK_K@Z", false},
+         &AssignMember<WwiseApi::FnSetSwitchById, &WwiseApi::SetSwitchById>},
+        {{"SetSwitch(ANSI)", "?SetSwitch@SoundEngine@AK@@YA?AW4AKRESULT@@PEBD0_K@Z", false},
+         &AssignMember<WwiseApi::FnSetSwitchByAnsi, &WwiseApi::SetSwitchByAnsi>},
+        {{"RegisterGlobalCallback",
+          "?RegisterGlobalCallback@SoundEngine@AK@@YA?AW4AKRESULT@@P6AXPEAVIAkGlobalPluginContext@2@W4AkGlobalCallbackLocation@@PEAX@ZK2W4AkPluginType@@KK@Z",
+          false},
+         &AssignMember<WwiseApi::FnRegisterGlobalCallback, &WwiseApi::RegisterGlobalCallback>},
+    };
+    return kBindings;
+}
+
+#ifdef _WIN32
+void* Win32ExportResolver(const char* mangled_name, void* user_ctx) {
+    auto module = static_cast<HMODULE>(user_ctx);
+    if (!module || !mangled_name) {
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(::GetProcAddress(module, mangled_name));
+}
+#endif
+
+}  // namespace
+
+const std::vector<WwiseExportDescriptor>& WwiseApi::Descriptors() {
+    static const std::vector<WwiseExportDescriptor> kDescriptors = [] {
+        std::vector<WwiseExportDescriptor> out;
+        const auto& bindings = GetBindings();
+        out.reserve(bindings.size());
+        for (const auto& b : bindings) {
+            out.push_back(b.desc);
+        }
+        return out;
+    }();
+    return kDescriptors;
+}
+
+WwiseResolveResult WwiseApi::ResolveWith(SymbolResolverFn resolver, void* user_ctx) {
+    WwiseResolveResult result{};
+    if (!resolver) {
+        for (const auto& b : GetBindings()) {
+            if (b.desc.required) {
+                result.missing_required.emplace_back(b.desc.mangled_name);
+            } else {
+                result.missing_optional.emplace_back(b.desc.mangled_name);
+            }
+        }
+        result.ok = false;
+        return result;
+    }
+
+    for (const auto& b : GetBindings()) {
+        void* addr = resolver(b.desc.mangled_name, user_ctx);
+        b.assign_slot(*this, addr);
+        if (!addr) {
+            if (b.desc.required) {
+                result.missing_required.emplace_back(b.desc.mangled_name);
+            } else {
+                result.missing_optional.emplace_back(b.desc.mangled_name);
+            }
+        }
+    }
+
+    result.ok = result.missing_required.empty();
+    return result;
+}
+
+WwiseResolveResult WwiseApi::Resolve() {
+#ifdef _WIN32
+    HMODULE exe_module = ::GetModuleHandleW(nullptr);
+    return ResolveWith(&Win32ExportResolver, exe_module);
+#else
+    return ResolveWith(nullptr, nullptr);
+#endif
+}
+
+}  // namespace edmp

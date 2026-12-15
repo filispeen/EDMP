@@ -1,0 +1,387 @@
+#include "wwise_recon.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+
+#if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
+#include <MinHook.h>
+#endif
+
+namespace edmp {
+
+std::optional<BkhdHeader> ParseBkhdHeader(const void* data, std::uint32_t size_bytes) noexcept {
+    if (!data || size_bytes < 16u) {
+        return std::nullopt;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    if (bytes[0] != 'B' || bytes[1] != 'K' || bytes[2] != 'H' || bytes[3] != 'D') {
+        return std::nullopt;
+    }
+    auto read_le32 = [](const std::uint8_t* p) noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8u) |
+               (static_cast<std::uint32_t>(p[2]) << 16u) |
+               (static_cast<std::uint32_t>(p[3]) << 24u);
+    };
+    BkhdHeader hdr{};
+    hdr.chunk_size = read_le32(bytes + 4);
+    hdr.bank_generator_version = read_le32(bytes + 8);
+    hdr.bank_id = read_le32(bytes + 12);
+    return hdr;
+}
+
+ReconDecision ReconDeduplicator::Check(const ReconKey& key, std::uint64_t now_ms) {
+    if (window_ms_ == 0) {
+        return ReconDecision{true, 0};
+    }
+
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        if (entries_.size() >= max_entries_) {
+            entries_.clear();
+        }
+        entries_.emplace(key, Entry{now_ms, 0});
+        return ReconDecision{true, 0};
+    }
+
+    Entry& entry = it->second;
+    if (now_ms >= entry.last_logged_ms && (now_ms - entry.last_logged_ms) >= window_ms_) {
+        const std::uint32_t suppressed = entry.suppressed_count;
+        entry.last_logged_ms = now_ms;
+        entry.suppressed_count = 0;
+        return ReconDecision{true, suppressed};
+    }
+
+    ++entry.suppressed_count;
+    return ReconDecision{false, 0};
+}
+
+void ReconDeduplicator::Clear() noexcept { entries_.clear(); }
+
+namespace {
+
+std::mutex g_log_mutex;
+std::ofstream g_log_stream;
+ReconDeduplicator g_dedup(1000);
+std::atomic<bool> g_installed{false};
+std::uint64_t g_start_ms = 0;
+
+std::uint64_t NowMs() noexcept {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+void WriteLogLocked(const std::string& line) {
+    if (!g_log_stream.is_open()) {
+        return;
+    }
+    const std::uint64_t elapsed = NowMs() - g_start_ms;
+    g_log_stream << "[" << std::setw(8) << elapsed << "ms] " << line << '\n';
+    g_log_stream.flush();
+}
+
+#if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
+
+enum ReconKind : std::uint8_t {
+    kPostEventId = 1,
+    kPostEventAnsi = 2,
+    kSetRtpcId = 3,
+    kSetRtpcAnsi = 4,
+    kSetStateId = 5,
+    kSetStateAnsi = 6,
+    kSetSwitchId = 7,
+    kSetSwitchAnsi = 8,
+    kSetAuxSends = 9,
+    kLoadBankCopy = 10,
+    kLoadBankView = 11,
+};
+
+WwiseApi::FnPostEventById g_orig_post_event_id = nullptr;
+WwiseApi::FnPostEventByAnsi g_orig_post_event_ansi = nullptr;
+WwiseApi::FnSetRTPCValueById g_orig_set_rtpc_id = nullptr;
+WwiseApi::FnSetRTPCValueByAnsi g_orig_set_rtpc_ansi = nullptr;
+WwiseApi::FnSetStateById g_orig_set_state_id = nullptr;
+WwiseApi::FnSetStateByAnsi g_orig_set_state_ansi = nullptr;
+WwiseApi::FnSetSwitchById g_orig_set_switch_id = nullptr;
+WwiseApi::FnSetSwitchByAnsi g_orig_set_switch_ansi = nullptr;
+WwiseApi::FnSetGameObjectAuxSendValues g_orig_set_aux_sends = nullptr;
+WwiseApi::FnLoadBankMemoryCopy g_orig_load_bank_copy = nullptr;
+WwiseApi::FnLoadBankMemoryView g_orig_load_bank_view = nullptr;
+
+std::vector<void*> g_hooked_targets;
+
+wwise::AkPlayingID Hook_PostEventById(wwise::AkUniqueID eventId, wwise::AkGameObjectID gameObj,
+                                      wwise::AkUInt32 flags, wwise::AkCallbackFunc cb, void* cookie,
+                                      wwise::AkUInt32 extCount, wwise::AkExternalSourceInfo* ext,
+                                      wwise::AkPlayingID playingId) {
+    const auto res =
+        g_orig_post_event_id(eventId, gameObj, flags, cb, cookie, extCount, ext, playingId);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kPostEventId, eventId, 0, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "PostEvent(ID) event=0x" << std::hex << eventId << " gameObj=0x" << gameObj
+            << " -> playingId=" << std::dec << res;
+        if (d.suppressed_before_this > 0) {
+            oss << " (suppressed=" << d.suppressed_before_this << ")";
+        }
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AkPlayingID Hook_PostEventByAnsi(const char* name, wwise::AkGameObjectID gameObj,
+                                        wwise::AkUInt32 flags, wwise::AkCallbackFunc cb,
+                                        void* cookie, wwise::AkUInt32 extCount,
+                                        wwise::AkExternalSourceInfo* ext,
+                                        wwise::AkPlayingID playingId) {
+    const auto res =
+        g_orig_post_event_ansi(name, gameObj, flags, cb, cookie, extCount, ext, playingId);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const std::uint32_t name_hash =
+        name ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(name)) : 0u;
+    const auto d = g_dedup.Check({kPostEventAnsi, name_hash, 0, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "PostEvent(ANSI) name=\"" << (name ? name : "<null>") << "\" gameObj=0x" << std::hex
+            << gameObj << " -> playingId=" << std::dec << res;
+        if (d.suppressed_before_this > 0) {
+            oss << " (suppressed=" << d.suppressed_before_this << ")";
+        }
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetRTPCValueById(wwise::AkRtpcID rtpcId, wwise::AkRtpcValue val,
+                                      wwise::AkGameObjectID gameObj, wwise::AkTimeMs dur,
+                                      wwise::AkCurveInterpolation curve, bool bypass) {
+    const auto res = g_orig_set_rtpc_id(rtpcId, val, gameObj, dur, curve, bypass);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kSetRtpcId, rtpcId, 0, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetRTPCValue(ID) rtpc=0x" << std::hex << rtpcId << " val=" << std::dec << val
+            << " gameObj=0x" << std::hex << gameObj;
+        if (d.suppressed_before_this > 0) {
+            oss << " (suppressed=" << std::dec << d.suppressed_before_this << ")";
+        }
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetRTPCValueByAnsi(const char* name, wwise::AkRtpcValue val,
+                                        wwise::AkGameObjectID gameObj, wwise::AkTimeMs dur,
+                                        wwise::AkCurveInterpolation curve, bool bypass) {
+    const auto res = g_orig_set_rtpc_ansi(name, val, gameObj, dur, curve, bypass);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const std::uint32_t name_hash =
+        name ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(name)) : 0u;
+    const auto d = g_dedup.Check({kSetRtpcAnsi, name_hash, 0, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetRTPCValue(ANSI) name=\"" << (name ? name : "<null>") << "\" val=" << val
+            << " gameObj=0x" << std::hex << gameObj;
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetStateById(wwise::AkStateGroupID group, wwise::AkStateID state) {
+    const auto res = g_orig_set_state_id(group, state);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kSetStateId, group, state, 0}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetState(ID) group=0x" << std::hex << group << " state=0x" << state;
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetStateByAnsi(const char* group, const char* state) {
+    const auto res = g_orig_set_state_ansi(group, state);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    std::ostringstream oss;
+    oss << "SetState(ANSI) group=\"" << (group ? group : "<null>") << "\" state=\""
+        << (state ? state : "<null>") << "\"";
+    WriteLogLocked(oss.str());
+    return res;
+}
+
+wwise::AKRESULT Hook_SetSwitchById(wwise::AkSwitchGroupID group, wwise::AkSwitchStateID sw,
+                                   wwise::AkGameObjectID gameObj) {
+    const auto res = g_orig_set_switch_id(group, sw, gameObj);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kSetSwitchId, group, sw, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetSwitch(ID) group=0x" << std::hex << group << " switch=0x" << sw
+            << " gameObj=0x" << gameObj;
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetSwitchByAnsi(const char* group, const char* sw,
+                                     wwise::AkGameObjectID gameObj) {
+    const auto res = g_orig_set_switch_ansi(group, sw, gameObj);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    std::ostringstream oss;
+    oss << "SetSwitch(ANSI) group=\"" << (group ? group : "<null>") << "\" switch=\""
+        << (sw ? sw : "<null>") << "\" gameObj=0x" << std::hex << gameObj;
+    WriteLogLocked(oss.str());
+    return res;
+}
+
+wwise::AKRESULT Hook_SetGameObjectAuxSendValues(wwise::AkGameObjectID gameObj,
+                                                wwise::AkAuxSendValue* sends,
+                                                wwise::AkUInt32 count) {
+    const auto res = g_orig_set_aux_sends(gameObj, sends, count);
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const std::uint32_t first_bus = (sends && count > 0) ? sends[0].auxBusID : 0u;
+    const auto d = g_dedup.Check({kSetAuxSends, first_bus, count, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetGameObjectAuxSendValues gameObj=0x" << std::hex << gameObj
+            << " count=" << std::dec << count;
+        if (sends && count > 0) {
+            oss << " firstAuxBus=0x" << std::hex << sends[0].auxBusID
+                << " gain=" << std::dec << sends[0].fControlValue;
+        }
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+void LogBankLoad(const char* tag, const void* data, wwise::AkUInt32 size, wwise::AkBankID bankId,
+                 wwise::AKRESULT res) {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    std::ostringstream oss;
+    oss << tag << " size=" << size << " outBankId=0x" << std::hex << bankId
+        << " res=" << std::dec << static_cast<int>(res);
+    if (const auto bkhd = ParseBkhdHeader(data, size); bkhd.has_value()) {
+        oss << " BKHD{chunkSize=" << bkhd->chunk_size
+            << ", dwBankGeneratorVersion=" << bkhd->bank_generator_version << " (0x" << std::hex
+            << bkhd->bank_generator_version << "), bankId=0x" << bkhd->bank_id << "}";
+    }
+    WriteLogLocked(oss.str());
+}
+
+wwise::AKRESULT Hook_LoadBankMemoryCopy(const void* data, wwise::AkUInt32 size,
+                                        wwise::AkBankID& outBankId) {
+    const auto res = g_orig_load_bank_copy(data, size, outBankId);
+    LogBankLoad("LoadBankMemoryCopy", data, size, outBankId, res);
+    return res;
+}
+
+wwise::AKRESULT Hook_LoadBankMemoryView(const void* data, wwise::AkUInt32 size,
+                                        wwise::AkBankID& outBankId) {
+    const auto res = g_orig_load_bank_view(data, size, outBankId);
+    LogBankLoad("LoadBankMemoryView", data, size, outBankId, res);
+    return res;
+}
+
+template <typename Fn>
+void TryHook(Fn target, Fn detour, Fn* original, const char* label) {
+    if (!target) {
+        return;
+    }
+    void* pTarget = reinterpret_cast<void*>(target);
+    if (MH_CreateHook(pTarget, reinterpret_cast<void*>(detour),
+                      reinterpret_cast<void**>(original)) == MH_OK) {
+        if (MH_EnableHook(pTarget) == MH_OK) {
+            g_hooked_targets.push_back(pTarget);
+            WriteLogLocked(std::string("Hooked ") + label);
+        }
+    }
+}
+
+#endif  // _WIN32 && EDMP_HAS_MINHOOK
+
+}  // namespace
+
+bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
+    if (g_installed.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_log_mutex);
+        g_start_ms = NowMs();
+        g_dedup = ReconDeduplicator(cfg.recon_dedup_window_ms);
+        g_log_stream.open(cfg.log_path, std::ios::out | std::ios::trunc);
+        WriteLogLocked("EDMP Recon initialized");
+    }
+
+#if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
+    if (MH_Initialize() != MH_OK) {
+        LogLine("MinHook MH_Initialize failed; recon hooks disabled (fail-open)");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_log_mutex);
+        TryHook(api.PostEventById, &Hook_PostEventById, &g_orig_post_event_id, "PostEvent(ID)");
+        TryHook(api.PostEventByAnsi, &Hook_PostEventByAnsi, &g_orig_post_event_ansi,
+                "PostEvent(ANSI)");
+        TryHook(api.SetRTPCValueById, &Hook_SetRTPCValueById, &g_orig_set_rtpc_id,
+                "SetRTPCValue(ID)");
+        TryHook(api.SetRTPCValueByAnsi, &Hook_SetRTPCValueByAnsi, &g_orig_set_rtpc_ansi,
+                "SetRTPCValue(ANSI)");
+        TryHook(api.SetStateById, &Hook_SetStateById, &g_orig_set_state_id, "SetState(ID)");
+        TryHook(api.SetStateByAnsi, &Hook_SetStateByAnsi, &g_orig_set_state_ansi, "SetState(ANSI)");
+        TryHook(api.SetSwitchById, &Hook_SetSwitchById, &g_orig_set_switch_id, "SetSwitch(ID)");
+        TryHook(api.SetSwitchByAnsi, &Hook_SetSwitchByAnsi, &g_orig_set_switch_ansi,
+                "SetSwitch(ANSI)");
+        TryHook(api.SetGameObjectAuxSendValues, &Hook_SetGameObjectAuxSendValues,
+                &g_orig_set_aux_sends, "SetGameObjectAuxSendValues");
+        TryHook(api.LoadBankMemoryCopy, &Hook_LoadBankMemoryCopy, &g_orig_load_bank_copy,
+                "LoadBankMemoryCopy");
+        TryHook(api.LoadBankMemoryView, &Hook_LoadBankMemoryView, &g_orig_load_bank_view,
+                "LoadBankMemoryView");
+    }
+#else
+    (void)api;
+    LogLine("MinHook not linked in this build; recon hooks skipped (log-only mode)");
+#endif
+
+    g_installed.store(true, std::memory_order_release);
+    return true;
+}
+
+void WwiseRecon::Uninstall() {
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+#if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
+    for (void* target : g_hooked_targets) {
+        MH_DisableHook(target);
+        MH_RemoveHook(target);
+    }
+    g_hooked_targets.clear();
+    MH_Uninitialize();
+#endif
+
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    WriteLogLocked("EDMP Recon shut down cleanly");
+    if (g_log_stream.is_open()) {
+        g_log_stream.close();
+    }
+    g_dedup.Clear();
+}
+
+void WwiseRecon::LogLine(const std::string& line) {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    WriteLogLocked(line);
+}
+
+bool WwiseRecon::IsInstalled() noexcept { return g_installed.load(std::memory_order_acquire); }
+
+}  // namespace edmp
