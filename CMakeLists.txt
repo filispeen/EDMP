@@ -23,6 +23,7 @@ add_library(edmp_core STATIC
     src/wwise_bank_builder.cpp
     src/edmp_engine.cpp
     src/ipc_control_server.cpp
+    src/imgui_overlay.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
 
@@ -66,4 +67,8 @@ if(EDMP_BUILD_TESTS)
     add_executable(test_stage4 tests/test_stage4.cpp)
     target_link_libraries(test_stage4 PRIVATE edmp_core)
     add_test(NAME stage4_ipc_control_server COMMAND test_stage4)
+
+    add_executable(test_stage5 tests/test_stage5.cpp src/dllmain.cpp)
+    target_link_libraries(test_stage5 PRIVATE edmp_core)
+    add_test(NAME stage5_edpe_plugin_abi COMMAND test_stage5)
 endif()
