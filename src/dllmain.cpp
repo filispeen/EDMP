@@ -35,7 +35,7 @@ std::thread g_worker_thread;
 WwiseApi g_wwise_api{};
 EdmpEngine g_engine{};
 IpcControlServer g_control_server{};
-const EdpeHostApi* g_host_api = nullptr;
+std::atomic<const EdpeHostApi*> g_host_api{nullptr};
 
 std::uint64_t EpochMs() noexcept {
     using namespace std::chrono;
@@ -45,31 +45,38 @@ std::uint64_t EpochMs() noexcept {
 
 void LogMessage(const std::string& msg) {
     WwiseRecon::LogLine(msg);
-    if (g_host_api && g_host_api->logFn) {
-        g_host_api->logFn("EDMP", msg.c_str());
+    const EdpeHostApi* host = g_host_api.load(std::memory_order_acquire);
+    if (host && host->logFn) {
+        host->logFn("EDMP", msg.c_str());
     }
 }
 
-std::filesystem::path GetConfigPath() {
+std::filesystem::path GetModuleDirectory() {
 #ifdef _WIN32
     wchar_t module_path[MAX_PATH]{};
     HMODULE self = nullptr;
     if (::GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&GetConfigPath), &self) &&
+            reinterpret_cast<LPCWSTR>(&GetModuleDirectory), &self) &&
         ::GetModuleFileNameW(self, module_path, MAX_PATH) > 0) {
-        return std::filesystem::path(module_path).parent_path() / L"edmp.ini";
+        return std::filesystem::path(module_path).parent_path();
     }
 #endif
-    return std::filesystem::path("edmp.ini");
+    return std::filesystem::current_path();
+}
+
+std::filesystem::path GetConfigPath() {
+    return GetModuleDirectory() / "edmp.ini";
 }
 
 void RuntimeWorker(bool wait_for_edpe_handshake) {
     if (wait_for_edpe_handshake) {
-        // Give EDPE's plugin host a short window to call EdpePlugin_Init before standalone startup
+        // Give EDPE's plugin host a short window to call EdpePlugin_Init before standalone startup.
+        // Once EdpePlugin_Init sets g_managed_by_edpe, break immediately and continue startup in
+        // managed mode on this worker thread (avoiding a race where neither thread initializes).
         for (int i = 0; i < 50 && !g_stop_requested.load(std::memory_order_acquire); ++i) {
             if (g_managed_by_edpe.load(std::memory_order_acquire)) {
-                return;  // Managed startup will drive runtime
+                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -79,11 +86,28 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         return;
     }
 
-    const Config cfg = LoadConfig(GetConfigPath());
+    Config cfg = LoadConfig(GetConfigPath());
+    if (!cfg.log_path.empty()) {
+        std::filesystem::path lp(cfg.log_path);
+        if (lp.is_relative()) {
+            cfg.log_path = (GetModuleDirectory() / lp).string();
+        }
+    }
+
     const WwiseResolveResult resolved = g_wwise_api.Resolve();
 
     if (cfg.recon_enabled) {
         WwiseRecon::Install(g_wwise_api, cfg);
+    }
+
+    {
+        std::ostringstream oss;
+        oss << "RuntimeWorker started (managed="
+            << (g_managed_by_edpe.load(std::memory_order_acquire) ? "true" : "false")
+            << ", recon=" << (cfg.recon_enabled ? "true" : "false")
+            << ", ipc=" << (cfg.ipc_enabled ? "true" : "false")
+            << ", log=" << cfg.log_path << ")";
+        LogMessage(oss.str());
     }
 
     if (!resolved.ok) {
@@ -96,6 +120,8 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         LogMessage(oss.str());
         return;
     }
+
+    LogMessage("Wwise PE exports resolved; waiting for AK::SoundEngine::IsInitialized()");
 
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         if (g_wwise_api.IsInitialized && g_wwise_api.IsInitialized()) {
@@ -118,11 +144,23 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         LogMessage(oss.str());
     }
 
-    if (g_engine.Initialize(g_wwise_api, cfg) && cfg.ipc_enabled) {
-        g_control_server.Start();
-        g_control_server.EnqueueCommand(
-            {ControlCommandType::StatusUpdate, 0, 0.0f,
-             RoutingModeToString(g_engine.ActiveRoutingMode())});
+    const bool engine_ok = g_engine.Initialize(g_wwise_api, cfg);
+    {
+        std::ostringstream oss;
+        oss << "EdmpEngine::Initialize=" << (engine_ok ? "true" : "false")
+            << " routingMode=" << RoutingModeToString(g_engine.ActiveRoutingMode());
+        LogMessage(oss.str());
+    }
+
+    if (engine_ok && cfg.ipc_enabled) {
+        const bool ipc_ok = g_control_server.Start();
+        LogMessage(std::string("IpcControlServer::Start=") + (ipc_ok ? "true" : "false") +
+                   " pipe=\\\\.\\pipe\\EDMP_Control_v1");
+        if (ipc_ok) {
+            g_control_server.EnqueueCommand(
+                {ControlCommandType::StatusUpdate, 0, 0.0f,
+                 RoutingModeToString(g_engine.ActiveRoutingMode())});
+        }
     }
 
 #ifdef _WIN32
@@ -178,7 +216,7 @@ void StopRuntimeInternal(bool process_terminating) {
     g_control_server.Stop();
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
-    g_host_api = nullptr;
+    g_host_api.store(nullptr, std::memory_order_release);
     g_runtime_started.store(false, std::memory_order_release);
 }
 
@@ -201,8 +239,8 @@ EDMP_EXPORT bool EdpePlugin_Init(const EdpeHostApi* hostApi) {
     if (!edmp::ValidateHostApi(hostApi)) {
         return false;
     }
+    edmp::g_host_api.store(hostApi, std::memory_order_release);
     edmp::g_managed_by_edpe.store(true, std::memory_order_release);
-    edmp::g_host_api = hostApi;
     edmp::SetImGuiContext(hostApi->imguiContext);
     edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/false);
     return true;

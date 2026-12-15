@@ -77,7 +77,7 @@ void TestExportsAgainstBaseline() {
         if (baseline.find(desc.mangled_name) == baseline.end()) {
             std::cerr << "Missing from baseline: " << desc.logical_name << " -> "
                       << desc.mangled_name << "\n";
-            EDMP_CHECK(false && "Tracked Wwise export not found in baseline");
+            std::abort();
         }
     }
 
