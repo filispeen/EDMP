@@ -1,0 +1,78 @@
+#pragma once
+
+#include "audio_ring_buffer.h"
+#include "edmp/wwise_abi.h"
+
+#include <atomic>
+#include <cstdint>
+
+namespace edmp {
+
+// Shared atomic runtime state read by EdmpSourcePlugin::Execute() without locks.
+struct AudioEngineSharedState {
+    std::atomic<float> volume{0.85f};
+    std::atomic<bool> muted{false};
+    std::atomic<bool> debug_test_tone{false};
+    std::atomic<std::uint32_t> disconnect_timeout_ms{250u};
+    // Monotonic wall/epoch clock (ms) refreshed by control/heartbeat thread so Execute()
+    // never invokes Win32 time syscalls on the Wwise audio thread.
+    std::atomic<std::uint64_t> current_time_ms{0u};
+    std::atomic<ipc::AudioRingHeader*> ring_header{nullptr};
+    std::atomic<float*> ring_samples{nullptr};
+};
+
+// Global shared state accessor bound before RegisterPlugin().
+AudioEngineSharedState& GetGlobalAudioState() noexcept;
+
+class EdmpSourcePluginParam final : public wwise::IAkPluginParam {
+public:
+    wwise::IAkPluginParam* Clone(wwise::IAkPluginMemAlloc* in_pAllocator) override;
+    wwise::AKRESULT Init(wwise::IAkPluginMemAlloc* in_pAllocator, const void* in_pParamsBlock,
+                         wwise::AkUInt32 in_uBlockSize) override;
+    wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
+    wwise::AKRESULT SetParamsBlock(const void* in_pParamsBlock,
+                                   wwise::AkUInt32 in_uBlockSize) override;
+    wwise::AKRESULT SetParam(wwise::AkUInt16 in_paramID, const void* in_pValue,
+                             wwise::AkUInt32 in_uParamSize) override;
+};
+
+// Real-time safe Wwise IAkSourcePlugin implementation.
+// Invariant 2: Execute() performs ZERO heap allocations, ZERO mutex locks, ZERO I/O, ZERO syscalls.
+// Invariant 3: Click-free linear fade-out (256 samples ~= 5.3ms @ 48kHz) on underrun/disconnect/seek.
+class EdmpSourcePlugin final : public wwise::IAkSourcePlugin {
+public:
+    static constexpr std::uint32_t kFadeOutSamples = 256u;
+
+    explicit EdmpSourcePlugin(AudioEngineSharedState* state = nullptr) noexcept;
+
+    wwise::AKRESULT Init(wwise::IAkPluginMemAlloc* in_pAllocator,
+                         wwise::IAkSourcePluginContext* in_pSourceFXContext,
+                         wwise::IAkPluginParam* in_pParams,
+                         wwise::AkAudioFormat& io_rFormat) override;
+    wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
+    wwise::AKRESULT Reset() override;
+    wwise::AKRESULT GetPluginInfo(wwise::AkPluginInfo& out_rPluginInfo) override;
+    void Execute(wwise::AkAudioBuffer* io_pBuffer) override;
+    wwise::AkReal32 GetDuration() const override;
+    wwise::AkReal32 GetEnvelope() const override;
+    wwise::AKRESULT StopLooping() override;
+
+private:
+    void FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,
+                              std::uint32_t total_frames) noexcept;
+
+    AudioEngineSharedState* state_ = nullptr;
+    LinearStereoResampler resampler_{};
+    std::uint32_t output_sample_rate_ = 48000u;
+    std::uint32_t last_generation_ = 0u;
+    float last_l_ = 0.0f;
+    float last_r_ = 0.0f;
+    std::uint32_t fade_remaining_ = 0u;
+    double tone_phase_ = 0.0;
+};
+
+// Wwise plugin factories passed to AK::SoundEngine::RegisterPlugin().
+wwise::IAkPlugin* CreateEdmpSourcePlugin(wwise::IAkPluginMemAlloc* in_pAllocator);
+wwise::IAkPluginParam* CreateEdmpSourcePluginParam(wwise::IAkPluginMemAlloc* in_pAllocator);
+
+}  // namespace edmp

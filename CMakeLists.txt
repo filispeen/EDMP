@@ -18,6 +18,8 @@ add_library(edmp_core STATIC
     src/config.cpp
     src/wwise_api.cpp
     src/wwise_recon.cpp
+    src/ipc_audio_receiver.cpp
+    src/audio_source_plugin.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
 
@@ -49,4 +51,8 @@ if(EDMP_BUILD_TESTS)
         EDMP_BASELINE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/docs/wwise_exports_baseline.txt"
     )
     add_test(NAME stage1_wwise_resolver_and_recon COMMAND test_stage1)
+
+    add_executable(test_stage2 tests/test_stage2.cpp)
+    target_link_libraries(test_stage2 PRIVATE edmp_core)
+    add_test(NAME stage2_ring_buffer_and_source_plugin COMMAND test_stage2)
 endif()

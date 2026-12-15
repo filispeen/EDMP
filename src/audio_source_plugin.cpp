@@ -1,0 +1,287 @@
+#include "audio_source_plugin.h"
+
+#include <algorithm>
+#include <cmath>
+#include <new>
+
+namespace edmp {
+namespace {
+
+constexpr double kTwoPi = 6.28318530717958647692;
+constexpr double kTestToneHz = 440.0;
+constexpr float kTestToneAmplitude = 0.2f;
+
+AudioEngineSharedState g_shared_audio_state{};
+
+}  // namespace
+
+AudioEngineSharedState& GetGlobalAudioState() noexcept { return g_shared_audio_state; }
+
+wwise::IAkPluginParam* EdmpSourcePluginParam::Clone(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    if (!in_pAllocator) {
+        return nullptr;
+    }
+    void* mem = in_pAllocator->Malloc(sizeof(EdmpSourcePluginParam), __FILE__, __LINE__);
+    return mem ? new (mem) EdmpSourcePluginParam() : nullptr;
+}
+
+wwise::AKRESULT EdmpSourcePluginParam::Init(wwise::IAkPluginMemAlloc*, const void*,
+                                            wwise::AkUInt32) {
+    return wwise::AK_Success;
+}
+
+wwise::AKRESULT EdmpSourcePluginParam::Term(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    if (in_pAllocator) {
+        this->~EdmpSourcePluginParam();
+        in_pAllocator->Free(this);
+    }
+    return wwise::AK_Success;
+}
+
+wwise::AKRESULT EdmpSourcePluginParam::SetParamsBlock(const void*, wwise::AkUInt32) {
+    return wwise::AK_Success;
+}
+
+wwise::AKRESULT EdmpSourcePluginParam::SetParam(wwise::AkUInt16, const void*, wwise::AkUInt32) {
+    return wwise::AK_Success;
+}
+
+EdmpSourcePlugin::EdmpSourcePlugin(AudioEngineSharedState* state) noexcept
+    : state_(state ? state : &g_shared_audio_state) {}
+
+wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSourcePluginContext*,
+                                       wwise::IAkPluginParam*, wwise::AkAudioFormat& io_rFormat) {
+    if (io_rFormat.uSampleRate > 0u) {
+        output_sample_rate_ = io_rFormat.uSampleRate;
+    } else {
+        output_sample_rate_ = 48000u;
+    }
+    wwise::AkChannelConfig stereo{};
+    stereo.SetStandard(wwise::AK_SPEAKER_SETUP_STEREO);
+    io_rFormat.SetAll(output_sample_rate_, stereo, 32u, 4u, wwise::AK_FLOAT,
+                      wwise::AK_NONINTERLEAVED);
+    Reset();
+    return wwise::AK_Success;
+}
+
+wwise::AKRESULT EdmpSourcePlugin::Term(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    if (in_pAllocator) {
+        this->~EdmpSourcePlugin();
+        in_pAllocator->Free(this);
+    }
+    return wwise::AK_Success;
+}
+
+wwise::AKRESULT EdmpSourcePlugin::Reset() {
+    resampler_.Reset();
+    last_l_ = 0.0f;
+    last_r_ = 0.0f;
+    fade_remaining_ = 0u;
+    tone_phase_ = 0.0;
+    return wwise::AK_Success;
+}
+
+wwise::AKRESULT EdmpSourcePlugin::GetPluginInfo(wwise::AkPluginInfo& out_rPluginInfo) {
+    out_rPluginInfo.eType = wwise::AkPluginTypeSource;
+    out_rPluginInfo.bIsInPlace = true;
+    out_rPluginInfo.bCanProcessObjects = false;
+    out_rPluginInfo.bIsAsynchronous = false;
+    return wwise::AK_Success;
+}
+
+void EdmpSourcePlugin::FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,
+                                            std::uint32_t total_frames) noexcept {
+    if (fade_remaining_ == 0u && (last_l_ != 0.0f || last_r_ != 0.0f)) {
+        fade_remaining_ = kFadeOutSamples;
+    }
+
+    for (std::uint32_t i = start_idx; i < total_frames; ++i) {
+        if (fade_remaining_ > 0u) {
+            const float gain =
+                static_cast<float>(fade_remaining_ - 1u) / static_cast<float>(kFadeOutSamples);
+            const float s_l = last_l_ * gain;
+            const float s_r = last_r_ * gain;
+            out_l[i] = s_l;
+            if (out_r) {
+                out_r[i] = s_r;
+            }
+            --fade_remaining_;
+            if (fade_remaining_ == 0u) {
+                last_l_ = 0.0f;
+                last_r_ = 0.0f;
+            }
+        } else {
+            out_l[i] = 0.0f;
+            if (out_r) {
+                out_r[i] = 0.0f;
+            }
+        }
+    }
+}
+
+void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
+    // STRICT RT-SAFETY: no heap allocs, no mutexes, no logging, no syscalls.
+    if (!io_pBuffer || !io_pBuffer->LooksSane()) {
+        return;
+    }
+
+    const std::uint32_t max_frames = io_pBuffer->MaxFrames();
+    float* out_l = io_pBuffer->GetChannel(0u);
+    float* out_r = (io_pBuffer->NumChannels() >= 2u) ? io_pBuffer->GetChannel(1u) : nullptr;
+    if (!out_l) {
+        io_pBuffer->uValidFrames = 0u;
+        io_pBuffer->eState = wwise::AK_NoDataReady;
+        return;
+    }
+
+    const float volume = std::clamp(state_->volume.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    const bool muted = state_->muted.load(std::memory_order_relaxed);
+    const bool test_tone = state_->debug_test_tone.load(std::memory_order_relaxed);
+
+    if (muted) {
+        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+        io_pBuffer->eState = wwise::AK_DataReady;
+        return;
+    }
+
+    if (test_tone) {
+        const double inc = (kTwoPi * kTestToneHz) / static_cast<double>(output_sample_rate_);
+        for (std::uint32_t i = 0; i < max_frames; ++i) {
+            const float sample =
+                static_cast<float>(std::sin(tone_phase_)) * kTestToneAmplitude * volume;
+            out_l[i] = sample;
+            if (out_r) {
+                out_r[i] = sample;
+            }
+            tone_phase_ += inc;
+            if (tone_phase_ >= kTwoPi) {
+                tone_phase_ -= kTwoPi;
+            }
+        }
+        last_l_ = out_l[max_frames - 1u];
+        last_r_ = out_r ? out_r[max_frames - 1u] : last_l_;
+        fade_remaining_ = 0u;
+        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+        io_pBuffer->eState = wwise::AK_DataReady;
+        return;
+    }
+
+    auto* hdr = state_->ring_header.load(std::memory_order_acquire);
+    auto* samples = state_->ring_samples.load(std::memory_order_acquire);
+    SpscAudioRingView ring(hdr, samples);
+
+    if (!ring.IsValid()) {
+        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+        io_pBuffer->eState = wwise::AK_DataReady;
+        return;
+    }
+
+    // Check producer active/paused/heartbeat timeout (no syscalls — reads atomic clock).
+    const std::uint32_t flags = hdr->flags.load(std::memory_order_acquire);
+    const std::uint64_t now_ms = state_->current_time_ms.load(std::memory_order_relaxed);
+    const std::uint64_t hb_ms = hdr->producer_heartbeat_ms.load(std::memory_order_acquire);
+    const std::uint32_t timeout_ms =
+        state_->disconnect_timeout_ms.load(std::memory_order_relaxed);
+
+    const bool hb_timed_out =
+        (now_ms > 0u && hb_ms > 0u && now_ms > hb_ms && (now_ms - hb_ms) > timeout_ms);
+    const bool inactive = ((flags & ipc::kAudioFlagActive) == 0u) ||
+                          ((flags & ipc::kAudioFlagPaused) != 0u) || (hb_ms == 0u) || hb_timed_out;
+
+    if (inactive) {
+        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+        io_pBuffer->eState = wwise::AK_DataReady;
+        return;
+    }
+
+    // Detect seek / track change via stream_generation
+    const std::uint32_t gen = hdr->stream_generation.load(std::memory_order_acquire);
+    if (gen != last_generation_) {
+        last_generation_ = gen;
+        resampler_.Reset();
+        ring.FlushConsumer();
+        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
+        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+        io_pBuffer->eState = wwise::AK_DataReady;
+        return;
+    }
+
+    std::uint32_t src_rate = hdr->producer_sample_rate.load(std::memory_order_relaxed);
+    if (src_rate == 0u) {
+        src_rate = hdr->sample_rate > 0u ? hdr->sample_rate : output_sample_rate_;
+    }
+
+    float mono_scratch[512];
+    float* target_r = out_r;
+    std::uint32_t produced = 0u;
+
+    if (target_r) {
+        produced = resampler_.PullPlanar(ring, out_l, target_r, max_frames, src_rate,
+                                         output_sample_rate_);
+    } else {
+        // Mono output buffer fallback: downmix stereo into out_l without heap allocation
+        while (produced < max_frames) {
+            const std::uint32_t chunk = std::min<std::uint32_t>(max_frames - produced, 512u);
+            const std::uint32_t got = resampler_.PullPlanar(ring, out_l + produced, mono_scratch,
+                                                            chunk, src_rate, output_sample_rate_);
+            for (std::uint32_t i = 0; i < got; ++i) {
+                out_l[produced + i] = 0.5f * (out_l[produced + i] + mono_scratch[i]);
+            }
+            produced += got;
+            if (got < chunk) {
+                break;
+            }
+        }
+    }
+
+    // Apply volume gain
+    if (produced > 0u) {
+        for (std::uint32_t i = 0; i < produced; ++i) {
+            out_l[i] *= volume;
+            if (out_r) {
+                out_r[i] *= volume;
+            }
+        }
+        last_l_ = out_l[produced - 1u];
+        last_r_ = out_r ? out_r[produced - 1u] : last_l_;
+        fade_remaining_ = 0u;
+    }
+
+    // Underrun handling: smooth linear fade-out to silence
+    if (produced < max_frames) {
+        hdr->underrun_count.fetch_add(1u, std::memory_order_relaxed);
+        FillFadeOutOrSilence(out_l, out_r, produced, max_frames);
+    }
+
+    io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+    io_pBuffer->eState = wwise::AK_DataReady;
+}
+
+wwise::AkReal32 EdmpSourcePlugin::GetDuration() const {
+    return 0.0f;  // Infinite streaming source
+}
+
+wwise::AkReal32 EdmpSourcePlugin::GetEnvelope() const { return 1.0f; }
+
+wwise::AKRESULT EdmpSourcePlugin::StopLooping() { return wwise::AK_Success; }
+
+wwise::IAkPlugin* CreateEdmpSourcePlugin(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    if (!in_pAllocator) {
+        return nullptr;
+    }
+    void* mem = in_pAllocator->Malloc(sizeof(EdmpSourcePlugin), __FILE__, __LINE__);
+    return mem ? new (mem) EdmpSourcePlugin(&g_shared_audio_state) : nullptr;
+}
+
+wwise::IAkPluginParam* CreateEdmpSourcePluginParam(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    if (!in_pAllocator) {
+        return nullptr;
+    }
+    void* mem = in_pAllocator->Malloc(sizeof(EdmpSourcePluginParam), __FILE__, __LINE__);
+    return mem ? new (mem) EdmpSourcePluginParam() : nullptr;
+}
+
+}  // namespace edmp

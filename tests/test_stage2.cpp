@@ -1,0 +1,207 @@
+#include "audio_ring_buffer.h"
+#include "audio_source_plugin.h"
+
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <thread>
+#include <vector>
+
+namespace {
+
+void TestRingWrapAroundAndCapacity() {
+    edmp::OwnedSpscAudioRing owned(48000u, 8u);  // tiny power-of-2 capacity for wrap tests
+    auto ring = owned.View();
+    assert(ring.IsValid());
+    assert(ring.CapacityFrames() == 8u);
+    assert(ring.AvailableToRead() == 0u);
+
+    float in_buf[12 * 2];
+    for (int i = 0; i < 12; ++i) {
+        in_buf[i * 2] = static_cast<float>(i + 1);
+        in_buf[i * 2 + 1] = -static_cast<float>(i + 1);
+    }
+
+    // Push 6 frames -> ok
+    assert(ring.PushInterleaved(in_buf, 6u, 100u) == 6u);
+    assert(ring.AvailableToRead() == 6u);
+
+    // Push 5 more frames -> only 2 fit, 3 overrun
+    assert(ring.PushInterleaved(in_buf + 12, 5u, 101u) == 2u);
+    assert(owned.Header()->overrun_count.load() == 3u);
+
+    // Pop 5 frames
+    float out_buf[8 * 2]{};
+    assert(ring.PopInterleaved(out_buf, 5u) == 5u);
+    for (int i = 0; i < 5; ++i) {
+        assert(out_buf[i * 2] == static_cast<float>(i + 1));
+        assert(out_buf[i * 2 + 1] == -static_cast<float>(i + 1));
+    }
+
+    // Push 5 frames across wrap boundary
+    assert(ring.PushInterleaved(in_buf, 5u, 102u) == 5u);
+    assert(ring.AvailableToRead() == 8u);
+
+    assert(ring.PopInterleaved(out_buf, 8u) == 8u);
+    assert(out_buf[0] == 6.0f);
+    assert(out_buf[2] == 7.0f);
+    assert(out_buf[4] == 8.0f);
+    assert(out_buf[6] == 1.0f);
+    assert(out_buf[14] == 5.0f);
+    assert(ring.AvailableToRead() == 0u);
+}
+
+void TestSpscMultithreadedStress() {
+    constexpr std::uint32_t kTotalFrames = 1'050'000u;
+    edmp::OwnedSpscAudioRing owned(48000u, 4096u);
+    auto ring = owned.View();
+
+    std::atomic<bool> producer_done{false};
+    std::thread producer([&] {
+        float batch[128 * 2];
+        std::uint32_t sent = 0u;
+        while (sent < kTotalFrames) {
+            const std::uint32_t n = std::min<std::uint32_t>(128u, kTotalFrames - sent);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const float v = static_cast<float>((sent + i) & 0xFFFFu);
+                batch[i * 2] = v;
+                batch[i * 2 + 1] = -v;
+            }
+            std::uint32_t pushed = 0u;
+            while (pushed < n) {
+                pushed += ring.PushInterleaved(batch + pushed * 2u, n - pushed, 1000u);
+                if (pushed < n) {
+                    std::this_thread::yield();
+                }
+            }
+            sent += n;
+        }
+        producer_done.store(true, std::memory_order_release);
+    });
+
+    float out[97 * 2];
+    std::uint32_t received = 0u;
+    while (received < kTotalFrames) {
+        const std::uint32_t got = ring.PopInterleaved(out, 97u);
+        for (std::uint32_t i = 0; i < got; ++i) {
+            const float expected = static_cast<float>((received + i) & 0xFFFFu);
+            assert(out[i * 2] == expected);
+            assert(out[i * 2 + 1] == -expected);
+        }
+        received += got;
+        if (got == 0u) {
+            std::this_thread::yield();
+        }
+    }
+
+    producer.join();
+    assert(producer_done.load());
+    assert(received == kTotalFrames);
+}
+
+void TestResampler44100To48000() {
+    edmp::OwnedSpscAudioRing owned(44100u, 8192u);
+    auto ring = owned.View();
+
+    // Feed 4410 frames (0.1s) of linear ramp [0..1]
+    std::vector<float> src(4410u * 2u);
+    for (std::size_t i = 0; i < 4410u; ++i) {
+        const float v = static_cast<float>(i) / 4410.0f;
+        src[i * 2u] = v;
+        src[i * 2u + 1u] = 1.0f - v;
+    }
+    assert(ring.PushInterleaved(src.data(), 4410u, 500u) == 4410u);
+
+    edmp::LinearStereoResampler resampler;
+    std::vector<float> out_l(4800u, 0.0f);
+    std::vector<float> out_r(4800u, 0.0f);
+
+    const std::uint32_t got = resampler.PullPlanar(ring, out_l.data(), out_r.data(), 4790u, 44100u, 48000u);
+    assert(got >= 4780u);
+    // Check ramp monotonicity and L+R ~= 1.0
+    for (std::uint32_t i = 1; i < got; ++i) {
+        assert(out_l[i] >= out_l[i - 1u] - 1e-5f);
+        assert(std::fabs((out_l[i] + out_r[i]) - 1.0f) < 1e-4f);
+    }
+}
+
+void TestSourcePluginFadeOutAndTestTone() {
+    edmp::AudioEngineSharedState state{};
+    edmp::OwnedSpscAudioRing owned(48000u, 2048u);
+    auto ring = owned.View();
+
+    owned.Header()->flags.store(edmp::ipc::kAudioFlagActive, std::memory_order_release);
+    owned.Header()->producer_sample_rate.store(48000u, std::memory_order_release);
+    state.ring_header.store(owned.Header(), std::memory_order_release);
+    state.ring_samples.store(
+        reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(owned.Header()) +
+                                 sizeof(edmp::ipc::AudioRingHeader)),
+        std::memory_order_release);
+    state.volume.store(1.0f, std::memory_order_release);
+    state.current_time_ms.store(1000u, std::memory_order_release);
+
+    // Push 128 frames of constant 0.8f / -0.8f
+    std::vector<float> dc(128u * 2u);
+    for (std::size_t i = 0; i < 128u; ++i) {
+        dc[i * 2u] = 0.8f;
+        dc[i * 2u + 1u] = -0.8f;
+    }
+    ring.PushInterleaved(dc.data(), 128u, 1000u);
+
+    edmp::EdmpSourcePlugin plugin(&state);
+    edmp::wwise::AkAudioFormat fmt{};
+    fmt.uSampleRate = 48000u;
+    assert(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+
+    // Prepare 512-frame planar stereo buffer
+    std::vector<float> planar(512u * 2u, 0.0f);
+    edmp::wwise::AkAudioBuffer buf{};
+    buf.pData = planar.data();
+    buf.channelConfig.SetStandard(edmp::wwise::AK_SPEAKER_SETUP_STEREO);
+    buf.uMaxFrames = 512u;
+
+    plugin.Execute(&buf);
+    assert(buf.eState == edmp::wwise::AK_DataReady);
+    assert(buf.uValidFrames == 512u);
+
+    const float* ch_l = buf.GetChannel(0u);
+    const float* ch_r = buf.GetChannel(1u);
+    // First 128 frames are 0.8f / -0.8f
+    assert(std::fabs(ch_l[0] - 0.8f) < 1e-5f);
+    assert(std::fabs(ch_l[127] - 0.8f) < 1e-5f);
+    assert(std::fabs(ch_r[127] + 0.8f) < 1e-5f);
+
+    // Next 256 frames linearly fade down to 0.0f without sudden click
+    assert(ch_l[128] < 0.8f && ch_l[128] > 0.78f);
+    assert(ch_l[128 + 128] < 0.41f && ch_l[128 + 128] > 0.38f);
+    assert(ch_l[128 + 255] == 0.0f);
+    assert(ch_l[511] == 0.0f);
+    assert(owned.Header()->underrun_count.load() == 1u);
+
+    // Heartbeat timeout (> 250ms) -> pure silence
+    state.current_time_ms.store(1500u, std::memory_order_release);
+    plugin.Execute(&buf);
+    assert(ch_l[0] == 0.0f && ch_l[511] == 0.0f);
+
+    // Debug 440Hz test tone mode
+    state.debug_test_tone.store(true, std::memory_order_release);
+    plugin.Execute(&buf);
+    float peak = 0.0f;
+    for (std::uint32_t i = 0; i < 512u; ++i) {
+        peak = std::max(peak, std::fabs(ch_l[i]));
+    }
+    assert(peak > 0.15f && peak <= 0.21f);
+}
+
+}  // namespace
+
+int main() {
+    TestRingWrapAroundAndCapacity();
+    TestSpscMultithreadedStress();
+    TestResampler44100To48000();
+    TestSourcePluginFadeOutAndTestTone();
+    std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, RT fade-out, 440Hz tone)\n";
+    return 0;
+}
