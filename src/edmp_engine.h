@@ -4,6 +4,7 @@
 #include "config.h"
 #include "ipc_audio_receiver.h"
 #include "wwise_api.h"
+#include "wwise_recon.h"
 
 #include <atomic>
 #include <cstdint>
@@ -27,6 +28,10 @@ struct TelemetrySnapshot {
     bool aux_send_enabled = false;
     std::uint32_t aux_bus_id = 0u;
     float aux_send_gain = 0.5f;
+    bool auto_env_reverb_enabled = true;
+    float auto_env_reverb_scale = 0.20f;
+    std::uint32_t auto_env_active_bus_id = 0u;
+    float auto_env_active_gain = 0.0f;
     float volume = 0.85f;
     RoutingMode routing_mode = RoutingMode::Direct;
     SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
@@ -60,9 +65,13 @@ class EdmpEngine {
 public:
     static constexpr wwise::AkGameObjectID kEdmpGameObjectId = 0x45444D5000000001ULL;
     // Verified from Elite Dangerous 4.5.0.0 Init.bnk (0x50c63a23, BKHD v135)
-    static constexpr std::uint32_t kDefaultMusicBusId = 0xEDF036D6u;    // "Music"
-    static constexpr std::uint32_t kDefaultGalNetBusId = 0xD4FC004Au;   // "Voice_Ship"
-    static constexpr std::uint32_t kDefaultCockpitBusId = 0x80C77EB0u;  // "CockpitAmbience"
+    static constexpr std::uint32_t kDefaultMusicBusId = 0xEDF036D6u;      // "Music"
+    static constexpr std::uint32_t kDefaultGalNetBusId = 0xD4FC004Au;     // "Voice_Ship"
+    static constexpr std::uint32_t kDefaultCockpitBusId = 0x80C77EB0u;    // "CockpitAmbience"
+    static constexpr std::uint32_t kDefaultRadioAtcBusId = 0x221E43E2u;   // "Voice_ATC"
+    static constexpr std::uint32_t kDefaultAudioLogsBusId = 0xE3752475u;  // "Voice_Logs"
+    static constexpr std::uint32_t kDefaultStationPaBusId = 0xB0CB904Du;  // "Voice_Starport"
+    static constexpr std::uint32_t kDefaultSuitHelmetBusId = 0xC9043C6Fu; // "Voice_Suit"
 
     EdmpEngine() = default;
     ~EdmpEngine();
@@ -93,6 +102,10 @@ public:
     // Experimental fail-open AuxBus send via SetGameObjectAuxSendValues.
     // On error or missing API, clears aux send cleanly and preserves Direct playback.
     bool SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain);
+
+    // Mirrors live in-game environment AuxBus sends onto EDMP's GameObject in non-Direct modes.
+    void SetAutoEnvReverb(bool enabled, float wet_scale);
+    void SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t now_ms);
 
     // Stops active playback, unloads custom bank, unregisters GameObject, closes SHM.
     void Shutdown();
@@ -154,6 +167,11 @@ private:
     wwise::AkBankID loaded_bank_id_ = wwise::AK_INVALID_BANK_ID;
     wwise::AkPlayingID playing_id_ = wwise::AK_INVALID_PLAYING_ID;
     std::uint32_t bank_generation_ = 0u;
+    std::uint32_t auto_env_applied_count_ = 0u;
+    CapturedAuxSend auto_env_applied_sends_[4]{};
+    std::uint32_t auto_env_pending_bus_id_ = 0u;
+    std::uint64_t auto_env_pending_since_ms_ = 0u;
+    float auto_env_smoothed_gain_ = 0.0f;
 
     std::atomic<bool> initialized_atomic_{false};
     std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
@@ -165,6 +183,10 @@ private:
     std::atomic<bool> aux_send_enabled_atomic_{false};
     std::atomic<std::uint32_t> aux_bus_id_atomic_{0u};
     std::atomic<float> aux_send_gain_atomic_{0.5f};
+    std::atomic<bool> auto_env_reverb_enabled_atomic_{true};
+    std::atomic<float> auto_env_reverb_scale_atomic_{0.20f};
+    std::atomic<std::uint32_t> auto_env_active_bus_id_atomic_{0u};
+    std::atomic<float> auto_env_active_gain_atomic_{0.0f};
 
     mutable std::mutex volume_sync_mutex_;
     std::optional<float> last_remote_volume_;

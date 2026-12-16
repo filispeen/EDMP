@@ -36,6 +36,7 @@ struct BankBuildParams {
     std::uint32_t stop_action_id = WwiseFnv1_32("EDMP_Action_Stop");
     std::uint32_t play_event_id = WwiseFnv1_32("EDMP_Play_Music");
     std::uint32_t stop_event_id = WwiseFnv1_32("EDMP_Stop_Music");
+    bool enable_game_aux_sends = true;
 };
 
 struct BankValidationSummary {

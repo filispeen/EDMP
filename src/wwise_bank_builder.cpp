@@ -106,8 +106,8 @@ std::vector<std::uint8_t> BuildSoundPayload(const BankBuildParams& params) {
     w.WriteU8(0u);
     // - PositioningParams: uBitsPositioning (0 = 2D / non-spatialized default)
     w.WriteU8(0u);
-    // - AuxParams: byBitVector (0), reflectionsAuxBus (0)
-    w.WriteU8(0u);
+    // - AuxParams: byBitVector (0x06 = bOverrideGameAuxSends | bUseGameAuxSends), reflectionsAuxBus (0)
+    w.WriteU8(params.enable_game_aux_sends ? 0x06u : 0x00u);
     w.WriteU32(0u);  // reflectionsAuxBus (unconditional in Wwise 2019.2 v135 SetAuxParams)
     // - AdvSettingsParams: byBitVector(0), eVirtualQueueBehavior(0), u16MaxNumInstance(0),
     //   eBelowThresholdBehavior(0), byBitVector2(0)

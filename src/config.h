@@ -12,6 +12,10 @@ enum class RoutingMode {
     Music,
     GalNet,
     Cockpit,
+    RadioAtc,
+    AudioLogs,
+    StationPa,
+    SuitHelmet,
 };
 
 struct Config {
@@ -30,6 +34,8 @@ struct Config {
     std::uint32_t galnet_bus_id = 0;
     std::uint32_t music_bus_id = 0;
     std::uint64_t cockpit_game_object_id = 0;
+    bool auto_env_reverb = true;
+    float auto_env_reverb_scale = 0.20f;
     bool aux_send_enabled = false;
     std::uint32_t aux_bus_id = 0;
     float aux_send_gain = 0.5f;

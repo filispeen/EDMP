@@ -114,6 +114,15 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     initialized_ = true;
     initialized_atomic_.store(true, std::memory_order_release);
     bank_generation_ = 0u;
+    auto_env_applied_count_ = 0u;
+    auto_env_pending_bus_id_ = 0u;
+    auto_env_pending_since_ms_ = 0u;
+    auto_env_smoothed_gain_ = 0.0f;
+    auto_env_reverb_enabled_atomic_.store(cfg.auto_env_reverb, std::memory_order_release);
+    auto_env_reverb_scale_atomic_.store(std::clamp(cfg.auto_env_reverb_scale, 0.0f, 1.0f),
+                                        std::memory_order_release);
+    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
     {
         std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
         last_remote_volume_.reset();
@@ -175,6 +184,18 @@ std::uint32_t EdmpEngine::ResolveBusIdForMode(RoutingMode mode) const {
         case RoutingMode::Music:
             configured = cfg_.music_bus_id;
             verified_default = kDefaultMusicBusId;
+            break;
+        case RoutingMode::RadioAtc:
+            verified_default = kDefaultRadioAtcBusId;
+            break;
+        case RoutingMode::AudioLogs:
+            verified_default = kDefaultAudioLogsBusId;
+            break;
+        case RoutingMode::StationPa:
+            verified_default = kDefaultStationPaBusId;
+            break;
+        case RoutingMode::SuitHelmet:
+            verified_default = kDefaultSuitHelmetBusId;
             break;
         case RoutingMode::Direct:
         default:
@@ -265,6 +286,17 @@ bool EdmpEngine::StartDirectPlaybackLocked() {
 
 bool EdmpEngine::StartDirectPlaybackLocked(SourcePluginArgOrder order) {
     StopCurrentPlaybackLocked();
+    if (!aux_send_enabled_atomic_.load(std::memory_order_acquire) && auto_env_applied_count_ > 0u) {
+        if (api_.SetGameObjectAuxSendValues) {
+            api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), nullptr, 0u);
+        }
+        auto_env_applied_count_ = 0u;
+        auto_env_pending_bus_id_ = 0u;
+        auto_env_pending_since_ms_ = 0u;
+        auto_env_smoothed_gain_ = 0.0f;
+        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    }
     direct_arg_order_ = order;
     source_arg_order_atomic_.store(static_cast<std::uint8_t>(order), std::memory_order_release);
     const auto [arg1, arg2] = ResolveSourcePluginArgs(order);
@@ -293,6 +325,18 @@ bool EdmpEngine::StartDirectWithArgOrder(SourcePluginArgOrder order) {
 
 bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t bus_id) {
     StopCurrentPlaybackLocked();
+    if (mode == RoutingMode::Music && !aux_send_enabled_atomic_.load(std::memory_order_acquire) &&
+        auto_env_applied_count_ > 0u) {
+        if (api_.SetGameObjectAuxSendValues) {
+            api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), nullptr, 0u);
+        }
+        auto_env_applied_count_ = 0u;
+        auto_env_pending_bus_id_ = 0u;
+        auto_env_pending_since_ms_ = 0u;
+        auto_env_smoothed_gain_ = 0.0f;
+        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    }
 
     if (!api_.LoadBankMemoryCopy || !api_.PostEventById) {
         WwiseRecon::LogLine("EdmpEngine: LoadBankMemoryCopy/PostEvent missing -> fallback Direct");
@@ -459,7 +503,138 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
     }
 
     aux_send_enabled_atomic_.store(true, std::memory_order_release);
+    auto_env_applied_count_ = 0u;
+    auto_env_pending_bus_id_ = 0u;
+    auto_env_pending_since_ms_ = 0u;
+    auto_env_smoothed_gain_ = 0.0f;
+    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
     return true;
+}
+
+void EdmpEngine::SetAutoEnvReverb(bool enabled, float wet_scale) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const float clamped = std::clamp(wet_scale, 0.0f, 1.0f);
+    auto_env_reverb_enabled_atomic_.store(enabled, std::memory_order_release);
+    auto_env_reverb_scale_atomic_.store(clamped, std::memory_order_release);
+
+    if (!enabled && !aux_send_enabled_atomic_.load(std::memory_order_acquire) &&
+        auto_env_applied_count_ > 0u) {
+        if (initialized_ && api_.SetGameObjectAuxSendValues) {
+            api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), nullptr, 0u);
+        }
+        auto_env_applied_count_ = 0u;
+        auto_env_pending_bus_id_ = 0u;
+        auto_env_pending_since_ms_ = 0u;
+        auto_env_smoothed_gain_ = 0.0f;
+        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    }
+}
+
+void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t now_ms) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_ || !api_.SetGameObjectAuxSendValues ||
+        aux_send_enabled_atomic_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const bool active =
+        auto_env_reverb_enabled_atomic_.load(std::memory_order_acquire) &&
+        active_mode_ != RoutingMode::Direct &&
+        active_mode_ != RoutingMode::Music;
+    const bool fresh =
+        active && env.count > 0u && now_ms >= env.updated_ms && (now_ms - env.updated_ms) <= 3000u;
+
+    const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
+    auto clear_auto_sends = [&]() {
+        if (auto_env_applied_count_ > 0u) {
+            api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
+            auto_env_applied_count_ = 0u;
+        }
+        auto_env_pending_bus_id_ = 0u;
+        auto_env_pending_since_ms_ = 0u;
+        auto_env_smoothed_gain_ = 0.0f;
+        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    };
+
+    if (!fresh || env.sends[0].aux_bus_id == 0u) {
+        clear_auto_sends();
+        return;
+    }
+
+    const std::uint32_t candidate_bus = env.sends[0].aux_bus_id;
+    std::uint32_t effective_bus = candidate_bus;
+    if (auto_env_applied_count_ > 0u && candidate_bus != auto_env_applied_sends_[0].aux_bus_id) {
+        if (auto_env_pending_bus_id_ != candidate_bus) {
+            auto_env_pending_bus_id_ = candidate_bus;
+            auto_env_pending_since_ms_ = now_ms;
+            effective_bus = auto_env_applied_sends_[0].aux_bus_id;
+        } else if (now_ms >= auto_env_pending_since_ms_ &&
+                   (now_ms - auto_env_pending_since_ms_) >= 600u) {
+            auto_env_pending_bus_id_ = 0u;
+            auto_env_pending_since_ms_ = 0u;
+            effective_bus = candidate_bus;
+        } else {
+            effective_bus = auto_env_applied_sends_[0].aux_bus_id;
+        }
+    } else {
+        auto_env_pending_bus_id_ = 0u;
+        auto_env_pending_since_ms_ = 0u;
+    }
+
+    const float scale =
+        std::clamp(auto_env_reverb_scale_atomic_.load(std::memory_order_acquire), 0.0f, 1.0f);
+    const float target_gain = std::clamp(env.sends[0].gain * scale, 0.0f, 1.0f);
+    if (target_gain <= 0.001f) {
+        clear_auto_sends();
+        return;
+    }
+
+    const bool switching_bus =
+        (auto_env_applied_count_ == 0u || effective_bus != auto_env_applied_sends_[0].aux_bus_id);
+    if (switching_bus) {
+        auto_env_smoothed_gain_ = std::min(auto_env_smoothed_gain_, target_gain * 0.5f);
+    }
+
+    constexpr float kMaxStep = 0.025f;
+    const float diff = target_gain - auto_env_smoothed_gain_;
+    if (std::fabs(diff) <= kMaxStep) {
+        auto_env_smoothed_gain_ = target_gain;
+    } else {
+        auto_env_smoothed_gain_ += (diff > 0.0f) ? kMaxStep : -kMaxStep;
+    }
+    const float next_gain = std::clamp(auto_env_smoothed_gain_, 0.0f, 1.0f);
+
+    const bool settled_change =
+        std::fabs(next_gain - target_gain) < 1e-5f &&
+        std::fabs(target_gain - auto_env_applied_sends_[0].gain) >= 0.002f;
+    if (!switching_bus && !settled_change &&
+        std::fabs(next_gain - auto_env_applied_sends_[0].gain) < 0.015f) {
+        return;
+    }
+
+    wwise::AkAuxSendValue send{};
+    send.listenerID = bound_listener_id_atomic_.load(std::memory_order_acquire);
+    send.auxBusID = effective_bus;
+    send.fControlValue = next_gain;
+
+    const wwise::AKRESULT res = api_.SetGameObjectAuxSendValues(target_go, &send, 1u);
+    if (res == wwise::AK_Success) {
+        auto_env_applied_count_ = 1u;
+        auto_env_applied_sends_[0] = CapturedAuxSend{effective_bus, next_gain};
+        auto_env_active_bus_id_atomic_.store(effective_bus, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(next_gain, std::memory_order_release);
+    } else if (auto_env_applied_count_ > 0u) {
+        api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
+        auto_env_applied_count_ = 0u;
+        auto_env_pending_bus_id_ = 0u;
+        auto_env_pending_since_ms_ = 0u;
+        auto_env_smoothed_gain_ = 0.0f;
+        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    }
 }
 
 void EdmpEngine::Shutdown() {
@@ -490,6 +665,12 @@ void EdmpEngine::Shutdown() {
     listener_bound_atomic_.store(false, std::memory_order_release);
     bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     aux_send_enabled_atomic_.store(false, std::memory_order_release);
+    auto_env_applied_count_ = 0u;
+    auto_env_pending_bus_id_ = 0u;
+    auto_env_pending_since_ms_ = 0u;
+    auto_env_smoothed_gain_ = 0.0f;
+    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
     {
         std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
         last_remote_volume_.reset();
@@ -568,6 +749,12 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.aux_send_enabled = aux_send_enabled_atomic_.load(std::memory_order_acquire);
     snap.aux_bus_id = aux_bus_id_atomic_.load(std::memory_order_acquire);
     snap.aux_send_gain = aux_send_gain_atomic_.load(std::memory_order_acquire);
+    snap.auto_env_reverb_enabled =
+        auto_env_reverb_enabled_atomic_.load(std::memory_order_acquire);
+    snap.auto_env_reverb_scale = auto_env_reverb_scale_atomic_.load(std::memory_order_acquire);
+    snap.auto_env_active_bus_id =
+        auto_env_active_bus_id_atomic_.load(std::memory_order_acquire);
+    snap.auto_env_active_gain = auto_env_active_gain_atomic_.load(std::memory_order_acquire);
 
     const auto& shared = GetGlobalAudioState();
     snap.volume = shared.volume.load(std::memory_order_relaxed);

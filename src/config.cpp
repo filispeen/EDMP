@@ -86,6 +86,18 @@ RoutingMode ParseRoutingMode(std::string_view value) noexcept {
     if (lower == "music") {
         return RoutingMode::Music;
     }
+    if (lower == "radio_atc" || lower == "atc") {
+        return RoutingMode::RadioAtc;
+    }
+    if (lower == "audio_logs" || lower == "logs") {
+        return RoutingMode::AudioLogs;
+    }
+    if (lower == "station_pa" || lower == "starport") {
+        return RoutingMode::StationPa;
+    }
+    if (lower == "suit_helmet" || lower == "suit") {
+        return RoutingMode::SuitHelmet;
+    }
     return RoutingMode::Direct;
 }
 
@@ -97,6 +109,14 @@ const char* RoutingModeToString(RoutingMode mode) noexcept {
             return "galnet";
         case RoutingMode::Music:
             return "music";
+        case RoutingMode::RadioAtc:
+            return "radio_atc";
+        case RoutingMode::AudioLogs:
+            return "audio_logs";
+        case RoutingMode::StationPa:
+            return "station_pa";
+        case RoutingMode::SuitHelmet:
+            return "suit_helmet";
         case RoutingMode::Direct:
         default:
             return "direct";
@@ -170,6 +190,11 @@ Config ParseConfigString(std::string_view ini_text) {
             } else if (key == "cockpit_game_object_id") {
                 cfg.cockpit_game_object_id =
                     ParseUint<std::uint64_t>(val, cfg.cockpit_game_object_id);
+            } else if (key == "auto_env_reverb") {
+                cfg.auto_env_reverb = ParseBool(val, cfg.auto_env_reverb);
+            } else if (key == "auto_env_reverb_scale") {
+                cfg.auto_env_reverb_scale =
+                    std::clamp(ParseFloat(val, cfg.auto_env_reverb_scale), 0.0f, 1.0f);
             } else if (key == "aux_send_enabled") {
                 cfg.aux_send_enabled = ParseBool(val, cfg.aux_send_enabled);
             } else if (key == "aux_bus_id") {

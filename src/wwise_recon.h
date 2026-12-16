@@ -18,13 +18,33 @@ struct BkhdHeader {
     std::uint32_t bank_id = 0;
 };
 
+inline constexpr std::uint32_t kBusTagCanopy = 1u << 0;
+inline constexpr std::uint32_t kBusTagVacuum = 1u << 1;
+inline constexpr std::uint32_t kBusTagMainGameFlow = 1u << 2;
+inline constexpr std::uint32_t kBusTagMediaPlayer = 1u << 3;
+inline constexpr std::uint32_t kBusTagPlayerLoc = 1u << 4;
+inline constexpr std::uint32_t kBusTagHelmet = 1u << 5;
+
 struct HircBusEntry {
-    std::uint8_t hirc_type = 0;  // 0x08 = CAkBus, 0x11 = CAkAuxBus
+    std::uint8_t hirc_type = 0;  // 0x08 = CAkBus, 0x12 = CAkAuxBus
     std::uint32_t bus_id = 0;
     std::uint32_t parent_bus_id = 0;
+    std::uint32_t payload_size = 0;
+    std::uint32_t tag_flags = 0;
 };
 
-// Parses HIRC CAkBus (0x08) and CAkAuxBus (0x11) IDs and parent OverrideBusIds from an in-memory .bnk buffer.
+struct CapturedAuxSend {
+    std::uint32_t aux_bus_id = 0u;
+    float gain = 0.0f;
+};
+
+struct CapturedEnvAuxState {
+    std::uint32_t count = 0u;
+    CapturedAuxSend sends[4]{};
+    std::uint64_t updated_ms = 0u;
+};
+
+// Parses HIRC CAkBus (0x08) and CAkAuxBus (0x12) IDs, parent OverrideBusIds, and DSP state/RTPC tags from an in-memory .bnk buffer.
 [[nodiscard]] std::vector<HircBusEntry> ParseBankBusEntries(const void* data,
                                                             std::uint32_t size_bytes);
 
@@ -124,6 +144,15 @@ public:
     static void RecordCapturedBusId(std::uint32_t bus_id);
     [[nodiscard]] static bool HasCapturedBusId(std::uint32_t bus_id);
     static void ResetCapturedBusIds();
+
+    // Captures live non-zero environment AuxBus sends from in-game GameObjects.
+    static void RecordCapturedEnvAuxSends(wwise::AkGameObjectID game_obj,
+                                          const wwise::AkAuxSendValue* sends,
+                                          wwise::AkUInt32 count, std::uint64_t now_ms);
+    [[nodiscard]] static edmp::CapturedEnvAuxState CapturedEnvAuxState();
+    static void ResetCapturedEnvAuxState();
+
+    [[nodiscard]] static std::uint64_t NowMonotonicMs() noexcept;
 };
 
 }  // namespace edmp

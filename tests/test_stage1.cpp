@@ -34,6 +34,8 @@ void TestIniParser() {
         galnet_bus_id = 424242
         music_bus_id = 0xDEADBEEF
         cockpit_game_object_id = 0x0000000100000042
+        auto_env_reverb = false
+        auto_env_reverb_scale = 0.45
 
         [IPC]
         enabled = false
@@ -53,6 +55,18 @@ void TestIniParser() {
     EDMP_CHECK(cfg.galnet_bus_id == 424242u);
     EDMP_CHECK(cfg.music_bus_id == 0xDEADBEEFu);
     EDMP_CHECK(cfg.cockpit_game_object_id == 0x0000000100000042ULL);
+    EDMP_CHECK(cfg.auto_env_reverb == false);
+    EDMP_CHECK(cfg.auto_env_reverb_scale > 0.44f && cfg.auto_env_reverb_scale < 0.46f);
+
+    EDMP_CHECK(edmp::ParseRoutingMode("radio_atc") == edmp::RoutingMode::RadioAtc);
+    EDMP_CHECK(edmp::ParseRoutingMode("atc") == edmp::RoutingMode::RadioAtc);
+    EDMP_CHECK(edmp::ParseRoutingMode("audio_logs") == edmp::RoutingMode::AudioLogs);
+    EDMP_CHECK(edmp::ParseRoutingMode("station_pa") == edmp::RoutingMode::StationPa);
+    EDMP_CHECK(edmp::ParseRoutingMode("suit_helmet") == edmp::RoutingMode::SuitHelmet);
+    EDMP_CHECK(std::string(edmp::RoutingModeToString(edmp::RoutingMode::RadioAtc)) == "radio_atc");
+    EDMP_CHECK(std::string(edmp::RoutingModeToString(edmp::RoutingMode::AudioLogs)) == "audio_logs");
+    EDMP_CHECK(std::string(edmp::RoutingModeToString(edmp::RoutingMode::StationPa)) == "station_pa");
+    EDMP_CHECK(std::string(edmp::RoutingModeToString(edmp::RoutingMode::SuitHelmet)) == "suit_helmet");
 
     EDMP_CHECK(cfg.ipc_enabled == false);
     EDMP_CHECK(cfg.disconnect_timeout_ms == 50u);  // clamped to [50, 5000]
@@ -222,12 +236,13 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     push_u32(hirc, 0xAAAAAAAAu);
     push_u32(hirc, 0xBBBBBBBBu);
 
-    // 2) Master Bus (0x08)
+    // 2) Master Bus (0x08) containing Canopy & Vacuum state/RTPC IDs
     hirc.push_back(0x08u);
-    push_u32(hirc, 12u);
+    push_u32(hirc, 16u);
     push_u32(hirc, 0x8E9EFDA3u);
     push_u32(hirc, 0u);
-    push_u32(hirc, 0u);
+    push_u32(hirc, 0xBCF9566Fu);  // cockpit_atmosphere
+    push_u32(hirc, 0x66ED1701u);  // inside_vacuum
 
     // 3) Child Bus (0x08)
     hirc.push_back(0x08u);
@@ -248,6 +263,10 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     const auto buses = edmp::ParseBankBusEntries(bank.data(), static_cast<std::uint32_t>(bank.size()));
     EDMP_CHECK(buses.size() == 3u);
     EDMP_CHECK(buses[0].hirc_type == 0x08u && buses[0].bus_id == 0x8E9EFDA3u && buses[0].parent_bus_id == 0u);
+    EDMP_CHECK(buses[0].payload_size == 16u);
+    EDMP_CHECK((buses[0].tag_flags & edmp::kBusTagCanopy) != 0u);
+    EDMP_CHECK((buses[0].tag_flags & edmp::kBusTagVacuum) != 0u);
+    EDMP_CHECK((buses[0].tag_flags & edmp::kBusTagHelmet) == 0u);
     EDMP_CHECK(buses[1].hirc_type == 0x08u && buses[1].bus_id == 0x11223344u && buses[1].parent_bus_id == 0x8E9EFDA3u);
     EDMP_CHECK(buses[2].hirc_type == 0x12u && buses[2].bus_id == 0x31E1F146u && buses[2].parent_bus_id == 0x8E9EFDA3u);
 
@@ -272,6 +291,49 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     EDMP_CHECK(!edmp::WwiseRecon::HasCapturedBusId(0x12345678u));
     edmp::WwiseRecon::ResetCapturedBusIds();
     EDMP_CHECK(!edmp::WwiseRecon::HasCapturedBusId(0xEDF036D6u));
+
+    // Env AuxSend capture ignores EDMP own gameObj and zero-gain slots, retains active sends
+    edmp::WwiseRecon::ResetCapturedEnvAuxState();
+    edmp::wwise::AkAuxSendValue own_send{1u, 0x31E1F146u, 0.8f};
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x45444D5000000001ULL, &own_send, 1u, 100u);
+    EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 0u);
+
+    edmp::wwise::AkAuxSendValue mixed_sends[2]{
+        {1u, 0x3A912ABCu, 0.0f},
+        {1u, 0x78BE7A6Bu, 0.52f},
+    };
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C0ULL, mixed_sends, 2u, 250u);
+    const auto captured_env = edmp::WwiseRecon::CapturedEnvAuxState();
+    EDMP_CHECK(captured_env.count == 1u);
+    EDMP_CHECK(captured_env.sends[0].aux_bus_id == 0x78BE7A6Bu);
+    EDMP_CHECK(captured_env.sends[0].gain > 0.51f && captured_env.sends[0].gain < 0.53f);
+    EDMP_CHECK(captured_env.updated_ms == 250u);
+
+    // Zero-only clears sent by game objects do not wipe the active environment preset immediately
+    edmp::wwise::AkAuxSendValue zero_send{1u, 0x3A912ABCu, 0.0f};
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C0ULL, &zero_send, 1u, 300u);
+    EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 1u);
+
+    // Dominant-bus voting: 1 outlier does not flip majority; expiry > 1500ms lets a new room take over
+    for (int i = 0; i < 4; ++i) {
+        edmp::wwise::AkAuxSendValue v{1u, 0x78BE7A6Bu, 0.50f};
+        edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C0ULL, &v, 1u, 310u + i);
+    }
+    edmp::wwise::AkAuxSendValue outlier{1u, 0x64F359CCu, 1.0f};
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C1ULL, &outlier, 1u, 320u);
+    const auto voted = edmp::WwiseRecon::CapturedEnvAuxState();
+    EDMP_CHECK(voted.count == 1u);
+    EDMP_CHECK(voted.sends[0].aux_bus_id == 0x78BE7A6Bu);
+
+    // Advance past 1500ms window with a new room
+    edmp::wwise::AkAuxSendValue next_room{1u, 0x31E1F146u, 0.40f};
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C2ULL, &next_room, 1u, 2500u);
+    const auto expired_prev = edmp::WwiseRecon::CapturedEnvAuxState();
+    EDMP_CHECK(expired_prev.count == 1u);
+    EDMP_CHECK(expired_prev.sends[0].aux_bus_id == 0x31E1F146u);
+
+    edmp::WwiseRecon::ResetCapturedEnvAuxState();
+    EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 0u);
 }
 
 }  // namespace

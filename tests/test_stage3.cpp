@@ -27,6 +27,7 @@ struct MockWwiseState {
     int set_aux_calls = 0;
     edmp::wwise::AkUInt32 last_aux_count = 0u;
     edmp::wwise::AkAuxBusID last_aux_bus = 0u;
+    float last_aux_gain = 0.0f;
     edmp::wwise::AKRESULT next_aux_result = edmp::wwise::AK_Success;
     edmp::wwise::AkGameObjectID last_bound_emitter = 0u;
     edmp::wwise::AkGameObjectID last_bound_listener = edmp::wwise::AK_INVALID_GAME_OBJECT;
@@ -129,6 +130,7 @@ edmp::wwise::AKRESULT MockSetGameObjectAuxSendValues(edmp::wwise::AkGameObjectID
     ++g_mock.set_aux_calls;
     g_mock.last_aux_count = count;
     g_mock.last_aux_bus = (sends && count > 0u) ? sends[0].auxBusID : 0u;
+    g_mock.last_aux_gain = (sends && count > 0u) ? sends[0].fControlValue : 0.0f;
     return (count > 0u) ? g_mock.next_aux_result : edmp::wwise::AK_Success;
 }
 
@@ -233,6 +235,13 @@ void TestSoundBankBuilder() {
     EDMP_CHECK(read_u32(obj1 + 5u) == good.sound_id);
     // CAkSound AkBankSourceData: ulID(4) + ulPluginID(4) + StreamType(1) -> ulSourceID at +9
     EDMP_CHECK(read_u32(obj1 + 5u + 9u) == good.fx_custom_id);
+    // CAkSound NodeBaseParams -> AuxParams::byBitVector at +37 from payload start (0x06 = bOverrideGameAuxSends|bUseGameAuxSends)
+    EDMP_CHECK(bytes[obj1 + 5u + 37u] == 0x06u);
+
+    edmp::BankBuildParams no_aux = good;
+    no_aux.enable_game_aux_sends = false;
+    const auto dry_bytes = edmp::BuildRoutingSoundBank(no_aux);
+    EDMP_CHECK(dry_bytes[obj1 + 5u + 37u] == 0x00u);
 }
 
 void TestEngineRoutingAndFailOpen() {
@@ -403,6 +412,10 @@ void TestLiveInitBusAutoRouting() {
     edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultMusicBusId);
     edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultGalNetBusId);
     edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultCockpitBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultRadioAtcBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultAudioLogsBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultStationPaBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultSuitHelmetBusId);
 
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
     EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Music);
@@ -410,13 +423,84 @@ void TestLiveInitBusAutoRouting() {
     EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::GalNet);
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
     EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::Cockpit);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::RadioAtc));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::RadioAtc);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::AudioLogs));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::AudioLogs);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::StationPa));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::StationPa);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::SuitHelmet));
+    EDMP_CHECK(engine.ActiveRoutingMode() == edmp::RoutingMode::SuitHelmet);
 
-    EDMP_CHECK(g_mock.load_bank_calls == 3);
-    EDMP_CHECK(g_mock.post_event_calls == 3);
-    EDMP_CHECK(g_mock.seen_bank_ids.size() == 3u);
+    EDMP_CHECK(g_mock.load_bank_calls == 7);
+    EDMP_CHECK(g_mock.post_event_calls == 7);
+    EDMP_CHECK(g_mock.seen_bank_ids.size() == 7u);
     EDMP_CHECK(g_mock.seen_bank_ids[0] != g_mock.seen_bank_ids[1]);
     EDMP_CHECK(g_mock.seen_bank_ids[1] != g_mock.seen_bank_ids[2]);
-    EDMP_CHECK(g_mock.seen_bank_ids[0] != g_mock.seen_bank_ids[2]);
+    EDMP_CHECK(g_mock.seen_bank_ids[0] != g_mock.seen_bank_ids[6]);
+
+    // Test AutoEnvReverb mirroring: slewing, dwell hysteresis, Music/Direct dry, manual override
+    edmp::CapturedEnvAuxState env{};
+    env.count = 1u;
+    env.sends[0] = {0x78BE7A6Bu, 0.80f};
+    env.updated_ms = 5000u;
+
+    // Starting at SuitHelmet with wet scale 0.25 -> target gain = 0.20 (smoothly slewed up from 0)
+    engine.SetAutoEnvReverb(true, 0.25f);
+    engine.SyncAutoEnvReverb(env, 5050u);
+    EDMP_CHECK(g_mock.set_aux_calls == 1);
+    EDMP_CHECK(g_mock.last_aux_count == 1u);
+    EDMP_CHECK(g_mock.last_aux_bus == 0x78BE7A6Bu);
+    EDMP_CHECK(g_mock.last_aux_gain < 0.05f);  // slewed, did not jump to 0.20 in one tick
+
+    // Drive ticks until slewing reaches target 0.20
+    for (int i = 1; i <= 12; ++i) {
+        engine.SyncAutoEnvReverb(env, 5050u + static_cast<std::uint64_t>(i) * 25u);
+    }
+    EDMP_CHECK(std::fabs(g_mock.last_aux_gain - 0.20f) < 0.01f);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x78BE7A6Bu);
+
+    // Bus-switch dwell (600ms): brief candidate switch is ignored before 600ms, accepted at >= 600ms
+    env.sends[0] = {0x64F359CCu, 0.80f};
+    env.updated_ms = 5500u;
+    engine.SyncAutoEnvReverb(env, 5500u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x78BE7A6Bu);
+    engine.SyncAutoEnvReverb(env, 6000u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x78BE7A6Bu);
+    engine.SyncAutoEnvReverb(env, 6150u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
+    EDMP_CHECK(g_mock.last_aux_bus == 0x64F359CCu);
+
+    // Stale (> 3000ms) clears auto env send
+    engine.SyncAutoEnvReverb(env, 9000u);
+    EDMP_CHECK(g_mock.last_aux_count == 0u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0u);
+
+    // Re-apply then switch to Music -> Music clears auto env send and stays dry
+    env.updated_ms = 9100u;
+    engine.SyncAutoEnvReverb(env, 9200u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
+    EDMP_CHECK(g_mock.last_aux_count == 0u);
+    engine.SyncAutoEnvReverb(env, 9250u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0u);
+
+    // Switch to Cockpit, apply, then switch to Direct -> Direct clears auto env send
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
+    env.updated_ms = 9300u;
+    engine.SyncAutoEnvReverb(env, 9300u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Direct));
+    EDMP_CHECK(g_mock.last_aux_count == 0u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0u);
+
+    // Manual override blocks auto env reverb until manual override is disabled
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
+    EDMP_CHECK(engine.SetExperimentalAuxSend(true, 0x31E1F146u, 0.50f));
+    const int aux_calls_after_manual = g_mock.set_aux_calls;
+    engine.SyncAutoEnvReverb(env, 9350u);
+    EDMP_CHECK(g_mock.set_aux_calls == aux_calls_after_manual);
+    EDMP_CHECK(g_mock.last_aux_bus == 0x31E1F146u);
 
     engine.Shutdown();
     edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();

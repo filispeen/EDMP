@@ -78,7 +78,7 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         "Telemetry: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu init=%llu "
         "exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
         "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d vol=%.2f "
-        "listener=%d(0x%llx) playingId=%u mode=%s argOrder=%s",
+        "listener=%d(0x%llx) playingId=%u mode=%s autoEnv=%d(0x%x@%.2f) argOrder=%s",
         static_cast<unsigned long long>(snap.create_plugin_calls),
         static_cast<unsigned long long>(snap.create_param_calls),
         static_cast<unsigned long long>(snap.param_init_calls),
@@ -95,6 +95,8 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         static_cast<double>(snap.volume), snap.listener_bound ? 1 : 0,
         static_cast<unsigned long long>(snap.bound_listener_id), snap.playing_id,
         RoutingModeToString(snap.routing_mode),
+        snap.auto_env_reverb_enabled ? 1 : 0, snap.auto_env_active_bus_id,
+        static_cast<double>(snap.auto_env_active_gain),
         SourcePluginArgOrderToString(snap.source_arg_order));
     WwiseRecon::LogLine(buf);
 }
@@ -270,6 +272,8 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 g_engine.BindListener(captured, /*force=*/false);
             }
         }
+        g_engine.SyncAutoEnvReverb(WwiseRecon::CapturedEnvAuxState(),
+                                   WwiseRecon::NowMonotonicMs());
 
         if (probe_state == PostInitProbeState::WaitingForGameEvent &&
             WwiseRecon::HasObservedGameEvent()) {
@@ -358,6 +362,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                                  snap.listener_bound != prev_logged.listener_bound ||
                                  snap.render_state != prev_logged.render_state ||
                                  snap.playing_id != prev_logged.playing_id ||
+                                 snap.auto_env_active_bus_id != prev_logged.auto_env_active_bus_id ||
                                  snap.source_arg_order != prev_logged.source_arg_order ||
                                  std::fabs(snap.volume - prev_logged.volume) > 0.005f;
             if (changed || snap.ipc_connected || snap.debug_tone_enabled) {

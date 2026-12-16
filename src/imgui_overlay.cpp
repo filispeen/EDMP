@@ -113,9 +113,18 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         control.EnqueueCommand({ControlCommandType::SetVolume, 0, vol, {}});
     }
 
-    const char* modes[] = {"Direct", "Music", "GalNet", "Cockpit"};
+    const char* modes[] = {
+        "Direct",
+        "Music",
+        "GalNet (Voice_Ship)",
+        "Cockpit (Ambience)",
+        "Radio (Voice_ATC)",
+        "Audio Logs (Voice_Logs)",
+        "Station PA (Voice_Starport)",
+        "Suit (Voice_Suit)",
+    };
     int current_mode = static_cast<int>(snap.routing_mode);
-    if (ui->combo("Bus Mode##edmp_bus", &current_mode, modes, 4)) {
+    if (ui->combo("Bus Mode##edmp_bus", &current_mode, modes, 8)) {
         const auto next_mode = static_cast<RoutingMode>(current_mode);
         engine.SetRoutingMode(next_mode);
         control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
@@ -129,6 +138,33 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     ui->sameLine();
     if (ui->button("Restart Voice / Re-bind Listener##edmp_restart")) {
         engine.RebindAndRestartVoice(WwiseRecon::CapturedListenerId());
+    }
+
+    ui->separator();
+    bool auto_env = snap.auto_env_reverb_enabled;
+    float auto_scale = snap.auto_env_reverb_scale;
+    bool auto_changed = false;
+    if (ui->checkbox("Auto Game Reverb (AuxBus)##edmp_auto_env", &auto_env)) {
+        auto_changed = true;
+    }
+    if (ui->sliderFloat("Reverb Wet Scale##edmp_auto_scale", &auto_scale, 0.0f, 0.50f, "%.2f")) {
+        auto_changed = true;
+    }
+    if (auto_changed) {
+        engine.SetAutoEnvReverb(auto_env, auto_scale);
+    }
+    if (snap.aux_send_enabled) {
+        std::snprintf(line, sizeof(line), "Env Reverb: Manual Override (0x%08x @ %.2f)",
+                      snap.aux_bus_id, static_cast<double>(snap.aux_send_gain));
+        ui->text(line);
+    } else if (snap.auto_env_active_bus_id != 0u && snap.routing_mode != RoutingMode::Direct &&
+               snap.routing_mode != RoutingMode::Music) {
+        std::snprintf(line, sizeof(line), "Env Reverb: Active AuxBus 0x%08x (gain=%.2f)",
+                      snap.auto_env_active_bus_id,
+                      static_cast<double>(snap.auto_env_active_gain));
+        ui->text(line);
+    } else {
+        ui->textDisabled("Env Reverb: Idle / Dry (Direct/Music)");
     }
 
     ui->separator();
@@ -148,7 +184,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     bool aux_enabled = snap.aux_send_enabled;
     float aux_gain = snap.aux_send_gain;
     bool aux_changed = false;
-    if (ui->checkbox("Experimental AuxBus Send##edmp_aux_en", &aux_enabled)) {
+    if (ui->checkbox("Manual AuxBus Override##edmp_aux_en", &aux_enabled)) {
         aux_changed = true;
     }
     if (ui->combo("AuxBus ID##edmp_aux_id", &aux_idx, kCapturedAuxLabels, 4)) {
