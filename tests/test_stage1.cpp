@@ -129,6 +129,12 @@ void TestExportsAgainstBaseline() {
     EDMP_CHECK(!fail_res.ok);
     EDMP_CHECK(fail_res.missing_required.size() == 1u);
     EDMP_CHECK(fail_res.missing_required[0] == "?PlaySourcePlugin@SoundEngine@AK@@YAKKK_K@Z");
+
+    // Verify ResolveWith(nullptr) clears previously populated function pointers
+    const auto null_res = api.ResolveWith(nullptr, nullptr);
+    EDMP_CHECK(!null_res.ok);
+    EDMP_CHECK(api.IsInitialized == nullptr);
+    EDMP_CHECK(api.PlaySourcePlugin == nullptr);
 }
 
 void TestReconDeduplicator() {
@@ -167,10 +173,13 @@ void TestBkhdParser() {
     EDMP_CHECK(parsed->bank_generator_version == 135u);
     EDMP_CHECK(parsed->bank_id == 0x12345678u);
 
-    // Truncated or invalid magic
+    // Truncated, invalid magic, or implausibly small chunk_size (< 8)
     EDMP_CHECK(!edmp::ParseBkhdHeader(valid_bkhd, 12u).has_value());
     const std::uint8_t bad_magic[16] = {'H', 'I', 'R', 'C'};
     EDMP_CHECK(!edmp::ParseBkhdHeader(bad_magic, sizeof(bad_magic)).has_value());
+    const std::uint8_t tiny_chunk[16] = {'B', 'K', 'H', 'D', 0x04, 0x00, 0x00, 0x00,
+                                         0x87, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
+    EDMP_CHECK(!edmp::ParseBkhdHeader(tiny_chunk, sizeof(tiny_chunk)).has_value());
 
     // Disk .bnk BKHD parsing (valid, truncated, corrupt, missing) + directory scan
     const auto tmp_dir = std::filesystem::temp_directory_path() / "edmp_stage4_bkhd_test";

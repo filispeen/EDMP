@@ -159,7 +159,10 @@ std::vector<std::uint8_t> BuildEventPayload(std::uint32_t action_id) {
 }  // namespace
 
 std::vector<std::uint8_t> BuildRoutingSoundBank(const BankBuildParams& params) {
-    if (params.bank_generator_version == 0u || params.override_bus_id == 0u) {
+    if (params.bank_generator_version == 0u || params.override_bus_id == 0u ||
+        params.bank_id == 0u || params.fx_custom_id == 0u || params.sound_id == 0u ||
+        params.play_action_id == 0u || params.stop_action_id == 0u ||
+        params.play_event_id == 0u || params.stop_event_id == 0u) {
         return {};
     }
 
@@ -215,7 +218,8 @@ BankValidationSummary ValidateSoundBankStructure(
         return summary;
     }
     const std::uint32_t bkhd_size = ReadLe32(p + 4u);
-    if (bkhd_size < 8u || 8u + bkhd_size + 8u > total) {
+    const std::size_t bkhd_size_sz = static_cast<std::size_t>(bkhd_size);
+    if (bkhd_size < 8u || bkhd_size_sz > total - 16u) {
         return summary;
     }
     summary.bkhd_chunk_size = bkhd_size;
@@ -223,12 +227,13 @@ BankValidationSummary ValidateSoundBankStructure(
     summary.bank_id = ReadLe32(p + 12u);
 
     // Parse HIRC
-    const std::size_t hirc_offset = 8u + bkhd_size;
+    const std::size_t hirc_offset = 8u + bkhd_size_sz;
     if (std::memcmp(p + hirc_offset, "HIRC", 4u) != 0) {
         return summary;
     }
     const std::uint32_t hirc_size = ReadLe32(p + hirc_offset + 4u);
-    if (hirc_size < 4u || hirc_offset + 8u + hirc_size != total) {
+    const std::size_t hirc_size_sz = static_cast<std::size_t>(hirc_size);
+    if (hirc_size < 4u || hirc_size_sz != total - (hirc_offset + 8u)) {
         return summary;
     }
     summary.hirc_chunk_size = hirc_size;

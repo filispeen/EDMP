@@ -225,7 +225,8 @@ public:
             return produced;
         }
 
-        const double step = static_cast<double>(src_rate) / static_cast<double>(dst_rate);
+        const double step = std::clamp(
+            static_cast<double>(src_rate) / static_cast<double>(dst_rate), 0.0625, 16.0);
         std::uint32_t produced = 0u;
 
         auto pull_one_src = [&](float& l, float& r) noexcept -> bool {
@@ -255,11 +256,11 @@ public:
             while (phase_ >= 1.0) {
                 prev_l_ = curr_l_;
                 prev_r_ = curr_r_;
+                phase_ -= 1.0;
                 if (!pull_one_src(curr_l_, curr_r_)) {
                     has_curr_ = false;
                     return produced;
                 }
-                phase_ -= 1.0;
             }
 
             const float frac = static_cast<float>(phase_);

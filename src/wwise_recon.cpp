@@ -43,6 +43,9 @@ std::optional<BkhdHeader> ParseBkhdHeader(const void* data, std::uint32_t size_b
     };
     BkhdHeader hdr{};
     hdr.chunk_size = read_le32(bytes + 4);
+    if (hdr.chunk_size < 8u) {
+        return std::nullopt;
+    }
     hdr.bank_generator_version = read_le32(bytes + 8);
     hdr.bank_id = read_le32(bytes + 12);
     return hdr;
@@ -349,7 +352,7 @@ void WriteFormattedLineLocked(std::uint64_t now_ms, const std::string& line) {
     const std::string formatted = oss.str();
     g_log_stream.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
     g_log_bytes_written += static_cast<std::uint64_t>(formatted.size());
-    if (now_ms >= g_last_flush_ms + 1000u) {
+    if (now_ms >= g_last_flush_ms && (now_ms - g_last_flush_ms) >= 1000u) {
         g_log_stream.flush();
         g_last_flush_ms = now_ms;
     }
@@ -450,6 +453,7 @@ WwiseApi::FnLoadBankWide g_orig_load_bank_wide = nullptr;
 WwiseApi::FnLoadBankId g_orig_load_bank_id = nullptr;
 
 std::vector<void*> g_hooked_targets;
+bool g_mh_initialized = false;
 
 wwise::AkPlayingID Hook_PostEventById(wwise::AkUniqueID eventId, wwise::AkGameObjectID gameObj,
                                       wwise::AkUInt32 flags, wwise::AkCallbackFunc cb, void* cookie,
@@ -577,10 +581,15 @@ wwise::AKRESULT Hook_SetStateByAnsi(const char* group, const char* state) {
         return res;
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    std::ostringstream oss;
-    oss << "SetState(ANSI) group=\"" << (group ? group : "<null>") << "\" state=\""
-        << (state ? state : "<null>") << "\"";
-    WriteLogLocked(oss.str());
+    const std::uint32_t g_hash = group ? WwiseFnv1_32(group) : 0u;
+    const std::uint32_t s_hash = state ? WwiseFnv1_32(state) : 0u;
+    const auto d = g_dedup.Check({kSetStateAnsi, g_hash, s_hash, 0u}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetState(ANSI) group=\"" << (group ? group : "<null>") << "\" state=\""
+            << (state ? state : "<null>") << "\"";
+        WriteLogLocked(oss.str());
+    }
     return res;
 }
 
@@ -613,10 +622,15 @@ wwise::AKRESULT Hook_SetSwitchByAnsi(const char* group, const char* sw,
         return res;
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    std::ostringstream oss;
-    oss << "SetSwitch(ANSI) group=\"" << (group ? group : "<null>") << "\" switch=\""
-        << (sw ? sw : "<null>") << "\" gameObj=0x" << std::hex << gameObj;
-    WriteLogLocked(oss.str());
+    const std::uint32_t g_hash = group ? WwiseFnv1_32(group) : 0u;
+    const std::uint32_t s_hash = sw ? WwiseFnv1_32(sw) : 0u;
+    const auto d = g_dedup.Check({kSetSwitchAnsi, g_hash, s_hash, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "SetSwitch(ANSI) group=\"" << (group ? group : "<null>") << "\" switch=\""
+            << (sw ? sw : "<null>") << "\" gameObj=0x" << std::hex << gameObj;
+        WriteLogLocked(oss.str());
+    }
     return res;
 }
 
@@ -637,13 +651,15 @@ wwise::AKRESULT Hook_SetGameObjectAuxSendValues(wwise::AkGameObjectID gameObj,
         oss << "SetGameObjectAuxSendValues gameObj=0x" << std::hex << gameObj
             << " count=" << std::dec << count;
         if (sends && count > 0) {
+            bool wrote_any = false;
             for (wwise::AkUInt32 i = 0; i < count && i < 4u; ++i) {
                 if (sends[i].auxBusID != 0u && sends[i].fControlValue > 0.001f) {
                     oss << " aux[" << i << "]=0x" << std::hex << sends[i].auxBusID << "@"
                         << std::dec << sends[i].fControlValue;
+                    wrote_any = true;
                 }
             }
-            if (oss.str().find(" aux[") == std::string::npos) {
+            if (!wrote_any) {
                 oss << " firstAuxBus=0x" << std::hex << sends[0].auxBusID
                     << " gain=" << std::dec << sends[0].fControlValue;
             }
@@ -929,17 +945,29 @@ wwise::AKRESULT Hook_LoadBankId(wwise::AkBankID bankId) {
 }
 
 template <typename Fn>
-void TryHook(Fn target, Fn detour, Fn* original, const char* label) {
+void TryHook(Fn target, Fn detour, Fn* original, const char* label,
+             std::vector<std::string>& log_lines) {
     if (!target) {
         return;
     }
     void* pTarget = reinterpret_cast<void*>(target);
-    if (MH_CreateHook(pTarget, reinterpret_cast<void*>(detour),
-                      reinterpret_cast<void**>(original)) == MH_OK) {
+    if (std::find(g_hooked_targets.begin(), g_hooked_targets.end(), pTarget) !=
+        g_hooked_targets.end()) {
+        log_lines.push_back(std::string("Skipped ICF-aliased hook target: ") + label);
+        return;
+    }
+    const MH_STATUS create_st = MH_CreateHook(pTarget, reinterpret_cast<void*>(detour),
+                                              reinterpret_cast<void**>(original));
+    if (create_st == MH_OK) {
         if (MH_EnableHook(pTarget) == MH_OK) {
             g_hooked_targets.push_back(pTarget);
-            WriteLogLocked(std::string("Hooked ") + label);
+            log_lines.push_back(std::string("Hooked ") + label);
+        } else {
+            MH_RemoveHook(pTarget);
+            log_lines.push_back(std::string("MH_EnableHook failed (cleaned up): ") + label);
         }
+    } else if (create_st == MH_ERROR_ALREADY_CREATED) {
+        log_lines.push_back(std::string("Skipped already-hooked target: ") + label);
     }
 }
 
@@ -980,48 +1008,68 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     }
 
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
-    if (MH_Initialize() != MH_OK) {
+    const MH_STATUS mh_init = MH_Initialize();
+    if (mh_init != MH_OK && mh_init != MH_ERROR_ALREADY_INITIALIZED) {
         LogLine("MinHook MH_Initialize failed; recon hooks disabled (fail-open)");
+        std::lock_guard<std::mutex> lk(g_log_mutex);
+        if (g_log_stream.is_open()) {
+            g_log_stream.flush();
+            g_log_stream.close();
+        }
         return false;
     }
+    g_mh_initialized = (mh_init == MH_OK);
+    // Install hooks without holding g_log_mutex to avoid MinHook thread-freeze deadlock.
+    std::vector<std::string> hook_logs;
+    hook_logs.reserve(24u);
+    TryHook(api.PostEventById, &Hook_PostEventById, &g_orig_post_event_id, "PostEvent(ID)",
+            hook_logs);
+    TryHook(api.PostEventByAnsi, &Hook_PostEventByAnsi, &g_orig_post_event_ansi,
+            "PostEvent(ANSI)", hook_logs);
+    TryHook(api.SetRTPCValueById, &Hook_SetRTPCValueById, &g_orig_set_rtpc_id,
+            "SetRTPCValue(ID)", hook_logs);
+    TryHook(api.SetRTPCValueByAnsi, &Hook_SetRTPCValueByAnsi, &g_orig_set_rtpc_ansi,
+            "SetRTPCValue(ANSI)", hook_logs);
+    TryHook(api.SetStateById, &Hook_SetStateById, &g_orig_set_state_id, "SetState(ID)",
+            hook_logs);
+    TryHook(api.SetStateByAnsi, &Hook_SetStateByAnsi, &g_orig_set_state_ansi, "SetState(ANSI)",
+            hook_logs);
+    TryHook(api.SetSwitchById, &Hook_SetSwitchById, &g_orig_set_switch_id, "SetSwitch(ID)",
+            hook_logs);
+    TryHook(api.SetSwitchByAnsi, &Hook_SetSwitchByAnsi, &g_orig_set_switch_ansi,
+            "SetSwitch(ANSI)", hook_logs);
+    TryHook(api.SetGameObjectAuxSendValues, &Hook_SetGameObjectAuxSendValues,
+            &g_orig_set_aux_sends, "SetGameObjectAuxSendValues", hook_logs);
+    TryHook(api.LoadBankMemoryCopy, &Hook_LoadBankMemoryCopy, &g_orig_load_bank_copy,
+            "LoadBankMemoryCopy", hook_logs);
+    TryHook(api.LoadBankMemoryCopyAsync, &Hook_LoadBankMemoryCopyAsync,
+            &g_orig_load_bank_copy_async, "LoadBankMemoryCopy(Async)", hook_logs);
+    TryHook(api.LoadBankMemoryView, &Hook_LoadBankMemoryView, &g_orig_load_bank_view,
+            "LoadBankMemoryView", hook_logs);
+    TryHook(api.LoadBankMemoryViewAsync, &Hook_LoadBankMemoryViewAsync,
+            &g_orig_load_bank_view_async, "LoadBankMemoryView(Async)", hook_logs);
+    TryHook(api.SetDefaultListeners, &Hook_SetDefaultListeners, &g_orig_set_default_listeners,
+            "SetDefaultListeners", hook_logs);
+    TryHook(api.AddDefaultListener, &Hook_AddDefaultListener, &g_orig_add_default_listener,
+            "AddDefaultListener", hook_logs);
+    TryHook(api.SetListeners, &Hook_SetListeners, &g_orig_set_listeners, "SetListeners",
+            hook_logs);
+    TryHook(api.AddListener, &Hook_AddListener, &g_orig_add_listener, "AddListener", hook_logs);
+    TryHook(api.SetPosition, &Hook_SetPosition, &g_orig_set_position, "SetPosition", hook_logs);
+    TryHook(api.SetMultiplePositions, &Hook_SetMultiplePositions,
+            &g_orig_set_multiple_positions, "SetMultiplePositions", hook_logs);
+    TryHook(api.LoadBankAnsi, &Hook_LoadBankAnsi, &g_orig_load_bank_ansi, "LoadBank(ANSI)",
+            hook_logs);
+    TryHook(api.LoadBankAnsiAsync, &Hook_LoadBankAnsiAsync, &g_orig_load_bank_ansi_async,
+            "LoadBank(ANSI,Async)", hook_logs);
+    TryHook(api.LoadBankWide, &Hook_LoadBankWide, &g_orig_load_bank_wide, "LoadBank(Wide)",
+            hook_logs);
+    TryHook(api.LoadBankId, &Hook_LoadBankId, &g_orig_load_bank_id, "LoadBank(ID)", hook_logs);
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
-        TryHook(api.PostEventById, &Hook_PostEventById, &g_orig_post_event_id, "PostEvent(ID)");
-        TryHook(api.PostEventByAnsi, &Hook_PostEventByAnsi, &g_orig_post_event_ansi,
-                "PostEvent(ANSI)");
-        TryHook(api.SetRTPCValueById, &Hook_SetRTPCValueById, &g_orig_set_rtpc_id,
-                "SetRTPCValue(ID)");
-        TryHook(api.SetRTPCValueByAnsi, &Hook_SetRTPCValueByAnsi, &g_orig_set_rtpc_ansi,
-                "SetRTPCValue(ANSI)");
-        TryHook(api.SetStateById, &Hook_SetStateById, &g_orig_set_state_id, "SetState(ID)");
-        TryHook(api.SetStateByAnsi, &Hook_SetStateByAnsi, &g_orig_set_state_ansi, "SetState(ANSI)");
-        TryHook(api.SetSwitchById, &Hook_SetSwitchById, &g_orig_set_switch_id, "SetSwitch(ID)");
-        TryHook(api.SetSwitchByAnsi, &Hook_SetSwitchByAnsi, &g_orig_set_switch_ansi,
-                "SetSwitch(ANSI)");
-        TryHook(api.SetGameObjectAuxSendValues, &Hook_SetGameObjectAuxSendValues,
-                &g_orig_set_aux_sends, "SetGameObjectAuxSendValues");
-        TryHook(api.LoadBankMemoryCopy, &Hook_LoadBankMemoryCopy, &g_orig_load_bank_copy,
-                "LoadBankMemoryCopy");
-        TryHook(api.LoadBankMemoryCopyAsync, &Hook_LoadBankMemoryCopyAsync,
-                &g_orig_load_bank_copy_async, "LoadBankMemoryCopy(Async)");
-        TryHook(api.LoadBankMemoryView, &Hook_LoadBankMemoryView, &g_orig_load_bank_view,
-                "LoadBankMemoryView");
-        TryHook(api.LoadBankMemoryViewAsync, &Hook_LoadBankMemoryViewAsync,
-                &g_orig_load_bank_view_async, "LoadBankMemoryView(Async)");
-        TryHook(api.SetDefaultListeners, &Hook_SetDefaultListeners, &g_orig_set_default_listeners,
-                "SetDefaultListeners");
-        TryHook(api.AddDefaultListener, &Hook_AddDefaultListener, &g_orig_add_default_listener,
-                "AddDefaultListener");
-        TryHook(api.SetListeners, &Hook_SetListeners, &g_orig_set_listeners, "SetListeners");
-        TryHook(api.AddListener, &Hook_AddListener, &g_orig_add_listener, "AddListener");
-        TryHook(api.SetPosition, &Hook_SetPosition, &g_orig_set_position, "SetPosition");
-        TryHook(api.SetMultiplePositions, &Hook_SetMultiplePositions,
-                &g_orig_set_multiple_positions, "SetMultiplePositions");
-        TryHook(api.LoadBankAnsi, &Hook_LoadBankAnsi, &g_orig_load_bank_ansi, "LoadBank(ANSI)");
-        TryHook(api.LoadBankAnsiAsync, &Hook_LoadBankAnsiAsync, &g_orig_load_bank_ansi_async,
-                "LoadBank(ANSI,Async)");
-        TryHook(api.LoadBankWide, &Hook_LoadBankWide, &g_orig_load_bank_wide, "LoadBank(Wide)");
-        TryHook(api.LoadBankId, &Hook_LoadBankId, &g_orig_load_bank_id, "LoadBank(ID)");
+        for (const auto& line : hook_logs) {
+            WriteLogLocked(line);
+        }
     }
 #else
     (void)api;
@@ -1073,25 +1121,32 @@ void WwiseRecon::Uninstall() {
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
     for (void* target : g_hooked_targets) {
         MH_DisableHook(target);
+    }
+    for (void* target : g_hooked_targets) {
         MH_RemoveHook(target);
     }
     g_hooked_targets.clear();
-    MH_Uninitialize();
+    if (g_mh_initialized) {
+        MH_Uninitialize();
+        g_mh_initialized = false;
+    }
 #endif
 
-    std::lock_guard<std::mutex> lk(g_log_mutex);
-    WriteLogLocked("EDMP Recon shut down cleanly");
-    FlushRepeatSummaryLocked();
-    if (g_log_stream.is_open()) {
-        g_log_stream.flush();
-        g_log_stream.close();
+    {
+        std::lock_guard<std::mutex> lk(g_log_mutex);
+        WriteLogLocked("EDMP Recon shut down cleanly");
+        FlushRepeatSummaryLocked();
+        if (g_log_stream.is_open()) {
+            g_log_stream.flush();
+            g_log_stream.close();
+        }
+        g_verbose_hooks.store(false, std::memory_order_release);
+        g_log_bytes_written = 0u;
+        g_last_log_message.clear();
+        g_last_log_repeat_count = 0u;
+        g_log_path.clear();
+        g_dedup.Clear();
     }
-    g_verbose_hooks.store(false, std::memory_order_release);
-    g_log_bytes_written = 0u;
-    g_last_log_message.clear();
-    g_last_log_repeat_count = 0u;
-    g_log_path.clear();
-    g_dedup.Clear();
     g_captured_listener_id.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     g_observed_game_event.store(false, std::memory_order_release);
     g_captured_bank_version.store(0u, std::memory_order_release);

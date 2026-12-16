@@ -259,6 +259,33 @@ void TestSoundBankBuilder() {
     no_aux.enable_game_aux_sends = false;
     const auto dry_bytes = edmp::BuildRoutingSoundBank(no_aux);
     EDMP_CHECK(dry_bytes[obj1 + 5u + 37u] == 0x00u);
+
+    // Reject zero IDs in BuildRoutingSoundBank
+    edmp::BankBuildParams zero_id = good;
+    zero_id.sound_id = 0u;
+    EDMP_CHECK(edmp::BuildRoutingSoundBank(zero_id).empty());
+
+    // Guard ValidateSoundBankStructure against 32-bit unsigned overflow in bkhd_size
+    {
+        std::vector<std::uint8_t> overflow_bank(32u, 0u);
+        overflow_bank[0] = 'B';
+        overflow_bank[1] = 'K';
+        overflow_bank[2] = 'H';
+        overflow_bank[3] = 'D';
+        // bkhd_size = 0xFFFFFFF0u -> 8u + bkhd_size + 8u would wrap to 0 in 32-bit arithmetic
+        overflow_bank[4] = 0xF0u;
+        overflow_bank[5] = 0xFFu;
+        overflow_bank[6] = 0xFFu;
+        overflow_bank[7] = 0xFFu;
+        EDMP_CHECK(!edmp::ValidateSoundBankStructure(overflow_bank).valid);
+    }
+
+    // Truncated HIRC chunk must be rejected
+    {
+        auto truncated = bytes;
+        truncated.pop_back();
+        EDMP_CHECK(!edmp::ValidateSoundBankStructure(truncated).valid);
+    }
 }
 
 void TestEngineRoutingAndFailOpen() {

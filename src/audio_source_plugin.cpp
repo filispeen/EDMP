@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <new>
 
 namespace edmp {
@@ -10,8 +11,35 @@ namespace {
 constexpr double kTwoPi = 6.28318530717958647692;
 constexpr double kTestToneHz = 440.0;
 constexpr float kTestToneAmplitude = 0.2f;
+constexpr std::uint32_t kMinValidSampleRate = 8000u;
+constexpr std::uint32_t kMaxValidSampleRate = 384000u;
 
 AudioEngineSharedState g_shared_audio_state{};
+
+float SanitizeSample(float v) noexcept {
+    if (!std::isfinite(v) || std::fabs(v) < 1e-20f) {
+        return 0.0f;
+    }
+    return std::clamp(v, -1.0f, 1.0f);
+}
+
+void SanitizeBuffer(float* out_l, float* out_r, std::uint32_t frames) noexcept {
+    for (std::uint32_t i = 0u; i < frames; ++i) {
+        out_l[i] = SanitizeSample(out_l[i]);
+        if (out_r) {
+            out_r[i] = SanitizeSample(out_r[i]);
+        }
+    }
+}
+
+void ZeroExtraChannels(wwise::AkAudioBuffer* io_pBuffer, std::uint32_t frames) noexcept {
+    const std::uint32_t num_ch = io_pBuffer->NumChannels();
+    for (std::uint32_t ch = 2u; ch < num_ch; ++ch) {
+        if (float* dst = io_pBuffer->GetChannel(ch)) {
+            std::memset(dst, 0, static_cast<std::size_t>(frames) * sizeof(float));
+        }
+    }
+}
 
 float ComputePeakAbs(const float* out_l, const float* out_r, std::uint32_t frames) noexcept {
     float peak = 0.0f;
@@ -97,7 +125,8 @@ EdmpSourcePlugin::EdmpSourcePlugin(AudioEngineSharedState* state) noexcept
 
 wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSourcePluginContext*,
                                        wwise::IAkPluginParam*, wwise::AkAudioFormat& io_rFormat) {
-    if (io_rFormat.uSampleRate > 0u) {
+    if (io_rFormat.uSampleRate >= kMinValidSampleRate &&
+        io_rFormat.uSampleRate <= kMaxValidSampleRate) {
         output_sample_rate_ = io_rFormat.uSampleRate;
     } else {
         output_sample_rate_ = 48000u;
@@ -217,7 +246,7 @@ void EdmpSourcePlugin::ApplyDspEffects(float* out_l, float* out_r,
             1.0f - std::exp((-static_cast<float>(kTwoPi) * current_lpf_cutoff_hz_) / sr),
             0.001f, 0.999f);
         auto flush_denorm = [](float v) noexcept -> float {
-            return (std::fabs(v) < 1e-20f) ? 0.0f : v;
+            return (!std::isfinite(v) || std::fabs(v) < 1e-20f) ? 0.0f : v;
         };
         for (std::uint32_t i = 0u; i < frames; ++i) {
             lpf_l1_ = flush_denorm(lpf_l1_ + alpha * (out_l[i] - lpf_l1_));
@@ -280,7 +309,13 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         return;
     }
 
-    const float volume = std::clamp(state_->volume.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    ZeroExtraChannels(io_pBuffer, max_frames);
+
+    float raw_volume = state_->volume.load(std::memory_order_relaxed);
+    if (!std::isfinite(raw_volume)) {
+        raw_volume = 0.0f;
+    }
+    const float volume = std::clamp(raw_volume, 0.0f, 1.0f);
     const bool muted = state_->muted.load(std::memory_order_relaxed);
     const bool test_tone = state_->debug_test_tone.load(std::memory_order_relaxed);
 
@@ -385,8 +420,11 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
     }
 
     std::uint32_t src_rate = hdr->producer_sample_rate.load(std::memory_order_relaxed);
-    if (src_rate == 0u) {
-        src_rate = hdr->sample_rate > 0u ? hdr->sample_rate : output_sample_rate_;
+    if (src_rate < kMinValidSampleRate || src_rate > kMaxValidSampleRate) {
+        const std::uint32_t hdr_rate = hdr->sample_rate;
+        src_rate = (hdr_rate >= kMinValidSampleRate && hdr_rate <= kMaxValidSampleRate)
+                       ? hdr_rate
+                       : output_sample_rate_;
     }
 
     float mono_scratch[512];
@@ -412,19 +450,19 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         }
     }
 
-    // Apply volume gain (skip PCM scaling when ytm-rs already controls stream volume pre-tap)
+    // Sanitize untrusted IPC PCM (NaN/Inf/denormals/clipping) and apply volume gain.
+    // Skip PCM scaling when ytm-rs already controls stream volume pre-tap.
     if (produced > 0u) {
         const float pcm_gain =
             state_->ipc_volume_controlled.load(std::memory_order_relaxed) ? 1.0f : volume;
-        if (pcm_gain != 1.0f) {
-            for (std::uint32_t i = 0; i < produced; ++i) {
-                out_l[i] *= pcm_gain;
-                if (out_r) {
-                    out_r[i] *= pcm_gain;
-                }
+        for (std::uint32_t i = 0; i < produced; ++i) {
+            out_l[i] = SanitizeSample(out_l[i] * pcm_gain);
+            if (out_r) {
+                out_r[i] = SanitizeSample(out_r[i] * pcm_gain);
             }
         }
         ApplyDspEffects(out_l, out_r, produced);
+        SanitizeBuffer(out_l, out_r, produced);
         last_l_ = out_l[produced - 1u];
         last_r_ = out_r ? out_r[produced - 1u] : last_l_;
         fade_remaining_ = 0u;

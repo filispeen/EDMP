@@ -160,6 +160,7 @@ WwiseResolveResult WwiseApi::ResolveWith(SymbolResolverFn resolver, void* user_c
     WwiseResolveResult result{};
     if (!resolver) {
         for (const auto& b : GetBindings()) {
+            b.assign_slot(*this, nullptr);
             if (b.desc.required) {
                 result.missing_required.emplace_back(b.desc.mangled_name);
             } else {

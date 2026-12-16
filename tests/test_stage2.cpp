@@ -5,6 +5,7 @@
 #include "test_check.h"
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -424,6 +425,125 @@ int main() {
     TestIpcVolumeAuthorityAndNoDoubleAttenuation();
     TestVacuumLpfAndCovasDucking();
     TestFactoryAndLifecycleCounters();
-    std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, RT fade-out, telemetry, 440Hz tone)\n";
+
+    // Test NaN/Inf/denormal/clipping sanitization, LPF non-poisoning, extreme sample rates,
+    // resampler underrun phase continuity, rate switches, and >2-channel zeroing.
+    {
+        edmp::AudioEngineSharedState state{};
+        edmp::OwnedSpscAudioRing owned(48000u, 2048u);
+        auto ring = owned.View();
+
+        owned.Header()->flags.store(edmp::ipc::kAudioFlagActive, std::memory_order_release);
+        owned.Header()->producer_sample_rate.store(48000u, std::memory_order_release);
+        state.ring_header.store(owned.Header(), std::memory_order_release);
+        state.ring_samples.store(
+            reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(owned.Header()) +
+                                     sizeof(edmp::ipc::AudioRingHeader)),
+            std::memory_order_release);
+        state.volume.store(1.0f, std::memory_order_release);
+        state.target_lpf_cutoff_hz.store(450.0f, std::memory_order_release);
+        state.current_time_ms.store(1000u, std::memory_order_release);
+
+        edmp::EdmpSourcePlugin plugin(&state);
+        edmp::wwise::AkAudioFormat fmt{};
+        fmt.uSampleRate = 48000u;
+        EDMP_CHECK(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+
+        // Push NaN, +Inf, -Inf, huge clip (+100.0f), and subnormal into LPF-enabled path
+        std::vector<float> toxic(256u * 2u, 0.0f);
+        for (std::size_t i = 0; i < 64u; ++i) {
+            toxic[i * 2u] = std::numeric_limits<float>::quiet_NaN();
+            toxic[i * 2u + 1u] = std::numeric_limits<float>::infinity();
+        }
+        for (std::size_t i = 64u; i < 128u; ++i) {
+            toxic[i * 2u] = -std::numeric_limits<float>::infinity();
+            toxic[i * 2u + 1u] = 1e-35f;
+        }
+        for (std::size_t i = 128u; i < 256u; ++i) {
+            toxic[i * 2u] = 100.0f;
+            toxic[i * 2u + 1u] = -100.0f;
+        }
+        EDMP_CHECK(ring.PushInterleaved(toxic.data(), 256u, 1000u) == 256u);
+
+        // 4-channel buffer: channels 2 & 3 pre-filled with garbage must be zeroed
+        std::vector<float> quad(256u * 4u, 99.0f);
+        edmp::wwise::AkAudioBuffer buf{};
+        buf.pData = quad.data();
+        buf.channelConfig.SetStandard(0xFu);  // 4 channels
+        buf.uMaxFrames = 256u;
+
+        plugin.Execute(&buf);
+        for (std::uint32_t i = 0u; i < 256u; ++i) {
+            const float l = buf.GetChannel(0u)[i];
+            const float r = buf.GetChannel(1u)[i];
+            EDMP_CHECK(std::isfinite(l) && std::fabs(l) <= 1.0f);
+            EDMP_CHECK(std::isfinite(r) && std::fabs(r) <= 1.0f);
+            EDMP_CHECK(buf.GetChannel(2u)[i] == 0.0f);
+            EDMP_CHECK(buf.GetChannel(3u)[i] == 0.0f);
+        }
+
+        // Subsequent clean DC must pass through LPF without NaN poisoning
+        std::vector<float> clean(256u * 2u, 0.5f);
+        for (int b = 0; b < 6; ++b) {
+            EDMP_CHECK(ring.PushInterleaved(clean.data(), 256u, 1000u) == 256u);
+            plugin.Execute(&buf);
+        }
+        EDMP_CHECK(std::isfinite(buf.GetChannel(0u)[255]));
+        EDMP_CHECK(buf.GetChannel(0u)[255] > 0.35f && buf.GetChannel(0u)[255] <= 0.55f);
+
+        // Extreme bogus producer_sample_rate (1 Hz and 999 MHz) must not stall Execute()
+        owned.Header()->producer_sample_rate.store(999999999u, std::memory_order_release);
+        EDMP_CHECK(ring.PushInterleaved(clean.data(), 256u, 1000u) == 256u);
+        plugin.Execute(&buf);
+        EDMP_CHECK(buf.uValidFrames == 256u);
+        EDMP_CHECK(std::isfinite(state.last_peak_abs.load()));
+
+        // NaN volume must not produce NaN output (reset LPF state first to verify exact 0.0f)
+        state.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_release);
+        EDMP_CHECK(plugin.Reset() == edmp::wwise::AK_Success);
+        state.volume.store(std::numeric_limits<float>::quiet_NaN(), std::memory_order_release);
+        owned.Header()->producer_sample_rate.store(48000u, std::memory_order_release);
+        EDMP_CHECK(ring.PushInterleaved(clean.data(), 256u, 1000u) == 256u);
+        plugin.Execute(&buf);
+        EDMP_CHECK(std::isfinite(buf.GetChannel(0u)[0]) && buf.GetChannel(0u)[0] == 0.0f);
+    }
+
+    // Test resampler underrun phase continuity (no dropped source sample on underrun)
+    // and dynamic sample-rate switches (44.1k -> 48k -> 96k -> 44.1k).
+    {
+        edmp::OwnedSpscAudioRing owned(44100u, 1024u);
+        auto ring = owned.View();
+        edmp::LinearStereoResampler resampler;
+
+        // Push 4 source frames [0, 1, 2, 3], pull at 96k -> 48k (step=2.0) to force underrun mid-step
+        float src_a[4 * 2] = {0.0f, 0.0f, 1.0f, 1.0f, 2.0f, 2.0f, 3.0f, 3.0f};
+        EDMP_CHECK(ring.PushInterleaved(src_a, 4u, 100u) == 4u);
+        float out_l[8]{}, out_r[8]{};
+        const std::uint32_t g1 = resampler.PullPlanar(ring, out_l, out_r, 8u, 96000u, 48000u);
+        EDMP_CHECK(g1 == 2u);  // outputs sample 0 and sample 2, then underruns seeking sample 4
+        EDMP_CHECK(std::fabs(out_l[0] - 0.0f) < 1e-5f);
+        EDMP_CHECK(std::fabs(out_l[1] - 2.0f) < 1e-5f);
+
+        // Push next frames [4, 5, 6, 7]: first output MUST be 4.0 (not 5.0 or 6.0!)
+        float src_b[4 * 2] = {4.0f, 4.0f, 5.0f, 5.0f, 6.0f, 6.0f, 7.0f, 7.0f};
+        EDMP_CHECK(ring.PushInterleaved(src_b, 4u, 101u) == 4u);
+        const std::uint32_t g2 = resampler.PullPlanar(ring, out_l, out_r, 8u, 96000u, 48000u);
+        EDMP_CHECK(g2 == 2u);
+        EDMP_CHECK(std::fabs(out_l[0] - 4.0f) < 1e-5f);
+        EDMP_CHECK(std::fabs(out_l[1] - 6.0f) < 1e-5f);
+
+        // Switch rate 48k -> 44.1k without crash or NaN
+        EDMP_CHECK(ring.PushInterleaved(src_a, 4u, 102u) == 4u);
+        const std::uint32_t g3 = resampler.PullPlanar(ring, out_l, out_r, 4u, 48000u, 48000u);
+        EDMP_CHECK(g3 == 4u);
+        EDMP_CHECK(ring.PushInterleaved(src_b, 4u, 103u) == 4u);
+        const std::uint32_t g4 = resampler.PullPlanar(ring, out_l, out_r, 4u, 44100u, 48000u);
+        EDMP_CHECK(g4 >= 3u);
+        for (std::uint32_t i = 0u; i < g4; ++i) {
+            EDMP_CHECK(std::isfinite(out_l[i]) && std::isfinite(out_r[i]));
+        }
+    }
+
+    std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, NaN/Inf/clipping, underrun phase, RT fade-out, telemetry, 440Hz tone)\n";
     return 0;
 }
