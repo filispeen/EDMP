@@ -58,7 +58,12 @@ std::vector<std::uint8_t> BuildFxCustomPayload(const BankBuildParams& params) {
     const std::uint32_t fx_id = wwise::MakeWwisePluginId(
         wwise::AkPluginTypeSource, params.plugin_company_id, params.plugin_id);
     w.WriteU32(fx_id);  // fxID (CAkEffectsMgr::AllocParams)
-    w.WriteU32(0u);     // uSize = 0 (EdmpSourcePluginParam has no serialized block)
+    if (params.param_bus_slot != 0u) {
+        w.WriteU32(4u);                     // uSize = 4 (serialized bus slot index)
+        w.WriteU32(params.param_bus_slot);  // EdmpSourcePluginParam bus_slot_
+    } else {
+        w.WriteU32(0u);  // uSize = 0 (default slot 0, preserves 193-byte bank layout)
+    }
     w.WriteU8(0u);      // uNumBankData = 0
     w.WriteU16(0u);     // uNumRTPC = 0
     w.WriteU8(0u);      // StateChunk::ulNumStateProps = 0

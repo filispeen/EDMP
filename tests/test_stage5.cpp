@@ -142,6 +142,8 @@ void TestDiagnosticUiRendering() {
     }
     EDMP_CHECK(saw_rt_line);
     EDMP_CHECK(saw_dsp_line);
+    // Multi-bus mixer exposes Direct + Auto Context + 7 bus Enable checkboxes
+    EDMP_CHECK(log.checkbox_count >= 10);
 
     edmp::GetGlobalAudioState().debug_test_tone.store(false, std::memory_order_release);
     g_mock_ui = nullptr;
@@ -287,6 +289,30 @@ void TestConfigParsingValidationAndAtomicSave() {
     EDMP_CHECK(loaded.spatial_3d_enabled);
     EDMP_CHECK(std::fabs(loaded.emitter_offset_z - 1.25f) < 1e-3f);
     std::filesystem::remove(save_path, ec);
+
+    // [BusMixer] roundtrip and Direct exclusivity
+    edmp::Config mixer_cfg{};
+    mixer_cfg.auto_context_transitions = false;
+    mixer_cfg.bus_enabled[0] = false;
+    mixer_cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = true;
+    mixer_cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = true;
+    mixer_cfg.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = 0.65f;
+    mixer_cfg.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = 0.80f;
+    const std::string mixer_ini = edmp::SerializeConfig(mixer_cfg);
+    const edmp::Config mixer_parsed = edmp::ParseConfigString(mixer_ini);
+    EDMP_CHECK(!mixer_parsed.auto_context_transitions);
+    EDMP_CHECK(!mixer_parsed.bus_enabled[0]);
+    EDMP_CHECK(mixer_parsed.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(mixer_parsed.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)]);
+    EDMP_CHECK(std::fabs(mixer_parsed.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-3f);
+    EDMP_CHECK(std::fabs(mixer_parsed.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-3f);
+
+    // Conflicting Direct + Cockpit in [BusMixer] enforces Direct exclusivity
+    const edmp::Config direct_wins = edmp::ParseConfigString(
+        "[BusMixer]\ndirect_enabled = true\ncockpit_enabled = true\ncockpit_volume = 0.5\n");
+    EDMP_CHECK(direct_wins.bus_enabled[0]);
+    EDMP_CHECK(!direct_wins.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(std::fabs(direct_wins.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.5f) < 1e-3f);
 }
 
 void TestUiApiPartialNullAndVersionGuards() {

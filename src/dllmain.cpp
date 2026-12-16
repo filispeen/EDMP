@@ -10,10 +10,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <thread>
 
 #ifdef _WIN32
@@ -80,6 +83,19 @@ std::filesystem::path GetConfigPath() {
     return GetModuleDirectory() / "edmp.ini";
 }
 
+std::filesystem::path GetEliteStatusJsonPath() {
+#ifdef _WIN32
+    wchar_t* profile_buf = nullptr;
+    std::size_t profile_len = 0u;
+    if (_wdupenv_s(&profile_buf, &profile_len, L"USERPROFILE") == 0 && profile_buf != nullptr) {
+        std::filesystem::path p(profile_buf);
+        std::free(profile_buf);
+        return p / L"Saved Games" / L"Frontier Developments" / L"Elite Dangerous" / L"Status.json";
+    }
+#endif
+    return {};
+}
+
 void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
     char buf[512]{};
     std::snprintf(
@@ -87,7 +103,7 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         "Telemetry: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu init=%llu "
         "exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
         "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d vol=%.2f "
-        "listener=%d(0x%llx) playingId=%u mode=%s autoEnv=%d(n=%u 0x%x@%.2f) argOrder=%s",
+        "listener=%d(0x%llx) playingId=%u mode=%s buses=%u ctx=%s autoEnv=%d(n=%u 0x%x@%.2f) argOrder=%s",
         static_cast<unsigned long long>(snap.create_plugin_calls),
         static_cast<unsigned long long>(snap.create_param_calls),
         static_cast<unsigned long long>(snap.param_init_calls),
@@ -103,7 +119,8 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         snap.ipc_connected ? 1 : 0, snap.debug_tone_enabled ? 1 : 0,
         static_cast<double>(snap.volume), snap.listener_bound ? 1 : 0,
         static_cast<unsigned long long>(snap.bound_listener_id), snap.playing_id,
-        RoutingModeToString(snap.routing_mode),
+        RoutingModeToString(snap.routing_mode), snap.active_bus_count,
+        PlayerContextToString(snap.player_context),
         snap.auto_env_reverb_enabled ? 1 : 0, snap.auto_env_active_count,
         snap.auto_env_active_bus_id, static_cast<double>(snap.auto_env_active_gain),
         SourcePluginArgOrderToString(snap.source_arg_order));
@@ -247,6 +264,10 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
 
     std::uint64_t last_telemetry_log_ms = 0u;
     std::uint64_t last_telemetry_heartbeat_ms = 0u;
+    std::uint64_t last_status_poll_ms = 0u;
+    const std::filesystem::path status_json_path = GetEliteStatusJsonPath();
+    std::filesystem::file_time_type last_status_mtime{};
+    bool has_status_mtime = false;
     bool has_logged_telemetry = false;
     bool prev_ipc_connected = false;
     TelemetrySnapshot prev_logged{};
@@ -264,6 +285,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     std::chrono::steady_clock::time_point probe_deadline{};
 
     // Lightweight background loop: refreshes atomic wall clock for RT heartbeat check,
+    // polls Elite Status.json for Cockpit<->Suit auto-transitions (non-RT, mtime-gated),
     // flushes periodic diagnostic telemetry to edmp_recon.log (never from RT thread),
     // and polls standalone hotkeys (F8 Prev / F9 Play-Pause / F10 Next) when not managed by EDPE.
     while (!g_stop_requested.load(std::memory_order_acquire)) {
@@ -287,6 +309,29 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         g_engine.SyncAutoEnvReverb(WwiseRecon::CapturedEnvAuxState(), monotonic_ms);
         g_engine.SyncGameAudioContext(WwiseRecon::GetCapturedGameAudioContext(), monotonic_ms);
         g_engine.SyncListenerPosition(WwiseRecon::GetCapturedListenerTransform());
+
+        if (engine_ok && !status_json_path.empty() &&
+            (last_status_poll_ms == 0u ||
+             (monotonic_ms >= last_status_poll_ms && (monotonic_ms - last_status_poll_ms) >= 250u))) {
+            last_status_poll_ms = monotonic_ms;
+            std::error_code ec;
+            const auto mtime = std::filesystem::last_write_time(status_json_path, ec);
+            if (!ec && (!has_status_mtime || mtime != last_status_mtime)) {
+                std::ifstream ifs(status_json_path, std::ios::binary);
+                if (ifs.is_open()) {
+                    char status_buf[4096]{};
+                    ifs.read(status_buf, static_cast<std::streamsize>(sizeof(status_buf) - 1u));
+                    const std::size_t n = static_cast<std::size_t>(ifs.gcount());
+                    if (n > 0u) {
+                        const PlayerContext ctx =
+                            ParseEliteStatusJsonContext(std::string_view(status_buf, n));
+                        g_engine.SyncPlayerContext(ctx);
+                        last_status_mtime = mtime;
+                        has_status_mtime = true;
+                    }
+                }
+            }
+        }
 
         if (engine_ok) {
             Config pending_cfg{};
@@ -383,6 +428,8 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 snap.render_state != prev_logged.render_state ||
                 snap.playing_id != prev_logged.playing_id ||
                 snap.routing_mode != prev_logged.routing_mode ||
+                snap.active_bus_count != prev_logged.active_bus_count ||
+                snap.player_context != prev_logged.player_context ||
                 snap.auto_env_active_count != prev_logged.auto_env_active_count ||
                 snap.auto_env_active_bus_id != prev_logged.auto_env_active_bus_id ||
                 snap.source_arg_order != prev_logged.source_arg_order ||

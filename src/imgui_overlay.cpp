@@ -31,10 +31,22 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
 
     char line[256]{};
 
-    std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Bus: %s | PlayingID: %u",
-                  connected ? "Connected (ytm-rs)" : "Disconnected",
-                  snap.initialized ? "Ready" : "Waiting for Wwise",
-                  RoutingModeToString(snap.routing_mode), snap.playing_id);
+    if (snap.active_bus_count > 1u) {
+        std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Buses: %u active | PlayingID: %u",
+                      connected ? "Connected (ytm-rs)" : "Disconnected",
+                      snap.initialized ? "Ready" : "Waiting for Wwise",
+                      snap.active_bus_count, snap.playing_id);
+    } else if (snap.active_bus_count == 0u) {
+        std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Bus: none | PlayingID: %u",
+                      connected ? "Connected (ytm-rs)" : "Disconnected",
+                      snap.initialized ? "Ready" : "Waiting for Wwise",
+                      snap.playing_id);
+    } else {
+        std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Bus: %s | PlayingID: %u",
+                      connected ? "Connected (ytm-rs)" : "Disconnected",
+                      snap.initialized ? "Ready" : "Waiting for Wwise",
+                      RoutingModeToString(snap.routing_mode), snap.playing_id);
+    }
     ui->text(line);
 
     if (snap.listener_bound) {
@@ -109,28 +121,9 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     }
 
     float vol = GetGlobalAudioState().volume.load(std::memory_order_relaxed);
-    if (ui->sliderFloat("Volume##edmp_vol", &vol, 0.0f, 1.0f, "%.2f")) {
+    if (ui->sliderFloat("Master Volume##edmp_vol", &vol, 0.0f, 1.0f, "%.2f")) {
         engine.SetVolumeLocal(vol, GetGlobalAudioState().current_time_ms.load(std::memory_order_relaxed));
         control.EnqueueCommand({ControlCommandType::SetVolume, 0, vol, {}});
-    }
-
-    const char* modes[] = {
-        "Direct",
-        "Music",
-        "GalNet (Voice_Ship)",
-        "Cockpit (Ambience)",
-        "Radio (Voice_ATC)",
-        "Audio Logs (Voice_Logs)",
-        "Station PA (Voice_Starport)",
-        "Suit (Voice_Suit)",
-    };
-    int current_mode = static_cast<int>(snap.routing_mode);
-    if (ui->combo("Bus Mode##edmp_bus", &current_mode, modes, 8) &&
-        current_mode >= 0 && current_mode < 8) {
-        const auto next_mode = static_cast<RoutingMode>(current_mode);
-        engine.SetRoutingMode(next_mode);
-        control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
-                                RoutingModeToString(engine.ActiveRoutingMode())});
     }
 
     bool tone = snap.debug_tone_enabled;
@@ -140,6 +133,60 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     ui->sameLine();
     if (ui->button("Restart Voice / Re-bind Listener##edmp_restart")) {
         engine.RebindAndRestartVoice(WwiseRecon::CapturedListenerId());
+    }
+
+    ui->separator();
+    bool direct_enabled = snap.bus_enabled[0];
+    if (ui->checkbox("Direct (Dry / Exclusive)##edmp_bus_direct", &direct_enabled)) {
+        engine.SetBusEnabled(RoutingMode::Direct, direct_enabled);
+        control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
+                                RoutingModeToString(engine.ActiveRoutingMode())});
+    }
+    bool auto_ctx = snap.auto_context_transitions;
+    if (ui->checkbox("Auto Context Transitions (Cockpit <-> Suit)##edmp_auto_ctx", &auto_ctx)) {
+        engine.SetAutoContextTransitions(auto_ctx);
+    }
+    std::snprintf(line, sizeof(line), "Player Context: %s",
+                  PlayerContextToString(snap.player_context));
+    ui->textDisabled(line);
+
+    static constexpr const char* kBusLabels[kRoutingModeCount] = {
+        "Direct",
+        "Music",
+        "GalNet (Voice_Ship)",
+        "Cockpit (Ambience)",
+        "Radio (Voice_ATC)",
+        "Audio Logs (Voice_Logs)",
+        "Station PA (Voice_Starport)",
+        "Suit (Voice_Suit)",
+    };
+
+    for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+        const auto mode = static_cast<RoutingMode>(i);
+        const bool standby = !snap.bus_enabled[0] && snap.bus_enabled[i] &&
+                             snap.bus_volume[i] > 0.001f && snap.bus_effective_gain[i] < 0.001f;
+        if (standby) {
+            std::snprintf(line, sizeof(line), "%s (standby)", kBusLabels[i]);
+            ui->textDisabled(line);
+        } else {
+            ui->text(kBusLabels[i]);
+        }
+
+        bool bus_en = snap.bus_enabled[i];
+        char cb_label[48]{};
+        std::snprintf(cb_label, sizeof(cb_label), "Enable##edmp_bus_en_%zu", i);
+        if (ui->checkbox(cb_label, &bus_en)) {
+            engine.SetBusEnabled(mode, bus_en);
+            control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
+                                    RoutingModeToString(engine.ActiveRoutingMode())});
+        }
+        ui->sameLine();
+        float bus_vol = snap.bus_volume[i];
+        char sl_label[48]{};
+        std::snprintf(sl_label, sizeof(sl_label), "Volume##edmp_bus_vol_%zu", i);
+        if (ui->sliderFloat(sl_label, &bus_vol, 0.0f, 1.0f, "%.2f")) {
+            engine.SetBusVolume(mode, bus_vol);
+        }
     }
 
     ui->separator();
@@ -155,12 +202,22 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     if (auto_changed) {
         engine.SetAutoEnvReverb(auto_env, auto_scale);
     }
+
+    bool has_spatial_bus = false;
+    if (!snap.bus_enabled[0]) {
+        for (std::size_t i = 2u; i < kRoutingModeCount; ++i) {
+            if (snap.bus_enabled[i]) {
+                has_spatial_bus = true;
+                break;
+            }
+        }
+    }
+
     if (snap.aux_send_enabled) {
         std::snprintf(line, sizeof(line), "Env Reverb: Manual Override (0x%08x @ %.2f)",
                       snap.aux_bus_id, static_cast<double>(snap.aux_send_gain));
         ui->text(line);
-    } else if (snap.auto_env_active_count > 1u && snap.routing_mode != RoutingMode::Direct &&
-               snap.routing_mode != RoutingMode::Music) {
+    } else if (snap.auto_env_active_count > 1u && has_spatial_bus) {
         int pos = std::snprintf(line, sizeof(line), "Env Reverb: %u AuxBuses (",
                                 snap.auto_env_active_count);
         const std::uint32_t count =
@@ -181,8 +238,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
                           static_cast<double>(snap.auto_env_active_gain));
         }
         ui->text(line);
-    } else if (snap.auto_env_active_bus_id != 0u && snap.routing_mode != RoutingMode::Direct &&
-               snap.routing_mode != RoutingMode::Music) {
+    } else if (snap.auto_env_active_bus_id != 0u && has_spatial_bus) {
         std::snprintf(line, sizeof(line), "Env Reverb: Active AuxBus 0x%08x (gain=%.2f)",
                       snap.auto_env_active_bus_id,
                       static_cast<double>(snap.auto_env_active_gain));

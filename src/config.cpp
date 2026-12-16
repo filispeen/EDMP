@@ -75,6 +75,28 @@ float ParseFloat(std::string_view sv, float fallback) noexcept {
     return fallback;
 }
 
+bool TryMatchBusKey(std::string_view key, std::size_t& out_idx, bool& out_is_volume) noexcept {
+    static constexpr const char* kNames[kRoutingModeCount] = {
+        "direct", "music", "galnet", "cockpit", "radio_atc", "audio_logs", "station_pa", "suit_helmet",
+    };
+    for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
+        const std::string_view prefix(kNames[i]);
+        if (key.size() == prefix.size() + 8u && key.substr(0u, prefix.size()) == prefix &&
+            key.substr(prefix.size()) == "_enabled") {
+            out_idx = i;
+            out_is_volume = false;
+            return true;
+        }
+        if (key.size() == prefix.size() + 7u && key.substr(0u, prefix.size()) == prefix &&
+            key.substr(prefix.size()) == "_volume") {
+            out_idx = i;
+            out_is_volume = true;
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
 RoutingMode ParseRoutingMode(std::string_view value) noexcept {
@@ -133,6 +155,7 @@ Config ParseConfigString(std::string_view ini_text) {
     }
     Config cfg{};
     std::string current_section;
+    bool saw_bus_mixer_enabled = false;
 
     std::size_t pos = 0;
     while (pos <= ini_text.size()) {
@@ -191,6 +214,8 @@ Config ParseConfigString(std::string_view ini_text) {
         } else if (current_section == "routing") {
             if (key == "mode") {
                 cfg.routing_mode = ParseRoutingMode(val);
+            } else if (key == "auto_context_transitions") {
+                cfg.auto_context_transitions = ParseBool(val, cfg.auto_context_transitions);
             } else if (key == "bank_generator_version") {
                 cfg.bank_generator_version =
                     ParseUint<std::uint32_t>(val, cfg.bank_generator_version);
@@ -242,6 +267,25 @@ Config ParseConfigString(std::string_view ini_text) {
                     cfg.emitter_offset_z = std::clamp(v, -50.0f, 50.0f);
                 }
             }
+        } else if (current_section == "busmixer") {
+            std::size_t bus_idx = 0u;
+            bool is_volume = false;
+            if (key == "auto_context_transitions") {
+                cfg.auto_context_transitions = ParseBool(val, cfg.auto_context_transitions);
+            } else if (TryMatchBusKey(key, bus_idx, is_volume)) {
+                if (is_volume) {
+                    cfg.bus_volume[bus_idx] =
+                        std::clamp(ParseFloat(val, cfg.bus_volume[bus_idx]), 0.0f, 1.0f);
+                } else {
+                    if (!saw_bus_mixer_enabled) {
+                        for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
+                            cfg.bus_enabled[i] = false;
+                        }
+                        saw_bus_mixer_enabled = true;
+                    }
+                    cfg.bus_enabled[bus_idx] = ParseBool(val, cfg.bus_enabled[bus_idx]);
+                }
+            }
         } else if (current_section == "ipc") {
             if (key == "enabled") {
                 cfg.ipc_enabled = ParseBool(val, cfg.ipc_enabled);
@@ -249,6 +293,31 @@ Config ParseConfigString(std::string_view ini_text) {
                 cfg.disconnect_timeout_ms =
                     std::clamp(ParseUint<std::uint32_t>(val, cfg.disconnect_timeout_ms), 50u, 5000u);
             }
+        }
+    }
+
+    // Reconcile legacy [Routing].mode with [BusMixer] flags while enforcing Direct exclusivity.
+    if (!saw_bus_mixer_enabled) {
+        for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
+            cfg.bus_enabled[i] = false;
+        }
+        cfg.bus_enabled[RoutingModeIndex(cfg.routing_mode)] = true;
+    } else if (cfg.bus_enabled[0]) {
+        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+            cfg.bus_enabled[i] = false;
+        }
+        cfg.routing_mode = RoutingMode::Direct;
+    } else {
+        bool any_non_direct = false;
+        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+            if (cfg.bus_enabled[i]) {
+                cfg.routing_mode = static_cast<RoutingMode>(i);
+                any_non_direct = true;
+                break;
+            }
+        }
+        if (!any_non_direct) {
+            cfg.routing_mode = RoutingMode::Direct;
         }
     }
 
@@ -312,6 +381,24 @@ std::string SerializeConfig(const Config& cfg) {
         safe_log_path = "edmp_recon.log";
     }
 
+    // Normalize bus_enabled if caller only updated legacy cfg.routing_mode on a default Config.
+    bool eff_enabled[kRoutingModeCount]{};
+    bool any_non_direct = false;
+    for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
+        eff_enabled[i] = cfg.bus_enabled[i];
+        if (i > 0u && eff_enabled[i]) {
+            any_non_direct = true;
+        }
+    }
+    if (cfg.routing_mode != RoutingMode::Direct && eff_enabled[0] && !any_non_direct) {
+        eff_enabled[0] = false;
+        eff_enabled[RoutingModeIndex(cfg.routing_mode)] = true;
+    } else if (eff_enabled[0]) {
+        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+            eff_enabled[i] = false;
+        }
+    }
+
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(3);
     oss << "[General]\n";
@@ -354,6 +441,17 @@ std::string SerializeConfig(const Config& cfg) {
     oss << "emitter_offset_x = " << safe_float(cfg.emitter_offset_x, -50.0f, 50.0f, 0.0f) << "\n";
     oss << "emitter_offset_y = " << safe_float(cfg.emitter_offset_y, -50.0f, 50.0f, 0.25f) << "\n";
     oss << "emitter_offset_z = " << safe_float(cfg.emitter_offset_z, -50.0f, 50.0f, 0.80f) << "\n\n";
+
+    oss << "[BusMixer]\n";
+    oss << "auto_context_transitions = " << (cfg.auto_context_transitions ? "true" : "false") << "\n";
+    for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
+        const char* name = RoutingModeToString(static_cast<RoutingMode>(i));
+        oss << name << "_enabled = " << (eff_enabled[i] ? "true" : "false") << "\n";
+        if (i > 0u) {
+            oss << name << "_volume = " << safe_float(cfg.bus_volume[i], 0.0f, 1.0f, 1.0f) << "\n";
+        }
+    }
+    oss << "\n";
 
     oss << "[IPC]\n";
     oss << "enabled = " << (cfg.ipc_enabled ? "true" : "false") << "\n";

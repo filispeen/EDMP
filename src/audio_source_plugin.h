@@ -4,6 +4,7 @@
 #include "edmp/wwise_abi.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace edmp {
@@ -23,8 +24,52 @@ enum class AudioRenderState : std::uint32_t {
 
 [[nodiscard]] const char* AudioRenderStateToString(AudioRenderState state) noexcept;
 
+// Single-reader RT broadcast cache owned exclusively by Wwise's single audio render thread.
+// Allows multiple simultaneous bus voices (e.g. Cockpit + Music + Suit) to share a single
+// SPSC ring pop per Wwise render tick with zero locks and zero heap allocations.
+struct RtBroadcastCache {
+    static constexpr std::uint32_t kMaxFrames = 4096u;
+
+    LinearStereoResampler resampler{};
+    std::uint32_t last_generation = 0u;
+    float last_l = 0.0f;
+    float last_r = 0.0f;
+    std::uint32_t fade_remaining = 0u;
+    double tone_phase = 0.0;
+    float current_duck_gain = 1.0f;
+    float current_lpf_cutoff_hz = 20000.0f;
+    float lpf_l1 = 0.0f;
+    float lpf_l2 = 0.0f;
+    float lpf_r1 = 0.0f;
+    float lpf_r2 = 0.0f;
+
+    std::uint32_t applied_reset_epoch = 0u;
+    std::uint32_t served_mask = 0u;
+    std::uint32_t cached_frames = 0u;
+    float cached_l[kMaxFrames]{};
+    float cached_r[kMaxFrames]{};
+
+    void Reset() noexcept {
+        resampler.Reset();
+        last_l = 0.0f;
+        last_r = 0.0f;
+        fade_remaining = 0u;
+        tone_phase = 0.0;
+        current_duck_gain = 1.0f;
+        current_lpf_cutoff_hz = 20000.0f;
+        lpf_l1 = 0.0f;
+        lpf_l2 = 0.0f;
+        lpf_r1 = 0.0f;
+        lpf_r2 = 0.0f;
+        served_mask = 0u;
+        cached_frames = 0u;
+    }
+};
+
 // Shared atomic runtime state read/written by EdmpSourcePlugin::Execute() without locks.
 struct AudioEngineSharedState {
+    static constexpr std::size_t kBusSlotCount = 8u;
+
     std::atomic<float> volume{0.85f};
     std::atomic<bool> ipc_volume_controlled{false};
     std::atomic<bool> muted{false};
@@ -32,6 +77,13 @@ struct AudioEngineSharedState {
     std::atomic<float> target_duck_gain{1.0f};
     std::atomic<float> target_lpf_cutoff_hz{20000.0f};
     std::atomic<std::uint32_t> disconnect_timeout_ms{250u};
+    // Per-bus target gains (0=Direct, 1=Music, 2=GalNet, 3=Cockpit, 4=RadioAtc, 5=AudioLogs,
+    // 6=StationPa, 7=SuitHelmet). Defaults to unity so standalone/Direct voices play at full scale.
+    std::atomic<float> bus_target_gain[kBusSlotCount]{
+        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    };
+    // Incremented by EdmpEngine when all playback stops to trigger a clean RT cache reset.
+    std::atomic<std::uint32_t> rt_reset_epoch{0u};
     // Monotonic wall/epoch clock (ms) refreshed by control/heartbeat thread so Execute()
     // never invokes Win32 time syscalls on the Wwise audio thread.
     std::atomic<std::uint64_t> current_time_ms{0u};
@@ -54,6 +106,9 @@ struct AudioEngineSharedState {
     std::atomic<float> last_peak_abs{0.0f};
     std::atomic<std::uint32_t> last_render_state{static_cast<std::uint32_t>(AudioRenderState::Idle)};
     std::atomic<std::uint32_t> output_sample_rate{0u};
+
+    // Accessed only on Wwise's single RT audio thread (never touched by control/UI threads).
+    RtBroadcastCache rt_cache{};
 };
 
 // Global shared state accessor bound before RegisterPlugin().
@@ -69,6 +124,11 @@ public:
     wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
     wwise::AKRESULT SetParamsBlock(const void* in_pParamsBlock,
                                    wwise::AkUInt32 in_uBlockSize) override;
+
+    [[nodiscard]] std::uint32_t BusSlot() const noexcept { return bus_slot_; }
+
+private:
+    std::uint32_t bus_slot_ = 0u;
 };
 
 // Real-time safe Wwise IAkSourcePlugin implementation.
@@ -95,25 +155,19 @@ public:
     wwise::AKRESULT TimeSkip(wwise::AkUInt32& io_uFrames) override;
     void Execute(wwise::AkAudioBuffer* io_pBuffer) override;
 
+    [[nodiscard]] std::uint32_t BusSlot() const noexcept { return bus_slot_; }
+
 private:
-    void FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,
-                              std::uint32_t total_frames) noexcept;
-    void ApplyDspEffects(float* out_l, float* out_r, std::uint32_t frames) noexcept;
+    void FillFadeOutOrSilence(RtBroadcastCache& cache, float* out_l, float* out_r,
+                              std::uint32_t start_idx, std::uint32_t total_frames) noexcept;
+    void ApplyDspEffects(RtBroadcastCache& cache, float* out_l, float* out_r,
+                         std::uint32_t frames) noexcept;
+    void PumpSharedTick(RtBroadcastCache& cache, std::uint32_t frames) noexcept;
 
     AudioEngineSharedState* state_ = nullptr;
-    LinearStereoResampler resampler_{};
     std::uint32_t output_sample_rate_ = 48000u;
-    std::uint32_t last_generation_ = 0u;
-    float last_l_ = 0.0f;
-    float last_r_ = 0.0f;
-    std::uint32_t fade_remaining_ = 0u;
-    double tone_phase_ = 0.0;
-    float current_duck_gain_ = 1.0f;
-    float current_lpf_cutoff_hz_ = 20000.0f;
-    float lpf_l1_ = 0.0f;
-    float lpf_l2_ = 0.0f;
-    float lpf_r1_ = 0.0f;
-    float lpf_r2_ = 0.0f;
+    std::uint32_t bus_slot_ = 0u;
+    float current_bus_gain_ = 1.0f;
 };
 
 // Wwise plugin factories passed to AK::SoundEngine::RegisterPlugin().

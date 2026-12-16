@@ -544,6 +544,110 @@ int main() {
         }
     }
 
+    // Test multi-bus single-reader broadcast cache and smooth per-bus gain crossfading.
+    {
+        class LocalAlloc final : public edmp::wwise::IAkPluginMemAlloc {
+        public:
+            void* Malloc(std::size_t sz, const char*, edmp::wwise::AkUInt32) override {
+                return std::malloc(sz);
+            }
+            void Free(void* p) override { std::free(p); }
+            void* Malign(std::size_t sz, std::size_t, const char*, edmp::wwise::AkUInt32) override {
+                return std::malloc(sz);
+            }
+            void* Realloc(void* p, std::size_t sz, const char*, edmp::wwise::AkUInt32) override {
+                return std::realloc(p, sz);
+            }
+            void* ReallocAligned(void* p, std::size_t sz, std::size_t, const char*,
+                                 edmp::wwise::AkUInt32) override {
+                return std::realloc(p, sz);
+            }
+        };
+        LocalAlloc alloc;
+
+        edmp::EdmpSourcePluginParam param_cockpit;
+        std::uint32_t slot_cockpit = 3u;
+        EDMP_CHECK(param_cockpit.Init(&alloc, &slot_cockpit, sizeof(slot_cockpit)) ==
+                   edmp::wwise::AK_Success);
+        EDMP_CHECK(param_cockpit.BusSlot() == 3u);
+        auto* cloned_cockpit = static_cast<edmp::EdmpSourcePluginParam*>(param_cockpit.Clone(&alloc));
+        EDMP_CHECK(cloned_cockpit != nullptr && cloned_cockpit->BusSlot() == 3u);
+
+        edmp::EdmpSourcePluginParam param_suit;
+        std::uint32_t slot_suit = 7u;
+        EDMP_CHECK(param_suit.Init(&alloc, &slot_suit, sizeof(slot_suit)) ==
+                   edmp::wwise::AK_Success);
+        EDMP_CHECK(param_suit.BusSlot() == 7u);
+
+        edmp::AudioEngineSharedState state{};
+        edmp::OwnedSpscAudioRing owned(48000u, 2048u);
+        auto ring = owned.View();
+        owned.Header()->flags.store(edmp::ipc::kAudioFlagActive, std::memory_order_release);
+        owned.Header()->producer_sample_rate.store(48000u, std::memory_order_release);
+        state.ring_header.store(owned.Header(), std::memory_order_release);
+        state.ring_samples.store(
+            reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(owned.Header()) +
+                                     sizeof(edmp::ipc::AudioRingHeader)),
+            std::memory_order_release);
+        state.volume.store(1.0f, std::memory_order_release);
+        state.current_time_ms.store(1000u, std::memory_order_release);
+        state.bus_target_gain[3].store(0.65f, std::memory_order_release);
+        state.bus_target_gain[7].store(0.30f, std::memory_order_release);
+
+        edmp::EdmpSourcePlugin voice_cockpit(&state);
+        edmp::EdmpSourcePlugin voice_suit(&state);
+        edmp::wwise::AkAudioFormat fmt{};
+        fmt.uSampleRate = 48000u;
+        EDMP_CHECK(voice_cockpit.Init(nullptr, nullptr, cloned_cockpit, fmt) ==
+                   edmp::wwise::AK_Success);
+        EDMP_CHECK(voice_suit.Init(nullptr, nullptr, &param_suit, fmt) == edmp::wwise::AK_Success);
+        EDMP_CHECK(voice_cockpit.BusSlot() == 3u);
+        EDMP_CHECK(voice_suit.BusSlot() == 7u);
+
+        std::vector<float> dc(256u * 2u);
+        for (std::size_t i = 0u; i < 256u; ++i) {
+            dc[i * 2u] = 0.8f;
+            dc[i * 2u + 1u] = -0.8f;
+        }
+        EDMP_CHECK(ring.PushInterleaved(dc.data(), 256u, 1000u) == 256u);
+
+        std::vector<float> planar_a(256u * 2u, 0.0f);
+        std::vector<float> planar_b(256u * 2u, 0.0f);
+        edmp::wwise::AkAudioBuffer buf_a{};
+        buf_a.pData = planar_a.data();
+        buf_a.channelConfig.SetStandard(edmp::wwise::AK_SPEAKER_SETUP_STEREO);
+        buf_a.uMaxFrames = 256u;
+        edmp::wwise::AkAudioBuffer buf_b = buf_a;
+        buf_b.pData = planar_b.data();
+
+        // Both voices execute in the same Wwise tick: SPSC ring must be consumed only ONCE (256 frames)
+        voice_cockpit.Execute(&buf_a);
+        voice_suit.Execute(&buf_b);
+        EDMP_CHECK(state.frames_read.load() == 256u);
+        EDMP_CHECK(ring.AvailableToRead() == 0u);
+        EDMP_CHECK(std::fabs(buf_a.GetChannel(0u)[0] - (0.8f * 0.65f)) < 1e-4f);
+        EDMP_CHECK(std::fabs(buf_b.GetChannel(0u)[0] - (0.8f * 0.30f)) < 1e-4f);
+
+        // Crossfade Suit -> Cockpit smoothly without step discontinuity
+        state.bus_target_gain[7].store(0.0f, std::memory_order_release);
+        state.bus_target_gain[3].store(0.80f, std::memory_order_release);
+        EDMP_CHECK(ring.PushInterleaved(dc.data(), 256u, 1000u) == 256u);
+        voice_cockpit.Execute(&buf_a);
+        voice_suit.Execute(&buf_b);
+        EDMP_CHECK(buf_a.GetChannel(0u)[255] > buf_a.GetChannel(0u)[0]);
+        EDMP_CHECK(buf_b.GetChannel(0u)[255] < buf_b.GetChannel(0u)[0]);
+
+        for (int tick = 0; tick < 80; ++tick) {
+            EDMP_CHECK(ring.PushInterleaved(dc.data(), 256u, 1000u) == 256u);
+            voice_cockpit.Execute(&buf_a);
+            voice_suit.Execute(&buf_b);
+        }
+        EDMP_CHECK(std::fabs(buf_a.GetChannel(0u)[255] - (0.8f * 0.80f)) < 0.02f);
+        EDMP_CHECK(std::fabs(buf_b.GetChannel(0u)[255]) < 0.01f);
+
+        EDMP_CHECK(cloned_cockpit->Term(&alloc) == edmp::wwise::AK_Success);
+    }
+
     std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, NaN/Inf/clipping, underrun phase, RT fade-out, telemetry, 440Hz tone)\n";
     return 0;
 }

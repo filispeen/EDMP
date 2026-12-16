@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <string_view>
 
 namespace edmp {
 
@@ -19,6 +20,17 @@ enum class SourcePluginArgOrder : std::uint8_t {
 };
 
 [[nodiscard]] const char* SourcePluginArgOrderToString(SourcePluginArgOrder order) noexcept;
+
+enum class PlayerContext : std::uint8_t {
+    Unknown = 0,
+    InShip = 1,
+    OnFoot = 2,
+};
+
+[[nodiscard]] const char* PlayerContextToString(PlayerContext ctx) noexcept;
+
+// Parses Elite Dangerous Status.json Flags/Flags2 fields into PlayerContext.
+[[nodiscard]] PlayerContext ParseEliteStatusJsonContext(std::string_view json_text) noexcept;
 
 // Computes a listener-relative 3D emitter AkTransform using Wwise's left-handed basis.
 [[nodiscard]] wwise::AkTransform ComputeListenerRelativeTransform(
@@ -51,6 +63,12 @@ struct TelemetrySnapshot {
     bool helmet_on = false;
     float volume = 0.85f;
     RoutingMode routing_mode = RoutingMode::Direct;
+    bool auto_context_transitions = true;
+    PlayerContext player_context = PlayerContext::Unknown;
+    std::uint32_t active_bus_count = 0u;
+    bool bus_enabled[kRoutingModeCount]{};
+    float bus_volume[kRoutingModeCount]{};
+    float bus_effective_gain[kRoutingModeCount]{};
     SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
     wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
     wwise::AkGameObjectID bound_listener_id = wwise::AK_INVALID_GAME_OBJECT;
@@ -76,7 +94,7 @@ struct TelemetrySnapshot {
     std::uint32_t ring_producer_sample_rate = 0u;
 };
 
-// Coordinates EDMP plugin registration, in-memory SoundBank Bus routing,
+// Coordinates EDMP plugin registration, in-memory SoundBank multi-bus routing,
 // listener binding, fail-open fallback to PlaySourcePlugin, and clean shutdown teardown.
 class EdmpEngine {
 public:
@@ -99,25 +117,38 @@ public:
     // Initializes shared memory receiver, registers IAkSourcePlugin, and starts routing.
     bool Initialize(const WwiseApi& api, const Config& cfg);
 
-    // Switches routing mode at runtime (Cockpit / GalNet / Music / Direct).
+    // Switches exclusively to a single routing mode (backward-compatible helper).
     // Automatically fails open to Direct (PlaySourcePlugin) if BKHD/Bus ID is unverified or bank load fails.
     bool SetRoutingMode(RoutingMode mode);
+
+    // Enables or disables an individual bus in the simultaneous multi-bus mixer.
+    // Enabling Direct disables all other buses; enabling any non-Direct bus disables Direct.
+    bool SetBusEnabled(RoutingMode mode, bool enabled);
+
+    // Sets per-bus mix volume [0.0..1.0] (applied smoothly on the Wwise RT thread).
+    void SetBusVolume(RoutingMode mode, float volume);
+
+    // Enables/disables automatic Cockpit <-> Suit crossfade transitions based on player context.
+    void SetAutoContextTransitions(bool enabled);
+
+    // Updates player context from Elite Dangerous Status.json (non-RT worker thread).
+    void SyncPlayerContext(PlayerContext ctx);
 
     // Binds the EDMP game object to an active Wwise listener (idempotent unless force == true).
     // If listener_id == AK_INVALID_GAME_OBJECT, falls back to ResetListenersToDefault when available.
     bool BindListener(wwise::AkGameObjectID listener_id, bool force = false);
 
-    // Stops and restarts the active voice cleanly.
+    // Stops and restarts all active voices cleanly.
     bool RestartVoice();
 
     // Stops active playback and starts Direct PlaySourcePlugin with an explicit (arg1, arg2) order.
     bool StartDirectWithArgOrder(SourcePluginArgOrder order);
 
-    // Force-rebinds the listener (explicit or default) and restarts the active voice.
+    // Force-rebinds the listener (explicit or default) and restarts active voices.
     bool RebindAndRestartVoice(wwise::AkGameObjectID listener_id = wwise::AK_INVALID_GAME_OBJECT);
 
     // Experimental fail-open AuxBus send via SetGameObjectAuxSendValues.
-    // On error or missing API, clears aux send cleanly and preserves Direct playback.
+    // On error or missing API, clears aux send cleanly and preserves playback.
     bool SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain);
 
     // Mirrors live in-game environment AuxBus sends onto EDMP's GameObject in non-Direct modes.
@@ -134,7 +165,7 @@ public:
     [[nodiscard]] Config ExportRuntimeConfig() const;
     bool ConsumePendingConfigSave(std::uint64_t now_ms, std::uint64_t debounce_ms, Config& out_cfg);
 
-    // Stops active playback, unloads custom bank, unregisters GameObject, closes SHM.
+    // Stops active playback, unloads custom banks, unregisters GameObject, closes SHM.
     void Shutdown();
 
     void SetVolume(float volume);
@@ -179,10 +210,15 @@ private:
     bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
     void MarkConfigDirtyLocked() noexcept;
     void ResetAutoEnvStateLocked() noexcept;
+    bool HasSpatialReverbBusActiveLocked() const noexcept;
+    void UpdateBusGainsLocked() noexcept;
+    void SyncSummaryAtomicsLocked() noexcept;
+    void StopBusVoiceLocked(RoutingMode mode);
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
     bool StartDirectPlaybackLocked(SourcePluginArgOrder order);
-    bool StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t bus_id);
+    bool StartBusVoiceLocked(RoutingMode mode);
+    bool RestartActiveVoicesLocked();
 
     mutable std::mutex mutex_;
     WwiseApi api_{};
@@ -195,8 +231,8 @@ private:
     bool using_direct_source_ = false;
     RoutingMode active_mode_ = RoutingMode::Direct;
     SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
-    wwise::AkBankID loaded_bank_id_ = wwise::AK_INVALID_BANK_ID;
-    wwise::AkPlayingID playing_id_ = wwise::AK_INVALID_PLAYING_ID;
+    wwise::AkBankID loaded_banks_[kRoutingModeCount]{};
+    wwise::AkPlayingID playing_ids_[kRoutingModeCount]{};
     std::uint32_t bank_generation_ = 0u;
     std::uint32_t auto_env_applied_count_ = 0u;
     CapturedAuxSend auto_env_applied_sends_[4]{};
@@ -205,6 +241,7 @@ private:
     std::uint64_t auto_env_last_tick_ms_ = 0u;
     float vacuum_depth_ = 0.0f;
     bool helmet_on_ = false;
+    PlayerContext status_json_context_ = PlayerContext::Unknown;
     bool last_applied_3d_ = false;
     bool has_last_applied_pos_ = false;
     wwise::AkTransform last_applied_pos_{};
@@ -214,6 +251,14 @@ private:
 
     std::atomic<bool> initialized_atomic_{false};
     std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
+    std::atomic<bool> auto_context_transitions_atomic_{true};
+    std::atomic<std::uint8_t> player_context_atomic_{static_cast<std::uint8_t>(PlayerContext::Unknown)};
+    std::atomic<std::uint32_t> active_bus_count_atomic_{0u};
+    std::atomic<bool> bus_enabled_atomic_[kRoutingModeCount]{};
+    std::atomic<float> bus_volume_atomic_[kRoutingModeCount]{
+        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    };
+    std::atomic<float> bus_effective_gain_atomic_[kRoutingModeCount]{};
     std::atomic<std::uint8_t> source_arg_order_atomic_{
         static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst)};
     std::atomic<wwise::AkBankID> loaded_bank_id_atomic_{wwise::AK_INVALID_BANK_ID};

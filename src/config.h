@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -17,6 +18,13 @@ enum class RoutingMode {
     StationPa,
     SuitHelmet,
 };
+
+inline constexpr std::size_t kRoutingModeCount = 8u;
+
+[[nodiscard]] constexpr std::size_t RoutingModeIndex(RoutingMode mode) noexcept {
+    const auto idx = static_cast<std::size_t>(mode);
+    return (idx < kRoutingModeCount) ? idx : 0u;
+}
 
 struct Config {
     // [General]
@@ -50,6 +58,24 @@ struct Config {
     float emitter_offset_y = 0.25f;
     float emitter_offset_z = 0.80f;
 
+    // [BusMixer]
+    // Allows simultaneous multi-bus routing when Direct is disabled, with per-bus volume
+    // and automatic Cockpit <-> Suit context crossfades.
+    bool auto_context_transitions = true;
+    bool bus_enabled[kRoutingModeCount] = {
+        true,   // Direct (exclusive)
+        false,  // Music
+        false,  // GalNet
+        false,  // Cockpit
+        false,  // RadioAtc
+        false,  // AudioLogs
+        false,  // StationPa
+        false,  // SuitHelmet
+    };
+    float bus_volume[kRoutingModeCount] = {
+        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    };
+
     // [IPC]
     bool ipc_enabled = true;
     std::uint32_t disconnect_timeout_ms = 250;
@@ -64,7 +90,7 @@ struct Config {
 // Loads edmp.ini from disk if present, then applies EDMP_RECON environment override.
 [[nodiscard]] Config LoadConfig(const std::filesystem::path& ini_path);
 
-// Serializes Config into clean [General]/[Routing]/[IPC] edmp.ini text.
+// Serializes Config into clean [General]/[Routing]/[BusMixer]/[IPC] edmp.ini text.
 [[nodiscard]] std::string SerializeConfig(const Config& cfg);
 
 // Atomically writes serialized Config to disk via a temporary sibling file.

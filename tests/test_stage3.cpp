@@ -260,6 +260,23 @@ void TestSoundBankBuilder() {
     const auto dry_bytes = edmp::BuildRoutingSoundBank(no_aux);
     EDMP_CHECK(dry_bytes[obj1 + 5u + 37u] == 0x00u);
 
+    // Verify optional 4-byte param_bus_slot payload in CAkFxCustom
+    edmp::BankBuildParams slotted = good;
+    slotted.param_bus_slot = 3u;
+    const auto slotted_bytes = edmp::BuildRoutingSoundBank(slotted);
+    const auto slotted_summary = edmp::ValidateSoundBankStructure(slotted_bytes);
+    EDMP_CHECK(slotted_summary.valid);
+    EDMP_CHECK(slotted_bytes.size() == bytes.size() + 4u);
+    auto read_slotted_u32 = [&](std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(slotted_bytes[off]) |
+               (static_cast<std::uint32_t>(slotted_bytes[off + 1u]) << 8u) |
+               (static_cast<std::uint32_t>(slotted_bytes[off + 2u]) << 16u) |
+               (static_cast<std::uint32_t>(slotted_bytes[off + 3u]) << 24u);
+    };
+    EDMP_CHECK(read_slotted_u32(obj0 + 1u) == 23u);      // 19 + 4 bytes
+    EDMP_CHECK(read_slotted_u32(obj0 + 5u + 8u) == 4u);  // uSize = 4
+    EDMP_CHECK(read_slotted_u32(obj0 + 5u + 12u) == 3u); // bus_slot = 3
+
     // Reject zero IDs in BuildRoutingSoundBank
     edmp::BankBuildParams zero_id = good;
     zero_id.sound_id = 0u;
@@ -744,6 +761,102 @@ void TestListenerRelative3DAndDynamicDspAndConfigSave() {
     edmp::WwiseRecon::ResetCapturedListenerTransform();
 }
 
+void TestMultiBusMixerAndContextTransitions() {
+    // 1. Elite Dangerous Status.json Flags/Flags2 parser
+    EDMP_CHECK(edmp::ParseEliteStatusJsonContext(R"({"Flags":16777216,"Flags2":0})") ==
+               edmp::PlayerContext::InShip);
+    EDMP_CHECK(edmp::ParseEliteStatusJsonContext(R"({"Flags":67108864,"Flags2":0})") ==
+               edmp::PlayerContext::InShip);
+    EDMP_CHECK(edmp::ParseEliteStatusJsonContext(R"({"Flags":0,"Flags2":1})") ==
+               edmp::PlayerContext::OnFoot);
+    EDMP_CHECK(edmp::ParseEliteStatusJsonContext(R"({"Flags":0,"Flags2":2048})") ==
+               edmp::PlayerContext::OnFoot);
+    EDMP_CHECK(edmp::ParseEliteStatusJsonContext(R"({"Flags":0,"Flags2":0})") ==
+               edmp::PlayerContext::Unknown);
+    EDMP_CHECK(edmp::ParseEliteStatusJsonContext("not json") == edmp::PlayerContext::Unknown);
+
+    // 2. Simultaneous multi-bus mixer + Direct exclusivity + Cockpit <-> Suit crossfade
+    g_mock = MockWwiseState{};
+    edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
+    edmp::WwiseRecon::ResetCapturedBusIds();
+    edmp::WwiseRecon::RecordCapturedBankGeneratorVersion(135u);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultMusicBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultCockpitBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultSuitHelmetBusId);
+
+    const auto api = MakeMockApi();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.routing_mode = edmp::RoutingMode::Direct;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).bus_enabled[0]);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).active_bus_count == 1u);
+
+    // Enable Cockpit -> Direct automatically disables; then add SuitHelmet & Music simultaneously
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Cockpit, true));
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::SuitHelmet, true));
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Music, true));
+    engine.SetBusVolume(edmp::RoutingMode::Cockpit, 0.65f);
+    engine.SetBusVolume(edmp::RoutingMode::SuitHelmet, 0.80f);
+    engine.SetBusVolume(edmp::RoutingMode::Music, 0.40f);
+
+    auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(!snap.bus_enabled[0]);
+    EDMP_CHECK(snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)]);
+    EDMP_CHECK(snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Music)]);
+    EDMP_CHECK(snap.active_bus_count == 3u);
+    EDMP_CHECK(g_mock.load_bank_calls == 3);
+    EDMP_CHECK(g_mock.post_event_calls == 3);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.40f) < 1e-4f);
+
+    // Disembark on foot -> Cockpit fades to 0, Suit & Music stay active
+    engine.SyncPlayerContext(edmp::PlayerContext::OnFoot);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.player_context == edmp::PlayerContext::OnFoot);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.40f) < 1e-4f);
+
+    // Board ship -> Suit fades to 0, Cockpit & Music play
+    engine.SyncPlayerContext(edmp::PlayerContext::InShip);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.player_context == edmp::PlayerContext::InShip);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)]) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.40f) < 1e-4f);
+
+    // Disabling auto_context_transitions restores all enabled buses simultaneously
+    engine.SetAutoContextTransitions(false);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+
+    // Never-silence guard: if ONLY Cockpit is enabled and player goes OnFoot, Cockpit keeps playing
+    engine.SetAutoContextTransitions(true);
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::SuitHelmet, false));
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Music, false));
+    engine.SyncPlayerContext(edmp::PlayerContext::OnFoot);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+
+    // Enabling Direct disables all non-Direct buses and unloads remaining bank
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Direct, true));
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.bus_enabled[0]);
+    EDMP_CHECK(!snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(snap.active_bus_count == 1u);
+    EDMP_CHECK(g_mock.unload_bank_calls == 3);
+
+    engine.Shutdown();
+    edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
+    edmp::WwiseRecon::ResetCapturedBusIds();
+}
+
 }  // namespace
 
 int main() {
@@ -755,6 +868,7 @@ int main() {
     TestLiveInitBusAutoRouting();
     TestBidirectionalVolumeSync();
     TestListenerRelative3DAndDynamicDspAndConfigSave();
+    TestMultiBusMixerAndContextTransitions();
     std::cout << "[PASS] Stage 3 tests (Wwise ABI layout, FNV-1-32, BKHD+HIRC builder, listener binding, EdmpEngine routing & fail-open)\n";
     return 0;
 }

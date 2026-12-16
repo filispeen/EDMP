@@ -58,6 +58,14 @@ float ComputePeakAbs(const float* out_l, const float* out_r, std::uint32_t frame
     return peak;
 }
 
+float LoadClampedBusTargetGain(const AudioEngineSharedState* state, std::uint32_t slot) noexcept {
+    if (!state || slot >= AudioEngineSharedState::kBusSlotCount) {
+        return 1.0f;
+    }
+    const float g = state->bus_target_gain[slot].load(std::memory_order_relaxed);
+    return std::isfinite(g) ? std::clamp(g, 0.0f, 1.0f) : 0.0f;
+}
+
 }  // namespace
 
 const char* AudioRenderStateToString(AudioRenderState state) noexcept {
@@ -94,13 +102,18 @@ wwise::IAkPluginParam* EdmpSourcePluginParam::Clone(wwise::IAkPluginMemAlloc* in
         return nullptr;
     }
     void* mem = in_pAllocator->Malloc(sizeof(EdmpSourcePluginParam), __FILE__, __LINE__);
-    return mem ? new (mem) EdmpSourcePluginParam() : nullptr;
+    if (!mem) {
+        return nullptr;
+    }
+    auto* cloned = new (mem) EdmpSourcePluginParam();
+    cloned->bus_slot_ = bus_slot_;
+    return cloned;
 }
 
-wwise::AKRESULT EdmpSourcePluginParam::Init(wwise::IAkPluginMemAlloc*, const void*,
-                                            wwise::AkUInt32) {
+wwise::AKRESULT EdmpSourcePluginParam::Init(wwise::IAkPluginMemAlloc*, const void* in_pParamsBlock,
+                                            wwise::AkUInt32 in_uBlockSize) {
     g_shared_audio_state.param_init_calls.fetch_add(1u, std::memory_order_relaxed);
-    return wwise::AK_Success;
+    return SetParamsBlock(in_pParamsBlock, in_uBlockSize);
 }
 
 wwise::AKRESULT EdmpSourcePluginParam::Term(wwise::IAkPluginMemAlloc* in_pAllocator) {
@@ -111,7 +124,15 @@ wwise::AKRESULT EdmpSourcePluginParam::Term(wwise::IAkPluginMemAlloc* in_pAlloca
     return wwise::AK_Success;
 }
 
-wwise::AKRESULT EdmpSourcePluginParam::SetParamsBlock(const void*, wwise::AkUInt32) {
+wwise::AKRESULT EdmpSourcePluginParam::SetParamsBlock(const void* in_pParamsBlock,
+                                                      wwise::AkUInt32 in_uBlockSize) {
+    if (in_pParamsBlock && in_uBlockSize >= sizeof(std::uint32_t)) {
+        std::uint32_t raw_slot = 0u;
+        std::memcpy(&raw_slot, in_pParamsBlock, sizeof(raw_slot));
+        bus_slot_ = (raw_slot < AudioEngineSharedState::kBusSlotCount) ? raw_slot : 0u;
+    } else {
+        bus_slot_ = 0u;
+    }
     return wwise::AK_Success;
 }
 
@@ -124,13 +145,22 @@ EdmpSourcePlugin::EdmpSourcePlugin(AudioEngineSharedState* state) noexcept
     : state_(state ? state : &g_shared_audio_state) {}
 
 wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSourcePluginContext*,
-                                       wwise::IAkPluginParam*, wwise::AkAudioFormat& io_rFormat) {
+                                       wwise::IAkPluginParam* in_pParams,
+                                       wwise::AkAudioFormat& io_rFormat) {
     if (io_rFormat.uSampleRate >= kMinValidSampleRate &&
         io_rFormat.uSampleRate <= kMaxValidSampleRate) {
         output_sample_rate_ = io_rFormat.uSampleRate;
     } else {
         output_sample_rate_ = 48000u;
     }
+    if (in_pParams) {
+        const auto* edmp_params = static_cast<const EdmpSourcePluginParam*>(in_pParams);
+        const std::uint32_t slot = edmp_params->BusSlot();
+        bus_slot_ = (slot < AudioEngineSharedState::kBusSlotCount) ? slot : 0u;
+    } else {
+        bus_slot_ = 0u;
+    }
+
     wwise::AkChannelConfig stereo{};
     stereo.SetStandard(wwise::AK_SPEAKER_SETUP_STEREO);
     io_rFormat.SetAll(output_sample_rate_, stereo, 32u, 4u, wwise::AK_FLOAT,
@@ -153,17 +183,14 @@ wwise::AKRESULT EdmpSourcePlugin::Term(wwise::IAkPluginMemAlloc* in_pAllocator) 
 }
 
 wwise::AKRESULT EdmpSourcePlugin::Reset() {
-    resampler_.Reset();
-    last_l_ = 0.0f;
-    last_r_ = 0.0f;
-    fade_remaining_ = 0u;
-    tone_phase_ = 0.0;
-    current_duck_gain_ = 1.0f;
-    current_lpf_cutoff_hz_ = 20000.0f;
-    lpf_l1_ = 0.0f;
-    lpf_l2_ = 0.0f;
-    lpf_r1_ = 0.0f;
-    lpf_r2_ = 0.0f;
+    current_bus_gain_ = LoadClampedBusTargetGain(state_, bus_slot_);
+    if (state_) {
+        if (bus_slot_ == 0u) {
+            state_->rt_cache.Reset();
+        } else {
+            state_->rt_cache.served_mask &= ~(1u << bus_slot_);
+        }
+    }
     return wwise::AK_Success;
 }
 
@@ -179,7 +206,7 @@ wwise::AKRESULT EdmpSourcePlugin::GetPluginInfo(wwise::AkPluginInfo& out_rPlugin
     return wwise::AK_Success;
 }
 
-void EdmpSourcePlugin::ApplyDspEffects(float* out_l, float* out_r,
+void EdmpSourcePlugin::ApplyDspEffects(RtBroadcastCache& cache, float* out_l, float* out_r,
                                        std::uint32_t frames) noexcept {
     if (!state_ || !out_l || frames == 0u) {
         return;
@@ -198,12 +225,12 @@ void EdmpSourcePlugin::ApplyDspEffects(float* out_l, float* out_r,
     target_cutoff = std::clamp(target_cutoff, 250.0f, 20000.0f);
 
     const bool need_duck =
-        (target_duck < 0.9995f) || (current_duck_gain_ < 0.9995f);
+        (target_duck < 0.9995f) || (cache.current_duck_gain < 0.9995f);
     const bool need_lpf =
-        (target_cutoff < 19500.0f) || (current_lpf_cutoff_hz_ < 19500.0f);
+        (target_cutoff < 19500.0f) || (cache.current_lpf_cutoff_hz < 19500.0f);
     if (!need_duck && !need_lpf) {
-        current_duck_gain_ = 1.0f;
-        current_lpf_cutoff_hz_ = 20000.0f;
+        cache.current_duck_gain = 1.0f;
+        cache.current_lpf_cutoff_hz = 20000.0f;
         return;
     }
 
@@ -213,14 +240,15 @@ void EdmpSourcePlugin::ApplyDspEffects(float* out_l, float* out_r,
         const float attack_coeff = 1.0f - std::exp(-1.0f / (0.120f * sr));
         const float release_coeff = 1.0f - std::exp(-1.0f / (0.450f * sr));
         for (std::uint32_t i = 0u; i < frames; ++i) {
-            const float coeff = (target_duck < current_duck_gain_) ? attack_coeff : release_coeff;
-            current_duck_gain_ += (target_duck - current_duck_gain_) * coeff;
-            if (std::fabs(target_duck - current_duck_gain_) < 1e-5f) {
-                current_duck_gain_ = target_duck;
+            const float coeff =
+                (target_duck < cache.current_duck_gain) ? attack_coeff : release_coeff;
+            cache.current_duck_gain += (target_duck - cache.current_duck_gain) * coeff;
+            if (std::fabs(target_duck - cache.current_duck_gain) < 1e-5f) {
+                cache.current_duck_gain = target_duck;
             }
-            out_l[i] *= current_duck_gain_;
+            out_l[i] *= cache.current_duck_gain;
             if (out_r) {
-                out_r[i] *= current_duck_gain_;
+                out_r[i] *= cache.current_duck_gain;
             }
         }
     }
@@ -228,59 +256,60 @@ void EdmpSourcePlugin::ApplyDspEffects(float* out_l, float* out_r,
     if (need_lpf) {
         const float block_sec = static_cast<float>(frames) / sr;
         const float smooth_k = 1.0f - std::exp(-block_sec / 0.045f);
-        const float log_cur = std::log(std::max(current_lpf_cutoff_hz_, 250.0f));
+        const float log_cur = std::log(std::max(cache.current_lpf_cutoff_hz, 250.0f));
         const float log_tgt = std::log(std::max(target_cutoff, 250.0f));
-        current_lpf_cutoff_hz_ =
+        cache.current_lpf_cutoff_hz =
             std::clamp(std::exp(log_cur + (log_tgt - log_cur) * smooth_k), 250.0f, 20000.0f);
 
-        if (target_cutoff >= 19500.0f && current_lpf_cutoff_hz_ >= 19500.0f) {
-            current_lpf_cutoff_hz_ = 20000.0f;
-            lpf_l1_ = 0.0f;
-            lpf_l2_ = 0.0f;
-            lpf_r1_ = 0.0f;
-            lpf_r2_ = 0.0f;
+        if (target_cutoff >= 19500.0f && cache.current_lpf_cutoff_hz >= 19500.0f) {
+            cache.current_lpf_cutoff_hz = 20000.0f;
+            cache.lpf_l1 = 0.0f;
+            cache.lpf_l2 = 0.0f;
+            cache.lpf_r1 = 0.0f;
+            cache.lpf_r2 = 0.0f;
             return;
         }
 
         const float alpha = std::clamp(
-            1.0f - std::exp((-static_cast<float>(kTwoPi) * current_lpf_cutoff_hz_) / sr),
+            1.0f - std::exp((-static_cast<float>(kTwoPi) * cache.current_lpf_cutoff_hz) / sr),
             0.001f, 0.999f);
         auto flush_denorm = [](float v) noexcept -> float {
             return (!std::isfinite(v) || std::fabs(v) < 1e-20f) ? 0.0f : v;
         };
         for (std::uint32_t i = 0u; i < frames; ++i) {
-            lpf_l1_ = flush_denorm(lpf_l1_ + alpha * (out_l[i] - lpf_l1_));
-            lpf_l2_ = flush_denorm(lpf_l2_ + alpha * (lpf_l1_ - lpf_l2_));
-            out_l[i] = lpf_l2_;
+            cache.lpf_l1 = flush_denorm(cache.lpf_l1 + alpha * (out_l[i] - cache.lpf_l1));
+            cache.lpf_l2 = flush_denorm(cache.lpf_l2 + alpha * (cache.lpf_l1 - cache.lpf_l2));
+            out_l[i] = cache.lpf_l2;
             if (out_r) {
-                lpf_r1_ = flush_denorm(lpf_r1_ + alpha * (out_r[i] - lpf_r1_));
-                lpf_r2_ = flush_denorm(lpf_r2_ + alpha * (lpf_r1_ - lpf_r2_));
-                out_r[i] = lpf_r2_;
+                cache.lpf_r1 = flush_denorm(cache.lpf_r1 + alpha * (out_r[i] - cache.lpf_r1));
+                cache.lpf_r2 = flush_denorm(cache.lpf_r2 + alpha * (cache.lpf_r1 - cache.lpf_r2));
+                out_r[i] = cache.lpf_r2;
             }
         }
     }
 }
 
-void EdmpSourcePlugin::FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,
+void EdmpSourcePlugin::FillFadeOutOrSilence(RtBroadcastCache& cache, float* out_l, float* out_r,
+                                            std::uint32_t start_idx,
                                             std::uint32_t total_frames) noexcept {
-    if (fade_remaining_ == 0u && (last_l_ != 0.0f || last_r_ != 0.0f)) {
-        fade_remaining_ = kFadeOutSamples;
+    if (cache.fade_remaining == 0u && (cache.last_l != 0.0f || cache.last_r != 0.0f)) {
+        cache.fade_remaining = kFadeOutSamples;
     }
 
     for (std::uint32_t i = start_idx; i < total_frames; ++i) {
-        if (fade_remaining_ > 0u) {
+        if (cache.fade_remaining > 0u) {
             const float gain =
-                static_cast<float>(fade_remaining_ - 1u) / static_cast<float>(kFadeOutSamples);
-            const float s_l = last_l_ * gain;
-            const float s_r = last_r_ * gain;
+                static_cast<float>(cache.fade_remaining - 1u) / static_cast<float>(kFadeOutSamples);
+            const float s_l = cache.last_l * gain;
+            const float s_r = cache.last_r * gain;
             out_l[i] = s_l;
             if (out_r) {
                 out_r[i] = s_r;
             }
-            --fade_remaining_;
-            if (fade_remaining_ == 0u) {
-                last_l_ = 0.0f;
-                last_r_ = 0.0f;
+            --cache.fade_remaining;
+            if (cache.fade_remaining == 0u) {
+                cache.last_l = 0.0f;
+                cache.last_r = 0.0f;
             }
         } else {
             out_l[i] = 0.0f;
@@ -291,25 +320,9 @@ void EdmpSourcePlugin::FillFadeOutOrSilence(float* out_l, float* out_r, std::uin
     }
 }
 
-void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
-    // STRICT RT-SAFETY: no heap allocs, no mutexes, no logging, no syscalls.
-    if (!io_pBuffer || !io_pBuffer->LooksSane()) {
-        return;
-    }
-
-    state_->execute_calls.fetch_add(1u, std::memory_order_relaxed);
-
-    const std::uint32_t max_frames = io_pBuffer->MaxFrames();
-    float* out_l = io_pBuffer->GetChannel(0u);
-    float* out_r = (io_pBuffer->NumChannels() >= 2u) ? io_pBuffer->GetChannel(1u) : nullptr;
-    if (!out_l) {
-        io_pBuffer->uValidFrames = 0u;
-        io_pBuffer->eState = wwise::AK_NoDataReady;
-        state_->last_peak_abs.store(0.0f, std::memory_order_relaxed);
-        return;
-    }
-
-    ZeroExtraChannels(io_pBuffer, max_frames);
+void EdmpSourcePlugin::PumpSharedTick(RtBroadcastCache& cache, std::uint32_t frames) noexcept {
+    float* out_l = cache.cached_l;
+    float* out_r = cache.cached_r;
 
     float raw_volume = state_->volume.load(std::memory_order_relaxed);
     if (!std::isfinite(raw_volume)) {
@@ -320,40 +333,34 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
     const bool test_tone = state_->debug_test_tone.load(std::memory_order_relaxed);
 
     if (muted) {
-        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
-        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+        FillFadeOutOrSilence(cache, out_l, out_r, 0u, frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, frames),
                                     std::memory_order_relaxed);
         state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::Muted),
                                         std::memory_order_relaxed);
-        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
-        io_pBuffer->eState = wwise::AK_DataReady;
         return;
     }
 
     if (test_tone) {
         const double inc = (kTwoPi * kTestToneHz) / static_cast<double>(output_sample_rate_);
-        for (std::uint32_t i = 0; i < max_frames; ++i) {
+        for (std::uint32_t i = 0; i < frames; ++i) {
             const float sample =
-                static_cast<float>(std::sin(tone_phase_)) * kTestToneAmplitude * volume;
+                static_cast<float>(std::sin(cache.tone_phase)) * kTestToneAmplitude * volume;
             out_l[i] = sample;
-            if (out_r) {
-                out_r[i] = sample;
-            }
-            tone_phase_ += inc;
-            if (tone_phase_ >= kTwoPi) {
-                tone_phase_ -= kTwoPi;
+            out_r[i] = sample;
+            cache.tone_phase += inc;
+            if (cache.tone_phase >= kTwoPi) {
+                cache.tone_phase -= kTwoPi;
             }
         }
-        ApplyDspEffects(out_l, out_r, max_frames);
-        const float peak = ComputePeakAbs(out_l, out_r, max_frames);
-        last_l_ = out_l[max_frames - 1u];
-        last_r_ = out_r ? out_r[max_frames - 1u] : last_l_;
-        fade_remaining_ = 0u;
+        ApplyDspEffects(cache, out_l, out_r, frames);
+        const float peak = ComputePeakAbs(out_l, out_r, frames);
+        cache.last_l = out_l[frames - 1u];
+        cache.last_r = out_r[frames - 1u];
+        cache.fade_remaining = 0u;
         state_->last_peak_abs.store(peak, std::memory_order_relaxed);
         state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::DebugTone),
                                         std::memory_order_relaxed);
-        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
-        io_pBuffer->eState = wwise::AK_DataReady;
         return;
     }
 
@@ -371,13 +378,11 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
     SpscAudioRingView ring(hdr, samples);
 
     if (!ring.IsValid()) {
-        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
-        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+        FillFadeOutOrSilence(cache, out_l, out_r, 0u, frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, frames),
                                     std::memory_order_relaxed);
         state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::NoRing),
                                         std::memory_order_relaxed);
-        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
-        io_pBuffer->eState = wwise::AK_DataReady;
         return;
     }
 
@@ -402,29 +407,25 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
     }
 
     if (inactive_reason != AudioRenderState::PlayingPcm) {
-        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
-        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+        FillFadeOutOrSilence(cache, out_l, out_r, 0u, frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, frames),
                                     std::memory_order_relaxed);
         state_->last_render_state.store(static_cast<std::uint32_t>(inactive_reason),
                                         std::memory_order_relaxed);
-        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
-        io_pBuffer->eState = wwise::AK_DataReady;
         return;
     }
 
     // Detect seek / track change via stream_generation
     const std::uint32_t gen = hdr->stream_generation.load(std::memory_order_acquire);
-    if (gen != last_generation_) {
-        last_generation_ = gen;
-        resampler_.Reset();
+    if (gen != cache.last_generation) {
+        cache.last_generation = gen;
+        cache.resampler.Reset();
         ring.FlushConsumer();
-        FillFadeOutOrSilence(out_l, out_r, 0u, max_frames);
-        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+        FillFadeOutOrSilence(cache, out_l, out_r, 0u, frames);
+        state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, frames),
                                     std::memory_order_relaxed);
         state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::GenReset),
                                         std::memory_order_relaxed);
-        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
-        io_pBuffer->eState = wwise::AK_DataReady;
         return;
     }
 
@@ -436,59 +437,137 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
                        : output_sample_rate_;
     }
 
-    float mono_scratch[512];
-    float* target_r = out_r;
-    std::uint32_t produced = 0u;
+    const std::uint32_t produced =
+        cache.resampler.PullPlanar(ring, out_l, out_r, frames, src_rate, output_sample_rate_);
 
-    if (target_r) {
-        produced = resampler_.PullPlanar(ring, out_l, target_r, max_frames, src_rate,
-                                         output_sample_rate_);
-    } else {
-        // Mono output buffer fallback: downmix stereo into out_l without heap allocation
-        while (produced < max_frames) {
-            const std::uint32_t chunk = std::min<std::uint32_t>(max_frames - produced, 512u);
-            const std::uint32_t got = resampler_.PullPlanar(ring, out_l + produced, mono_scratch,
-                                                            chunk, src_rate, output_sample_rate_);
-            for (std::uint32_t i = 0; i < got; ++i) {
-                out_l[produced + i] = 0.5f * (out_l[produced + i] + mono_scratch[i]);
-            }
-            produced += got;
-            if (got < chunk) {
-                break;
-            }
-        }
-    }
-
-    // Sanitize untrusted IPC PCM (NaN/Inf/denormals/clipping) and apply volume gain.
+    // Sanitize untrusted IPC PCM (NaN/Inf/denormals/clipping) and apply master volume gain.
     // Skip PCM scaling when ytm-rs already controls stream volume pre-tap.
     if (produced > 0u) {
         const float pcm_gain =
             state_->ipc_volume_controlled.load(std::memory_order_relaxed) ? 1.0f : volume;
         for (std::uint32_t i = 0; i < produced; ++i) {
             out_l[i] = SanitizeSample(out_l[i] * pcm_gain);
-            if (out_r) {
-                out_r[i] = SanitizeSample(out_r[i] * pcm_gain);
-            }
+            out_r[i] = SanitizeSample(out_r[i] * pcm_gain);
         }
-        ApplyDspEffects(out_l, out_r, produced);
+        ApplyDspEffects(cache, out_l, out_r, produced);
         SanitizeBuffer(out_l, out_r, produced);
-        last_l_ = out_l[produced - 1u];
-        last_r_ = out_r ? out_r[produced - 1u] : last_l_;
-        fade_remaining_ = 0u;
+        cache.last_l = out_l[produced - 1u];
+        cache.last_r = out_r[produced - 1u];
+        cache.fade_remaining = 0u;
         state_->frames_read.fetch_add(produced, std::memory_order_relaxed);
     }
 
     // Underrun handling: smooth linear fade-out to silence
-    if (produced < max_frames) {
+    if (produced < frames) {
         hdr->underrun_count.fetch_add(1u, std::memory_order_relaxed);
         state_->underruns.fetch_add(1u, std::memory_order_relaxed);
-        FillFadeOutOrSilence(out_l, out_r, produced, max_frames);
+        FillFadeOutOrSilence(cache, out_l, out_r, produced, frames);
     }
 
-    state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, max_frames),
+    state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, frames),
                                 std::memory_order_relaxed);
     state_->last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::PlayingPcm),
                                     std::memory_order_relaxed);
+}
+
+void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
+    // STRICT RT-SAFETY: no heap allocs, no mutexes, no logging, no syscalls.
+    if (!io_pBuffer || !io_pBuffer->LooksSane()) {
+        return;
+    }
+
+    state_->execute_calls.fetch_add(1u, std::memory_order_relaxed);
+
+    const std::uint32_t max_frames = io_pBuffer->MaxFrames();
+    float* out_l = io_pBuffer->GetChannel(0u);
+    float* out_r = (io_pBuffer->NumChannels() >= 2u) ? io_pBuffer->GetChannel(1u) : nullptr;
+    if (!out_l) {
+        io_pBuffer->uValidFrames = 0u;
+        io_pBuffer->eState = wwise::AK_NoDataReady;
+        state_->last_peak_abs.store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+
+    ZeroExtraChannels(io_pBuffer, max_frames);
+
+    const std::uint32_t frames = std::min(max_frames, RtBroadcastCache::kMaxFrames);
+    RtBroadcastCache& cache = state_->rt_cache;
+
+    const std::uint32_t reset_epoch = state_->rt_reset_epoch.load(std::memory_order_acquire);
+    if (reset_epoch != cache.applied_reset_epoch) {
+        cache.Reset();
+        cache.applied_reset_epoch = reset_epoch;
+    }
+
+    const std::uint32_t slot_bit = 1u << bus_slot_;
+    const bool need_pump = (cache.served_mask == 0u) || ((cache.served_mask & slot_bit) != 0u) ||
+                           (cache.cached_frames != frames);
+    if (need_pump) {
+        cache.served_mask = 0u;
+        PumpSharedTick(cache, frames);
+        cache.cached_frames = frames;
+    }
+    cache.served_mask |= slot_bit;
+
+    // Apply per-bus gain with smooth exponential crossfade ramping (~250 ms to 95%)
+    // so multi-bus volume changes and Cockpit <-> Suit transitions are click-free.
+    const float target_bus = LoadClampedBusTargetGain(state_, bus_slot_);
+    const bool steady = (std::fabs(target_bus - current_bus_gain_) < 1e-5f);
+    if (steady) {
+        current_bus_gain_ = target_bus;
+        if (current_bus_gain_ <= 0.0f) {
+            std::memset(out_l, 0, static_cast<std::size_t>(frames) * sizeof(float));
+            if (out_r) {
+                std::memset(out_r, 0, static_cast<std::size_t>(frames) * sizeof(float));
+            }
+        } else if (current_bus_gain_ >= 0.9999f) {
+            if (out_r) {
+                std::memcpy(out_l, cache.cached_l, static_cast<std::size_t>(frames) * sizeof(float));
+                std::memcpy(out_r, cache.cached_r, static_cast<std::size_t>(frames) * sizeof(float));
+            } else {
+                for (std::uint32_t i = 0u; i < frames; ++i) {
+                    out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]);
+                }
+            }
+        } else {
+            const float g = current_bus_gain_;
+            if (out_r) {
+                for (std::uint32_t i = 0u; i < frames; ++i) {
+                    out_l[i] = cache.cached_l[i] * g;
+                    out_r[i] = cache.cached_r[i] * g;
+                }
+            } else {
+                for (std::uint32_t i = 0u; i < frames; ++i) {
+                    out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * g;
+                }
+            }
+        }
+    } else {
+        const float sr =
+            static_cast<float>(output_sample_rate_ > 0u ? output_sample_rate_ : 48000u);
+        const float coeff = 1.0f - std::exp(-1.0f / (0.085f * sr));
+        for (std::uint32_t i = 0u; i < frames; ++i) {
+            current_bus_gain_ += (target_bus - current_bus_gain_) * coeff;
+            if (std::fabs(target_bus - current_bus_gain_) < 1e-5f) {
+                current_bus_gain_ = target_bus;
+            }
+            if (out_r) {
+                out_l[i] = cache.cached_l[i] * current_bus_gain_;
+                out_r[i] = cache.cached_r[i] * current_bus_gain_;
+            } else {
+                out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * current_bus_gain_;
+            }
+        }
+    }
+
+    if (frames < max_frames) {
+        const std::size_t tail = static_cast<std::size_t>(max_frames - frames) * sizeof(float);
+        std::memset(out_l + frames, 0, tail);
+        if (out_r) {
+            std::memset(out_r + frames, 0, tail);
+        }
+    }
+
     io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
     io_pBuffer->eState = wwise::AK_DataReady;
 }
