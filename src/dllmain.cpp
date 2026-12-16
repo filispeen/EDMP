@@ -246,6 +246,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
 #endif
 
     std::uint64_t last_telemetry_log_ms = 0u;
+    std::uint64_t last_telemetry_heartbeat_ms = 0u;
     bool has_logged_telemetry = false;
     bool prev_ipc_connected = false;
     TelemetrySnapshot prev_logged{};
@@ -367,28 +368,33 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             last_telemetry_log_ms = now_ms;
             const TelemetrySnapshot snap =
                 g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
-            const bool changed = !has_logged_telemetry ||
-                                 snap.create_plugin_calls != prev_logged.create_plugin_calls ||
-                                 snap.create_param_calls != prev_logged.create_param_calls ||
-                                 snap.param_init_calls != prev_logged.param_init_calls ||
-                                 snap.get_plugin_info_calls != prev_logged.get_plugin_info_calls ||
-                                 snap.term_calls != prev_logged.term_calls ||
-                                 snap.init_calls != prev_logged.init_calls ||
-                                 snap.execute_calls != prev_logged.execute_calls ||
-                                 snap.ring_write_idx != prev_logged.ring_write_idx ||
-                                 snap.ipc_connected != prev_logged.ipc_connected ||
-                                 snap.debug_tone_enabled != prev_logged.debug_tone_enabled ||
-                                 snap.listener_bound != prev_logged.listener_bound ||
-                                 snap.render_state != prev_logged.render_state ||
-                                 snap.playing_id != prev_logged.playing_id ||
-                                 snap.auto_env_active_count != prev_logged.auto_env_active_count ||
-                                 snap.auto_env_active_bus_id != prev_logged.auto_env_active_bus_id ||
-                                 snap.source_arg_order != prev_logged.source_arg_order ||
-                                 std::fabs(snap.volume - prev_logged.volume) > 0.005f;
-            if (changed || snap.ipc_connected || snap.debug_tone_enabled) {
+            const bool state_changed =
+                !has_logged_telemetry ||
+                snap.create_plugin_calls != prev_logged.create_plugin_calls ||
+                snap.create_param_calls != prev_logged.create_param_calls ||
+                snap.param_init_calls != prev_logged.param_init_calls ||
+                snap.get_plugin_info_calls != prev_logged.get_plugin_info_calls ||
+                snap.term_calls != prev_logged.term_calls ||
+                snap.init_calls != prev_logged.init_calls ||
+                snap.ipc_connected != prev_logged.ipc_connected ||
+                snap.debug_tone_enabled != prev_logged.debug_tone_enabled ||
+                snap.listener_bound != prev_logged.listener_bound ||
+                snap.render_state != prev_logged.render_state ||
+                snap.playing_id != prev_logged.playing_id ||
+                snap.routing_mode != prev_logged.routing_mode ||
+                snap.auto_env_active_count != prev_logged.auto_env_active_count ||
+                snap.auto_env_active_bus_id != prev_logged.auto_env_active_bus_id ||
+                snap.source_arg_order != prev_logged.source_arg_order ||
+                std::fabs(snap.volume - prev_logged.volume) > 0.005f;
+            const bool active_heartbeat =
+                (now_ms >= last_telemetry_heartbeat_ms + 30000u) &&
+                (snap.ipc_connected || snap.debug_tone_enabled ||
+                 snap.execute_calls != prev_logged.execute_calls);
+            if (state_changed || active_heartbeat) {
                 LogTelemetrySnapshot(snap);
                 prev_logged = snap;
                 has_logged_telemetry = true;
+                last_telemetry_heartbeat_ms = now_ms;
             }
         }
 

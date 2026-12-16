@@ -20,12 +20,19 @@
 namespace {
 
 void TestIniParser() {
+    const edmp::Config defaults{};
+    EDMP_CHECK(!defaults.recon_enabled);
+    EDMP_CHECK(!defaults.recon_verbose_hooks);
+    EDMP_CHECK(defaults.max_log_size_mb == 4u);
+
     const char* sample = R"(
         # Comment line
         [General]
         recon_enabled = true
+        recon_verbose_hooks = true
         log_path = custom_recon.log ; inline comment
         recon_dedup_window_ms = 2500
+        max_log_size_mb = 250
         debug_test_tone = 1
         volume = 1.5
 
@@ -46,8 +53,10 @@ void TestIniParser() {
 
     const edmp::Config cfg = edmp::ParseConfigString(sample);
     EDMP_CHECK(cfg.recon_enabled == true);
+    EDMP_CHECK(cfg.recon_verbose_hooks == true);
     EDMP_CHECK(cfg.log_path == "custom_recon.log");
     EDMP_CHECK(cfg.recon_dedup_window_ms == 2500u);
+    EDMP_CHECK(cfg.max_log_size_mb == 100u);  // clamped to [1, 100]
     EDMP_CHECK(cfg.debug_test_tone == true);
     EDMP_CHECK(cfg.volume == 1.0f);  // clamped to [0, 1]
 
@@ -383,8 +392,10 @@ void TestParseBankBusEntriesAndCapturedVersion() {
 void TestIniRoundTripAndSave() {
     edmp::Config original{};
     original.recon_enabled = true;
+    original.recon_verbose_hooks = true;
     original.log_path = "edmp_recon.log";
     original.recon_dedup_window_ms = 1500u;
+    original.max_log_size_mb = 12u;
     original.debug_test_tone = true;
     original.volume = 0.625f;
     original.routing_mode = edmp::RoutingMode::RadioAtc;
@@ -411,6 +422,8 @@ void TestIniRoundTripAndSave() {
     const std::string ini_text = edmp::SerializeConfig(original);
     const edmp::Config reparsed = edmp::ParseConfigString(ini_text);
     EDMP_CHECK(reparsed.recon_enabled == original.recon_enabled);
+    EDMP_CHECK(reparsed.recon_verbose_hooks == original.recon_verbose_hooks);
+    EDMP_CHECK(reparsed.max_log_size_mb == original.max_log_size_mb);
     EDMP_CHECK(reparsed.log_path == original.log_path);
     EDMP_CHECK(std::fabs(reparsed.volume - original.volume) < 0.002f);
     EDMP_CHECK(reparsed.routing_mode == original.routing_mode);
@@ -489,6 +502,97 @@ void TestGameAudioContextAndListenerCapture() {
     edmp::WwiseRecon::ResetCapturedListenerTransform();
 }
 
+void TestLogRotationCap() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "edmp_stage1_log_rotate_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const auto log_path = tmp_dir / "edmp_recon.log";
+    auto prev_path = log_path;
+    prev_path += ".prev";
+
+    edmp::WwiseApi empty_api{};
+    edmp::Config cfg{};
+    cfg.recon_enabled = true;
+    cfg.recon_verbose_hooks = false;
+    cfg.log_path = log_path.string();
+    cfg.max_log_size_mb = 1u;
+
+    EDMP_CHECK(edmp::WwiseRecon::Install(empty_api, cfg));
+    edmp::WwiseRecon::SetLogRotationThresholdBytes(512u);
+
+    for (int i = 0; i < 30; ++i) {
+        edmp::WwiseRecon::LogLine("Test recon rotation line padding 0123456789abcdef #" +
+                                  std::to_string(i));
+    }
+    edmp::WwiseRecon::Uninstall();
+
+    EDMP_CHECK(std::filesystem::exists(log_path, ec));
+    EDMP_CHECK(std::filesystem::exists(prev_path, ec));
+    const auto cur_size = std::filesystem::file_size(log_path, ec);
+    const auto prev_size = std::filesystem::file_size(prev_path, ec);
+    EDMP_CHECK(cur_size > 0u && cur_size < 2048u);
+    EDMP_CHECK(prev_size >= 512u && prev_size < 2048u);
+
+    std::ifstream ifs(log_path);
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EDMP_CHECK(content.find("Log rotated") != std::string::npos);
+    ifs.close();
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void TestConsecutiveLogCollapse() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "edmp_stage1_log_collapse_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    const auto log_path = tmp_dir / "edmp_recon.log";
+    edmp::WwiseApi empty_api{};
+    edmp::Config cfg{};
+    cfg.recon_enabled = true;
+    cfg.log_path = log_path.string();
+    cfg.max_log_size_mb = 4u;
+
+    EDMP_CHECK(edmp::WwiseRecon::Install(empty_api, cfg));
+    edmp::WwiseRecon::LogLine("Unique line");
+    for (int i = 0; i < 5; ++i) {
+        edmp::WwiseRecon::LogLine("Repeated line");
+    }
+    edmp::WwiseRecon::LogLine("Next line");
+    for (int i = 0; i < 3; ++i) {
+        edmp::WwiseRecon::LogLine("Tail repeat");
+    }
+    edmp::WwiseRecon::Uninstall();
+
+    std::ifstream ifs(log_path);
+    EDMP_CHECK(ifs.is_open());
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+
+    EDMP_CHECK(content.find("Unique line") != std::string::npos);
+    EDMP_CHECK(content.find("(x1)") == std::string::npos);
+    EDMP_CHECK(content.find("(x5) Repeated line") != std::string::npos);
+
+    std::size_t rep_count = 0u;
+    std::size_t pos = 0u;
+    while ((pos = content.find("Repeated line", pos)) != std::string::npos) {
+        ++rep_count;
+        pos += 13u;
+    }
+    EDMP_CHECK(rep_count == 2u);
+
+    const std::size_t tail_pos = content.find("(x3) Tail repeat");
+    const std::size_t shutdown_pos = content.find("EDMP Recon shut down cleanly");
+    EDMP_CHECK(tail_pos != std::string::npos);
+    EDMP_CHECK(shutdown_pos != std::string::npos);
+    EDMP_CHECK(tail_pos < shutdown_pos);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -505,6 +609,8 @@ int main() {
     TestParseBankBusEntriesAndCapturedVersion();
     TestIniRoundTripAndSave();
     TestGameAudioContextAndListenerCapture();
+    TestLogRotationCap();
+    TestConsecutiveLogCollapse();
     std::cout << "[PASS] Stage 1 tests (edmp.ini, Wwise baseline exports, ReconDeduplicator, BKHD)\n";
     return 0;
 }

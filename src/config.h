@@ -21,8 +21,10 @@ enum class RoutingMode {
 struct Config {
     // [General]
     bool recon_enabled = false;
+    bool recon_verbose_hooks = false;
     std::string log_path = "edmp_recon.log";
     std::uint32_t recon_dedup_window_ms = 1000;
+    std::uint32_t max_log_size_mb = 4u;
     bool debug_test_tone = false;
     float volume = 0.85f;
 

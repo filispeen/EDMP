@@ -223,9 +223,16 @@ namespace {
 
 std::mutex g_log_mutex;
 std::ofstream g_log_stream;
-ReconDeduplicator g_dedup(1000);
+ReconDeduplicator g_dedup(1000, 16384);
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_verbose_hooks{false};
 std::uint64_t g_start_ms = 0;
+std::filesystem::path g_log_path;
+std::uint64_t g_log_bytes_written = 0u;
+std::uint64_t g_max_log_bytes = 4ULL * 1024ULL * 1024ULL;
+std::uint64_t g_last_flush_ms = 0u;
+std::string g_last_log_message;
+std::uint64_t g_last_log_repeat_count = 0u;
 std::atomic<wwise::AkGameObjectID> g_captured_listener_id{wwise::AK_INVALID_GAME_OBJECT};
 constexpr wwise::AkGameObjectID kEdmpOwnGameObjectId = 0x45444D5000000001ULL;
 std::atomic<bool> g_observed_game_event{false};
@@ -335,13 +342,64 @@ std::uint64_t NowMs() noexcept {
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+void WriteFormattedLineLocked(std::uint64_t now_ms, const std::string& line) {
+    const std::uint64_t elapsed = (now_ms >= g_start_ms) ? (now_ms - g_start_ms) : 0u;
+    std::ostringstream oss;
+    oss << "[" << std::setw(8) << elapsed << "ms] " << line << '\n';
+    const std::string formatted = oss.str();
+    g_log_stream.write(formatted.data(), static_cast<std::streamsize>(formatted.size()));
+    g_log_bytes_written += static_cast<std::uint64_t>(formatted.size());
+    if (now_ms >= g_last_flush_ms + 1000u) {
+        g_log_stream.flush();
+        g_last_flush_ms = now_ms;
+    }
+}
+
+void EmitLogLineLocked(const std::string& line) {
+    if (!g_log_stream.is_open()) {
+        return;
+    }
+    const std::uint64_t now_ms = NowMs();
+    if (g_max_log_bytes > 0u && g_log_bytes_written >= g_max_log_bytes && !g_log_path.empty()) {
+        g_log_stream.flush();
+        g_log_stream.close();
+        std::filesystem::path prev_path = g_log_path;
+        prev_path += ".prev";
+        std::error_code ec;
+        std::filesystem::remove(prev_path, ec);
+        std::filesystem::rename(g_log_path, prev_path, ec);
+        g_log_stream.open(g_log_path, std::ios::out | std::ios::trunc);
+        g_log_bytes_written = 0u;
+        g_last_flush_ms = now_ms;
+        if (!g_log_stream.is_open()) {
+            return;
+        }
+        WriteFormattedLineLocked(now_ms, "Log rotated (previous log saved to .prev)");
+    }
+    WriteFormattedLineLocked(now_ms, line);
+}
+
+void FlushRepeatSummaryLocked() {
+    if (g_last_log_repeat_count > 1u) {
+        const std::string summary =
+            "(x" + std::to_string(g_last_log_repeat_count) + ") " + g_last_log_message;
+        g_last_log_repeat_count = 0u;
+        EmitLogLineLocked(summary);
+    }
+}
+
 void WriteLogLocked(const std::string& line) {
     if (!g_log_stream.is_open()) {
         return;
     }
-    const std::uint64_t elapsed = NowMs() - g_start_ms;
-    g_log_stream << "[" << std::setw(8) << elapsed << "ms] " << line << '\n';
-    g_log_stream.flush();
+    if (g_last_log_repeat_count > 0u && line == g_last_log_message) {
+        ++g_last_log_repeat_count;
+        return;
+    }
+    FlushRepeatSummaryLocked();
+    g_last_log_message = line;
+    g_last_log_repeat_count = 1u;
+    EmitLogLineLocked(line);
 }
 
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
@@ -400,6 +458,9 @@ wwise::AkPlayingID Hook_PostEventById(wwise::AkUniqueID eventId, wwise::AkGameOb
     const auto res =
         g_orig_post_event_id(eventId, gameObj, flags, cb, cookie, extCount, ext, playingId);
     WwiseRecon::RecordObservedPostEvent(gameObj, res);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const auto d = g_dedup.Check({kPostEventId, eventId, 0, gameObj}, NowMs());
     if (d.should_log) {
@@ -424,6 +485,9 @@ wwise::AkPlayingID Hook_PostEventByAnsi(const char* name, wwise::AkGameObjectID 
     const std::uint64_t now_ms = NowMs();
     WwiseRecon::RecordObservedPostEvent(gameObj, res);
     WwiseRecon::RecordObservedVoiceEvent(name, gameObj, now_ms);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const std::uint32_t name_hash =
         name ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(name)) : 0u;
@@ -446,8 +510,11 @@ wwise::AKRESULT Hook_SetRTPCValueById(wwise::AkRtpcID rtpcId, wwise::AkRtpcValue
     const auto res = g_orig_set_rtpc_id(rtpcId, val, gameObj, dur, curve, bypass);
     const std::uint64_t now_ms = NowMs();
     WwiseRecon::RecordObservedRtpc(rtpcId, val, now_ms);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    const auto d = g_dedup.Check({kSetRtpcId, rtpcId, 0, gameObj}, now_ms);
+    const auto d = g_dedup.Check({kSetRtpcId, rtpcId, 0, 0}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetRTPCValue(ID) rtpc=0x" << std::hex << rtpcId << " val=" << std::dec << val
@@ -468,6 +535,9 @@ wwise::AKRESULT Hook_SetRTPCValueByAnsi(const char* name, wwise::AkRtpcValue val
     if (name) {
         WwiseRecon::RecordObservedRtpc(WwiseFnv1_32(name), val, now_ms);
     }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const std::uint32_t name_hash =
         name ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(name)) : 0u;
@@ -485,6 +555,9 @@ wwise::AKRESULT Hook_SetStateById(wwise::AkStateGroupID group, wwise::AkStateID 
     const auto res = g_orig_set_state_id(group, state);
     const std::uint64_t now_ms = NowMs();
     WwiseRecon::RecordObservedState(group, state, now_ms);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const auto d = g_dedup.Check({kSetStateId, group, state, 0}, now_ms);
     if (d.should_log) {
@@ -500,6 +573,9 @@ wwise::AKRESULT Hook_SetStateByAnsi(const char* group, const char* state) {
     if (group && state) {
         WwiseRecon::RecordObservedState(WwiseFnv1_32(group), WwiseFnv1_32(state), NowMs());
     }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     std::ostringstream oss;
     oss << "SetState(ANSI) group=\"" << (group ? group : "<null>") << "\" state=\""
@@ -513,8 +589,11 @@ wwise::AKRESULT Hook_SetSwitchById(wwise::AkSwitchGroupID group, wwise::AkSwitch
     const auto res = g_orig_set_switch_id(group, sw, gameObj);
     const std::uint64_t now_ms = NowMs();
     WwiseRecon::RecordObservedSwitch(group, sw, now_ms);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    const auto d = g_dedup.Check({kSetSwitchId, group, sw, gameObj}, now_ms);
+    const auto d = g_dedup.Check({kSetSwitchId, group, sw, 0}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetSwitch(ID) group=0x" << std::hex << group << " switch=0x" << sw
@@ -530,6 +609,9 @@ wwise::AKRESULT Hook_SetSwitchByAnsi(const char* group, const char* sw,
     if (group && sw) {
         WwiseRecon::RecordObservedSwitch(WwiseFnv1_32(group), WwiseFnv1_32(sw), NowMs());
     }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     std::ostringstream oss;
     oss << "SetSwitch(ANSI) group=\"" << (group ? group : "<null>") << "\" switch=\""
@@ -543,9 +625,13 @@ wwise::AKRESULT Hook_SetGameObjectAuxSendValues(wwise::AkGameObjectID gameObj,
                                                 wwise::AkUInt32 count) {
     const auto res = g_orig_set_aux_sends(gameObj, sends, count);
     WwiseRecon::RecordCapturedEnvAuxSends(gameObj, sends, count, NowMs());
+    if (gameObj != kEdmpOwnGameObjectId && !g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const std::uint32_t first_bus = (sends && count > 0) ? sends[0].auxBusID : 0u;
-    const auto d = g_dedup.Check({kSetAuxSends, first_bus, count, gameObj}, NowMs());
+    const std::uint64_t dedup_obj = (gameObj == kEdmpOwnGameObjectId) ? gameObj : 0u;
+    const auto d = g_dedup.Check({kSetAuxSends, first_bus, count, dedup_obj}, NowMs());
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetGameObjectAuxSendValues gameObj=0x" << std::hex << gameObj
@@ -593,6 +679,10 @@ void LogBankLoad(const char* tag, const void* data, wwise::AkUInt32 size, wwise:
         oss << " buses=" << std::dec << buses.size();
     }
     WriteLogLocked(oss.str());
+
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return;
+    }
 
     for (const auto& entry : buses) {
         std::ostringstream bss;
@@ -695,6 +785,9 @@ wwise::AKRESULT Hook_SetListeners(wwise::AkGameObjectID emitterId,
     if (res == wwise::AK_Success && listenerIds && count > 0u) {
         WwiseRecon::RecordCapturedListener(listenerIds[0]);
     }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const wwise::AkGameObjectID first =
         (listenerIds && count > 0u) ? listenerIds[0] : wwise::AK_INVALID_GAME_OBJECT;
@@ -714,6 +807,9 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
     const auto res = g_orig_add_listener(emitterId, listenerId);
     if (res == wwise::AK_Success) {
         WwiseRecon::RecordCapturedListener(listenerId);
+    }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const auto d = g_dedup.Check({kAddListener, 0u, 0u, listenerId}, NowMs());
@@ -818,6 +914,9 @@ wwise::AKRESULT Hook_LoadBankWide(const wwise::AkOSChar* name, wwise::AkBankID& 
 
 wwise::AKRESULT Hook_LoadBankId(wwise::AkBankID bankId) {
     const auto res = g_orig_load_bank_id(bankId);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const auto d = g_dedup.Check({kLoadBankId, bankId, 0u, 0u}, NowMs());
     if (d.should_log) {
@@ -864,9 +963,20 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
         g_start_ms = NowMs();
-        g_dedup = ReconDeduplicator(cfg.recon_dedup_window_ms);
+        g_last_flush_ms = g_start_ms;
+        g_log_bytes_written = 0u;
+        g_last_log_message.clear();
+        g_last_log_repeat_count = 0u;
+        g_log_path = cfg.log_path;
+        const std::uint32_t max_mb = std::clamp(cfg.max_log_size_mb, 1u, 100u);
+        g_max_log_bytes = static_cast<std::uint64_t>(max_mb) * 1024ULL * 1024ULL;
+        g_verbose_hooks.store(cfg.recon_verbose_hooks, std::memory_order_release);
+        g_dedup = ReconDeduplicator(cfg.recon_dedup_window_ms, 16384u);
         g_log_stream.open(cfg.log_path, std::ios::out | std::ios::trunc);
-        WriteLogLocked("EDMP Recon initialized");
+        std::ostringstream init_oss;
+        init_oss << "EDMP Recon initialized (verboseHooks="
+                 << (cfg.recon_verbose_hooks ? 1 : 0) << ", maxLogMB=" << max_mb << ")";
+        WriteLogLocked(init_oss.str());
     }
 
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
@@ -971,9 +1081,16 @@ void WwiseRecon::Uninstall() {
 
     std::lock_guard<std::mutex> lk(g_log_mutex);
     WriteLogLocked("EDMP Recon shut down cleanly");
+    FlushRepeatSummaryLocked();
     if (g_log_stream.is_open()) {
+        g_log_stream.flush();
         g_log_stream.close();
     }
+    g_verbose_hooks.store(false, std::memory_order_release);
+    g_log_bytes_written = 0u;
+    g_last_log_message.clear();
+    g_last_log_repeat_count = 0u;
+    g_log_path.clear();
     g_dedup.Clear();
     g_captured_listener_id.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     g_observed_game_event.store(false, std::memory_order_release);
@@ -988,6 +1105,11 @@ void WwiseRecon::Uninstall() {
 void WwiseRecon::LogLine(const std::string& line) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
     WriteLogLocked(line);
+}
+
+void WwiseRecon::SetLogRotationThresholdBytes(std::uint64_t max_bytes) noexcept {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    g_max_log_bytes = max_bytes;
 }
 
 bool WwiseRecon::IsInstalled() noexcept { return g_installed.load(std::memory_order_acquire); }

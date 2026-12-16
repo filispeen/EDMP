@@ -137,6 +137,7 @@ public:
     static bool Install(const WwiseApi& api, const Config& cfg);
     static void Uninstall();
     static void LogLine(const std::string& line);
+    static void SetLogRotationThresholdBytes(std::uint64_t max_bytes) noexcept;
     static bool IsInstalled() noexcept;
 
     // Safely dumps leading machine-code bytes of a resolved Wwise export into edmp_recon.log.

@@ -168,10 +168,15 @@ Config ParseConfigString(std::string_view ini_text) {
         if (current_section.empty() || current_section == "general") {
             if (key == "recon_enabled") {
                 cfg.recon_enabled = ParseBool(val, cfg.recon_enabled);
+            } else if (key == "recon_verbose_hooks") {
+                cfg.recon_verbose_hooks = ParseBool(val, cfg.recon_verbose_hooks);
             } else if (key == "log_path" && !val.empty()) {
                 cfg.log_path = std::string(val);
             } else if (key == "recon_dedup_window_ms") {
                 cfg.recon_dedup_window_ms = ParseUint<std::uint32_t>(val, cfg.recon_dedup_window_ms);
+            } else if (key == "max_log_size_mb") {
+                cfg.max_log_size_mb =
+                    std::clamp(ParseUint<std::uint32_t>(val, cfg.max_log_size_mb), 1u, 100u);
             } else if (key == "debug_test_tone") {
                 cfg.debug_test_tone = ParseBool(val, cfg.debug_test_tone);
             } else if (key == "volume") {
@@ -259,9 +264,19 @@ Config LoadConfig(const std::filesystem::path& ini_path) {
         cfg.recon_enabled = ParseBool(env_buf, cfg.recon_enabled);
         std::free(env_buf);
     }
+    char* verbose_buf = nullptr;
+    std::size_t verbose_len = 0;
+    if (_dupenv_s(&verbose_buf, &verbose_len, "EDMP_RECON_VERBOSE") == 0 &&
+        verbose_buf != nullptr) {
+        cfg.recon_verbose_hooks = ParseBool(verbose_buf, cfg.recon_verbose_hooks);
+        std::free(verbose_buf);
+    }
 #else
     if (const char* env_val = std::getenv("EDMP_RECON"); env_val != nullptr) {
         cfg.recon_enabled = ParseBool(env_val, cfg.recon_enabled);
+    }
+    if (const char* env_verbose = std::getenv("EDMP_RECON_VERBOSE"); env_verbose != nullptr) {
+        cfg.recon_verbose_hooks = ParseBool(env_verbose, cfg.recon_verbose_hooks);
     }
 #endif
 
@@ -281,8 +296,10 @@ std::string SerializeConfig(const Config& cfg) {
     oss << std::fixed << std::setprecision(3);
     oss << "[General]\n";
     oss << "recon_enabled = " << (cfg.recon_enabled ? "true" : "false") << "\n";
+    oss << "recon_verbose_hooks = " << (cfg.recon_verbose_hooks ? "true" : "false") << "\n";
     oss << "log_path = " << (cfg.log_path.empty() ? "edmp_recon.log" : cfg.log_path) << "\n";
     oss << "recon_dedup_window_ms = " << cfg.recon_dedup_window_ms << "\n";
+    oss << "max_log_size_mb = " << std::clamp(cfg.max_log_size_mb, 1u, 100u) << "\n";
     oss << "debug_test_tone = " << (cfg.debug_test_tone ? "true" : "false") << "\n";
     oss << "volume = " << std::clamp(cfg.volume, 0.0f, 1.0f) << "\n\n";
 
