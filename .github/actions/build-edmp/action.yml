@@ -1,0 +1,73 @@
+name: Build EDMP
+description: Set up MSVC, configure CMake, build EDMP, and optionally run tests.
+
+inputs:
+  edmp-version:
+    description: Version string passed to -DEDMP_VERSION
+    required: true
+  build-target:
+    description: Optional CMake target (leave empty to build all targets)
+    required: false
+    default: ''
+  run-tests:
+    description: Whether to run ctest after building
+    required: false
+    default: 'true'
+  debug-build:
+    description: 'Whether to emit Release debug symbols (.pdb/.map)'
+    required: false
+    default: 'false'
+  enable-ltcg:
+    description: 'Whether to enable MSVC Whole Program Optimization (/GL + /LTCG) for release DLLs'
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up MSVC environment
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+
+    - name: Set up sccache
+      uses: hendrikmuhs/ccache-action@v1
+      with:
+        variant: sccache
+        key: ${{ runner.os }}-dbg${{ inputs.debug-build }}-ltcg${{ inputs.enable-ltcg }}-${{ github.ref_name }}
+        restore-keys: |
+          sccache-${{ runner.os }}-dbg${{ inputs.debug-build }}-ltcg${{ inputs.enable-ltcg }}-${{ github.event.repository.default_branch }}-
+          sccache-${{ runner.os }}-dbg${{ inputs.debug-build }}-ltcg${{ inputs.enable-ltcg }}-
+          sccache-${{ runner.os }}-dbg${{ inputs.debug-build }}-
+        max-size: 2G
+
+    - name: Configure CMake
+      shell: pwsh
+      env:
+        EDMP_VERSION: ${{ inputs.edmp-version }}
+        DEBUG_BUILD: ${{ inputs.debug-build }}
+        ENABLE_LTCG: ${{ inputs.enable-ltcg }}
+      run: |
+        $ltcgFlag = if ($env:ENABLE_LTCG -eq 'true') { 'ON' } else { 'OFF' }
+        if ($env:DEBUG_BUILD -eq 'true') {
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDMP_VERSION="$env:EDMP_VERSION" -DEDMP_ENABLE_LTCG=$ltcgFlag -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_C_FLAGS_RELEASE="/MD /O2 /Ob2 /DNDEBUG /Z7" -DCMAKE_CXX_FLAGS_RELEASE="/MD /O2 /Ob2 /DNDEBUG /Z7" -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="/DEBUG /OPT:REF /OPT:ICF /MAP /PDBALTPATH:%_PDB%"
+        } else {
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DEDMP_VERSION="$env:EDMP_VERSION" -DEDMP_ENABLE_LTCG=$ltcgFlag -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+        }
+
+    - name: Build EDMP (Release)
+      shell: pwsh
+      env:
+        BUILD_TARGET: ${{ inputs.build-target }}
+      run: |
+        if (-not [string]::IsNullOrWhiteSpace($env:BUILD_TARGET)) {
+          cmake --build build --target "$env:BUILD_TARGET" --parallel
+        } else {
+          cmake --build build --parallel
+        }
+
+    - name: Run Tests
+      if: inputs.run-tests == 'true'
+      shell: pwsh
+      run: |
+        ctest --test-dir build --parallel --output-on-failure
