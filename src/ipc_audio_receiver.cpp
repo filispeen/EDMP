@@ -19,7 +19,7 @@ bool IpcAudioReceiver::Open(std::uint32_t default_sample_rate, std::uint32_t cap
         return false;
     }
     if (default_sample_rate < 8000u || default_sample_rate > 384000u) {
-        default_sample_rate = 48000u;
+        return false;
     }
 
 #ifdef _WIN32
