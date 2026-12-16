@@ -1,0 +1,322 @@
+name: Release
+
+on:
+  workflow_call:
+    inputs:
+      prerelease:
+        description: 'Whether this release is a pre-release'
+        type: boolean
+        required: false
+        default: false
+      has-artifact:
+        description: 'Whether staged binaries were pre-built by CI'
+        type: boolean
+        required: false
+        default: true
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Publish as pre-release'
+        type: boolean
+        required: false
+        default: false
+      has-artifact:
+        description: 'Whether staged binaries were pre-built by CI'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build and Publish Release
+    runs-on: windows-latest
+    env:
+      HAS_NEXUSMODS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+
+    steps:
+      - name: Validate Tag Ref
+        shell: pwsh
+        run: |
+          if ('${{ github.ref_type }}' -ne 'tag' -or -not ('${{ github.ref_name }}' -like 'v*')) {
+            throw "Release workflow must run on a version tag (vX.Y.Z or vX.Y.Z-rcN). Got: ${{ github.ref_type }}/${{ github.ref_name }}"
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Read tag message
+        id: tagmsg
+        shell: pwsh
+        env:
+          NEXUS_MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          git fetch --depth=1 origin "+refs/tags/${tag}:refs/tags/${tag}"
+          $rawMsg = (git tag -l --format='%(contents)' $tag | Out-String).Trim()
+          if (-not $rawMsg) { $rawMsg = "EDMP Release $tag" }
+          Set-Content -Path "tag-message-raw.md" -Value $rawMsg -Encoding utf8
+          $nexusModId = "$env:NEXUS_MOD_ID".Trim()
+          if ($nexusModId -match '^\d+$') {
+            $nexusNotice = "If you'd like to support me, please download the mod from [Nexus Mods](https://www.nexusmods.com/elitedangerous/mods/$($nexusModId)?tab=files)."
+            $msg = "$nexusNotice`n`n$rawMsg"
+          } else {
+            $msg = $rawMsg
+          }
+          Set-Content -Path "tag-message.md" -Value $msg -Encoding utf8
+          Write-Host "Tag message:"
+          Write-Host $msg
+
+      - name: Build EDMP (Release)
+        if: ${{ !inputs.has-artifact }}
+        uses: ./.github/actions/build-edmp
+        with:
+          edmp-version: ${{ github.ref_name }}
+          build-target: edmp_stage
+          run-tests: 'false'
+          debug-build: 'true'
+          enable-ltcg: 'true'
+
+      - name: Download Staged Binaries
+        if: ${{ inputs.has-artifact }}
+        uses: actions/download-artifact@v4
+        with:
+          name: edmp-stage-binaries
+          path: build/stage
+
+      - name: Prepare Release Package
+        id: package
+        shell: pwsh
+        env:
+          NEXUS_MOD_ID: ${{ vars.NEXUSMODS_MOD_ID }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $pkgDir = "EDMP-package"
+          New-Item -ItemType Directory -Path "$pkgDir/edpe_plugins" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$pkgDir/standalone" -Force | Out-Null
+
+          if (-not (Test-Path "build/stage/EDMP.dll")) {
+            throw "Required staged binary not found: build/stage/EDMP.dll"
+          }
+          if (-not (Test-Path "build/stage/standalone/version.dll")) {
+            throw "Required staged binary not found: build/stage/standalone/version.dll"
+          }
+          if (-not (Test-Path "edmp.ini")) {
+            throw "Required configuration file not found: edmp.ini"
+          }
+          if (-not (Test-Path "README.md")) {
+            throw "Required documentation file not found: README.md"
+          }
+
+          # Copy staged runtime DLLs (EDPE plugin + standalone version.dll proxy)
+          Copy-Item "build/stage/EDMP.dll" -Destination "$pkgDir/edpe_plugins/EDMP.dll" -Force
+          Copy-Item "build/stage/standalone/version.dll" -Destination "$pkgDir/standalone/version.dll" -Force
+
+          # Copy documentation and default configuration
+          Copy-Item "README.md" -Destination "$pkgDir/README.md" -Force
+          Copy-Item "edmp.ini" -Destination "$pkgDir/edmp.ini" -Force
+          Copy-Item "edmp.ini" -Destination "$pkgDir/edpe_plugins/edmp.ini" -Force
+          Copy-Item "edmp.ini" -Destination "$pkgDir/standalone/edmp.ini" -Force
+
+          $archiveName = "EDMP($tag).zip"
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath $archiveName -Force
+
+          # Generate SHA256 checksum and sidecar file
+          $sha256 = (Get-FileHash -Path $archiveName -Algorithm SHA256).Hash
+          $shaFile = "$archiveName.sha256"
+          Set-Content -Path $shaFile -Value "$sha256  $archiveName" -Encoding ascii
+
+          # Package debug symbols (.pdb/.map) separately for crash/issue analysis
+          $symbolsDir = "EDMP-symbols"
+          New-Item -ItemType Directory -Path "$symbolsDir/standalone" -Force | Out-Null
+
+          foreach ($symFile in @("EDMP.pdb", "EDMP.map", "standalone/version.pdb", "standalone/version.map")) {
+            $symPath = Join-Path "build/stage" $symFile
+            if (-not (Test-Path $symPath)) {
+              throw "Required symbol file not found: $symPath"
+            }
+            Copy-Item $symPath -Destination (Join-Path $symbolsDir $symFile) -Force
+          }
+
+          $symbolsArchiveName = "EDMP($tag)-DEBUG.zip"
+          $symbolsReadmeLines = @(
+            "$symbolsArchiveName contains debug symbol files (EDMP.pdb, EDMP.map, standalone/version.pdb, and standalone/version.map) for EDMP $tag."
+            ""
+            "In most cases, you do NOT need to download or install this archive."
+            "It is only needed by the developer to analyze crashes or issues reported by users."
+            ""
+            "If a developer asks you to use it while troubleshooting a crash:"
+            "1. Extract EDMP.pdb into edpe_plugins/ next to EDMP.dll (or standalone/version.pdb next to version.dll in standalone mode)."
+            "2. Reproduce the issue and attach edmp_recon.log / edpe.log."
+          )
+          Set-Content -Path "$symbolsDir/README.txt" -Value ($symbolsReadmeLines -join "`r`n") -Encoding utf8
+
+          Compress-Archive -Path "$symbolsDir/*" -DestinationPath $symbolsArchiveName -Force
+          Write-Host "Created symbols archive: $symbolsArchiveName"
+
+          Write-Host "Created archive: $archiveName (SHA-256: $sha256)"
+          $cleanVersion = $tag -replace '^v', ''
+          $tagMsg = if (Test-Path "tag-message.md") { (Get-Content -Path "tag-message.md" -Raw -Encoding utf8).Trim() } else { "EDMP Release $tag" }
+          $nexusChangelog = if (Test-Path "tag-message-raw.md") { (Get-Content -Path "tag-message-raw.md" -Raw -Encoding utf8).Trim() } else { $tagMsg }
+          $nexusModInput = "$env:NEXUS_MOD_ID".Trim()
+          $nexusV3ModId = ""
+          $nexusWebModId = ""
+          if ($nexusModInput -match '^\d+$') {
+            $modNum = [int64]$nexusModInput
+            if ($modNum -ge 4294967296) {
+              $nexusV3ModId = $nexusModInput
+              $nexusWebModId = [string]($modNum % [int64]4294967296)
+            } else {
+              $nexusWebModId = $nexusModInput
+              try {
+                $modResp = Invoke-RestMethod -Uri "https://api.nexusmods.com/v3/games/elitedangerous/mods/$nexusWebModId" -Headers @{ "User-Agent" = "EDMP-Release/1.0" }
+                if ($modResp.data.id) {
+                  $nexusV3ModId = [string]$modResp.data.id
+                }
+              } catch {
+                Write-Warning "Failed to resolve Nexus v3 mod ID via API, falling back to computed UID: $_"
+              }
+              if (-not $nexusV3ModId) {
+                $nexusV3ModId = [string]([int64]3416 * [int64]4294967296 + $modNum)
+              }
+            }
+            Write-Host "Resolved Nexus Mods IDs: web=$nexusWebModId, v3=$nexusV3ModId"
+          }
+          $symbolsTipLines = @("> [!TIP]") + ($symbolsReadmeLines | ForEach-Object { if ($_ -eq "") { ">" } else { "> $_" } })
+          $releaseBody = "$tagMsg`n`n$($symbolsTipLines -join "`n")"
+          Set-Content -Path "release-body.md" -Value $releaseBody -Encoding utf8
+          $delim = "NEXUS_EOF_$([guid]::NewGuid().ToString('N'))"
+          "archive_name=$archiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha_file=$shaFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "symbols_archive_name=$symbolsArchiveName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "nexus_v3_mod_id=$nexusV3ModId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "nexus_web_mod_id=$nexusWebModId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "clean_version=$cleanVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "changelog<<$delim`n$nexusChangelog`n$delim" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        id: release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: |
+            ${{ steps.package.outputs.archive_name }}
+            ${{ steps.package.outputs.sha_file }}
+            ${{ steps.package.outputs.symbols_archive_name }}
+          name: ${{ (inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha')) && format('EDMP {0} (Pre-release)', github.ref_name) || format('EDMP {0}', github.ref_name) }}
+          tag_name: ${{ github.ref_name }}
+          body_path: release-body.md
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
+          make_latest: ${{ (inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha')) && 'false' || 'true' }}
+
+      - name: Upload Release to Nexus Mods
+        id: nexus
+        if: >-
+          env.HAS_NEXUSMODS_API_KEY == 'true' &&
+          vars.NEXUSMODS_FILE_ID != '' &&
+          github.ref_type == 'tag' &&
+          !(inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha'))
+        continue-on-error: true
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ vars.NEXUSMODS_FILE_ID }}
+          mod_id: ${{ steps.package.outputs.nexus_v3_mod_id }}
+          filename: ${{ steps.package.outputs.archive_name }}
+          version: ${{ steps.package.outputs.clean_version }}
+          display_name: EDMP(V${{ steps.package.outputs.clean_version }})
+          description: Automated release from GitHub (${{ steps.release.outputs.url }})
+          category: main
+          archive_existing_version: 'false'
+          update_mod_version: 'true'
+          changelog: ${{ steps.package.outputs.nexus_v3_mod_id != '' && steps.package.outputs.changelog || '' }}
+
+      - name: Notify Discord (#releases-and-roadmap)
+        shell: pwsh
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_RELEASE_CHANNEL_ID }}
+          NOTIFY_ROLE_ID: ${{ env['notify-release-role'] || vars['notify-release-role'] || vars.NOTIFY_RELEASE_ROLE || secrets['notify-release-role'] || secrets.NOTIFY_RELEASE_ROLE }}
+          RELEASE_TAG: ${{ steps.package.outputs.tag }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive_name }}
+          ARCHIVE_SHA256: ${{ steps.package.outputs.sha256 }}
+          IS_PRERELEASE: ${{ inputs.prerelease || contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
+          NEXUS_MOD_ID: ${{ steps.package.outputs.nexus_web_mod_id || vars.NEXUSMODS_MOD_ID }}
+          NEXUS_OUTCOME: ${{ steps.nexus.outcome }}
+        run: |
+          if (-not $env:DISCORD_BOT_TOKEN -or -not $env:DISCORD_CHANNEL_ID) {
+            Write-Host "DISCORD_BOT_TOKEN or DISCORD_RELEASE_CHANNEL_ID not set; skipping Discord post."
+            return
+          }
+
+          $changelog = ""
+          if (Test-Path "tag-message.md") {
+            $changelog = (Get-Content -Path "tag-message.md" -Raw -Encoding utf8).Trim()
+          }
+          if ($changelog.Length -gt 3500) {
+            $changelog = $changelog.Substring(0, 3500) + "`n..."
+          }
+
+          $isPre = ($env:IS_PRERELEASE -eq "true")
+          $title = if ($isPre) { "EDMP $($env:RELEASE_TAG) (Pre-release)" } else { "EDMP $($env:RELEASE_TAG)" }
+          $color = if ($isPre) { 0xF39C12 } else { 0x2ECC71 }
+
+          $downloadValue = "[GitHub Release]($($env:RELEASE_URL))"
+          if ($env:NEXUS_OUTCOME -eq "success" -and -not ([string]::IsNullOrEmpty($env:NEXUS_MOD_ID))) {
+            $nexusUrl = "https://www.nexusmods.com/elitedangerous/mods/$($env:NEXUS_MOD_ID)?tab=files"
+            $downloadValue += " | [Nexus Mods]($nexusUrl)"
+          }
+
+          $payloadObj = @{
+            embeds = @(
+              @{
+                title = $title
+                url = $env:RELEASE_URL
+                description = $changelog
+                color = $color
+                fields = @(
+                  @{ name = "Archive"; value = "``$($env:ARCHIVE_NAME)``"; inline = $true }
+                  @{ name = "Download"; value = $downloadValue; inline = $true }
+                  @{ name = "SHA-256"; value = "``$($env:ARCHIVE_SHA256)``"; inline = $false }
+                )
+                footer = @{ text = "EDMP Automated Release" }
+              }
+            )
+          }
+          $roleId = "$($env:NOTIFY_ROLE_ID)".Trim()
+          if ($roleId) {
+            $cleanRoleId = ($roleId -replace '[^\d]', '')
+            if ($cleanRoleId) {
+              $payloadObj.content = "<@&$cleanRoleId>"
+              $payloadObj.allowed_mentions = @{ roles = @($cleanRoleId) }
+            } else {
+              $payloadObj.content = $roleId
+            }
+          }
+          $payload = $payloadObj | ConvertTo-Json -Depth 6
+
+          $headers = @{
+            "Authorization" = "Bot $($env:DISCORD_BOT_TOKEN)"
+            "User-Agent"    = "EDMP-Release-Notifier/1.0"
+          }
+
+          try {
+            Invoke-RestMethod -Method Post `
+              -Uri "https://discord.com/api/v10/channels/$($env:DISCORD_CHANNEL_ID)/messages" `
+              -Headers $headers `
+              -ContentType "application/json; charset=utf-8" `
+              -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) | Out-Null
+            Write-Host "Posted release announcement to Discord channel $($env:DISCORD_CHANNEL_ID)."
+          } catch {
+            Write-Warning "Failed to notify Discord: $_"
+          }
