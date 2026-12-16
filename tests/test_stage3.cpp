@@ -31,6 +31,7 @@ struct MockWwiseState {
     edmp::wwise::AkUInt32 last_aux_count = 0u;
     edmp::wwise::AkAuxBusID last_aux_bus = 0u;
     float last_aux_gain = 0.0f;
+    edmp::wwise::AkAuxSendValue last_aux_sends[4]{};
     edmp::wwise::AKRESULT next_aux_result = edmp::wwise::AK_Success;
     edmp::wwise::AkGameObjectID last_bound_emitter = 0u;
     edmp::wwise::AkGameObjectID last_bound_listener = edmp::wwise::AK_INVALID_GAME_OBJECT;
@@ -142,6 +143,10 @@ edmp::wwise::AKRESULT MockSetGameObjectAuxSendValues(edmp::wwise::AkGameObjectID
     g_mock.last_aux_count = count;
     g_mock.last_aux_bus = (sends && count > 0u) ? sends[0].auxBusID : 0u;
     g_mock.last_aux_gain = (sends && count > 0u) ? sends[0].fControlValue : 0.0f;
+    for (edmp::wwise::AkUInt32 i = 0u; i < 4u; ++i) {
+        g_mock.last_aux_sends[i] =
+            (sends && i < count) ? sends[i] : edmp::wwise::AkAuxSendValue{};
+    }
     return (count > 0u) ? g_mock.next_aux_result : edmp::wwise::AK_Success;
 }
 
@@ -451,56 +456,83 @@ void TestLiveInitBusAutoRouting() {
     EDMP_CHECK(g_mock.seen_bank_ids[1] != g_mock.seen_bank_ids[2]);
     EDMP_CHECK(g_mock.seen_bank_ids[0] != g_mock.seen_bank_ids[6]);
 
-    // Test AutoEnvReverb mirroring: slewing, dwell hysteresis, Music/Direct dry, manual override
+    // Test AutoEnvReverb mirroring: multi-bus blending, energy-conserving crossfade, Music/Direct dry, manual override
     edmp::CapturedEnvAuxState env{};
-    env.count = 1u;
-    env.sends[0] = {0x78BE7A6Bu, 0.80f};
+    env.count = 2u;
+    env.sends[0] = {0x78BE7A6Bu, 0.60f};
+    env.sends[1] = {0x53E0172Fu, 0.40f};
     env.updated_ms = 5000u;
 
-    // Starting at SuitHelmet with wet scale 0.25 -> target gain = 0.20 (smoothly slewed up from 0)
-    engine.SetAutoEnvReverb(true, 0.25f);
-    engine.SyncAutoEnvReverb(env, 5050u);
+    // Starting at SuitHelmet with wet scale 0.20 -> targets 0.12 + 0.08 (slewed smoothly from 0)
+    engine.SetAutoEnvReverb(true, 0.20f);
+    engine.SyncAutoEnvReverb(env, 5025u);
     EDMP_CHECK(g_mock.set_aux_calls == 1);
-    EDMP_CHECK(g_mock.last_aux_count == 1u);
-    EDMP_CHECK(g_mock.last_aux_bus == 0x78BE7A6Bu);
-    EDMP_CHECK(g_mock.last_aux_gain < 0.05f);  // slewed, did not jump to 0.20 in one tick
+    EDMP_CHECK(g_mock.last_aux_count == 2u);
+    EDMP_CHECK(g_mock.last_aux_sends[0].auxBusID == 0x78BE7A6Bu);
+    EDMP_CHECK(g_mock.last_aux_sends[1].auxBusID == 0x53E0172Fu);
+    EDMP_CHECK(g_mock.last_aux_sends[0].fControlValue + g_mock.last_aux_sends[1].fControlValue <
+               0.05f);  // slewed, did not jump to 0.20 in one tick
 
-    // Drive ticks until slewing reaches target 0.20
-    for (int i = 1; i <= 12; ++i) {
-        engine.SyncAutoEnvReverb(env, 5050u + static_cast<std::uint64_t>(i) * 25u);
+    // Drive ticks (25ms each for 1000ms) until both buses reach targets (0.12 + 0.08 = 0.20)
+    std::uint64_t t_ms = 5025u;
+    for (int i = 0; i < 40; ++i) {
+        t_ms += 25u;
+        env.updated_ms = t_ms;
+        engine.SyncAutoEnvReverb(env, t_ms);
     }
-    EDMP_CHECK(std::fabs(g_mock.last_aux_gain - 0.20f) < 0.01f);
-    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x78BE7A6Bu);
+    EDMP_CHECK(g_mock.last_aux_count == 2u);
+    EDMP_CHECK(std::fabs(g_mock.last_aux_sends[0].fControlValue - 0.12f) < 0.01f);
+    EDMP_CHECK(std::fabs(g_mock.last_aux_sends[1].fControlValue - 0.08f) < 0.01f);
+    auto auto_snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(auto_snap.auto_env_active_count == 2u);
+    EDMP_CHECK(auto_snap.auto_env_active_bus_id == 0x78BE7A6Bu);
+    EDMP_CHECK(std::fabs(auto_snap.auto_env_active_gain - 0.20f) < 0.01f);
 
-    // Bus-switch dwell (600ms): brief candidate switch is ignored before 600ms, accepted at >= 600ms
-    env.sends[0] = {0x64F359CCu, 0.80f};
-    env.updated_ms = 5500u;
-    engine.SyncAutoEnvReverb(env, 5500u);
-    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x78BE7A6Bu);
-    engine.SyncAutoEnvReverb(env, 6000u);
-    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x78BE7A6Bu);
-    engine.SyncAutoEnvReverb(env, 6150u);
-    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
+    // Smooth room-to-room crossfade without wet spike: transition to 0x64F359CC@1.00
+    env.count = 1u;
+    env.sends[0] = {0x64F359CCu, 1.00f};
+    env.sends[1] = {};
+    bool saw_simultaneous_crossfade = false;
+    for (int i = 0; i < 40; ++i) {
+        t_ms += 25u;
+        env.updated_ms = t_ms;
+        engine.SyncAutoEnvReverb(env, t_ms);
+        float wet_sum = 0.0f;
+        for (edmp::wwise::AkUInt32 j = 0u; j < g_mock.last_aux_count && j < 4u; ++j) {
+            wet_sum += g_mock.last_aux_sends[j].fControlValue;
+        }
+        EDMP_CHECK(wet_sum <= 0.2005f);  // strict energy conservation on every tick
+        if (i == 3 && g_mock.last_aux_count >= 2u) {
+            saw_simultaneous_crossfade = true;
+        }
+    }
+    EDMP_CHECK(saw_simultaneous_crossfade);
+    EDMP_CHECK(g_mock.last_aux_count == 1u);
     EDMP_CHECK(g_mock.last_aux_bus == 0x64F359CCu);
+    EDMP_CHECK(std::fabs(g_mock.last_aux_gain - 0.20f) < 0.01f);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
 
     // Stale (> 3000ms) clears auto env send
-    engine.SyncAutoEnvReverb(env, 9000u);
+    engine.SyncAutoEnvReverb(env, t_ms + 3500u);
     EDMP_CHECK(g_mock.last_aux_count == 0u);
     EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0u);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_count == 0u);
 
     // Re-apply then switch to Music -> Music clears auto env send and stays dry
-    env.updated_ms = 9100u;
-    engine.SyncAutoEnvReverb(env, 9200u);
+    t_ms += 3600u;
+    env.updated_ms = t_ms;
+    engine.SyncAutoEnvReverb(env, t_ms + 100u);
     EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Music));
     EDMP_CHECK(g_mock.last_aux_count == 0u);
-    engine.SyncAutoEnvReverb(env, 9250u);
+    engine.SyncAutoEnvReverb(env, t_ms + 150u);
     EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0u);
 
     // Switch to Cockpit, apply, then switch to Direct -> Direct clears auto env send
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
-    env.updated_ms = 9300u;
-    engine.SyncAutoEnvReverb(env, 9300u);
+    t_ms += 200u;
+    env.updated_ms = t_ms;
+    engine.SyncAutoEnvReverb(env, t_ms);
     EDMP_CHECK(engine.GetTelemetrySnapshot(false).auto_env_active_bus_id == 0x64F359CCu);
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Direct));
     EDMP_CHECK(g_mock.last_aux_count == 0u);
@@ -510,7 +542,7 @@ void TestLiveInitBusAutoRouting() {
     EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
     EDMP_CHECK(engine.SetExperimentalAuxSend(true, 0x31E1F146u, 0.50f));
     const int aux_calls_after_manual = g_mock.set_aux_calls;
-    engine.SyncAutoEnvReverb(env, 9350u);
+    engine.SyncAutoEnvReverb(env, t_ms + 50u);
     EDMP_CHECK(g_mock.set_aux_calls == aux_calls_after_manual);
     EDMP_CHECK(g_mock.last_aux_bus == 0x31E1F146u);
 
@@ -638,6 +670,14 @@ void TestListenerRelative3DAndDynamicDspAndConfigSave() {
     engine.SyncListenerPosition(ltf);
     EDMP_CHECK(g_mock.set_position_calls == 2);  // snapped back to listener
     EDMP_CHECK(std::fabs(g_mock.last_position.position.X - 100.0f) < 1e-3f);
+
+    // In non-Direct routed mode with 3D disabled, moving listener keeps EDMP emitter co-located
+    ltf.transform.position.X = 110.0f;
+    engine.SyncListenerPosition(ltf);
+    EDMP_CHECK(g_mock.set_position_calls == 3);
+    EDMP_CHECK(std::fabs(g_mock.last_position.position.X - 110.0f) < 1e-3f);
+    engine.SyncListenerPosition(ltf);
+    EDMP_CHECK(g_mock.set_position_calls == 3);  // stationary -> deduped
 
     // Debounced INI config save
     edmp::Config out_cfg{};

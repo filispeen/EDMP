@@ -168,15 +168,10 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     initialized_ = true;
     initialized_atomic_.store(true, std::memory_order_release);
     bank_generation_ = 0u;
-    auto_env_applied_count_ = 0u;
-    auto_env_pending_bus_id_ = 0u;
-    auto_env_pending_since_ms_ = 0u;
-    auto_env_smoothed_gain_ = 0.0f;
+    ResetAutoEnvStateLocked();
     auto_env_reverb_enabled_atomic_.store(cfg.auto_env_reverb, std::memory_order_release);
     auto_env_reverb_scale_atomic_.store(std::clamp(cfg.auto_env_reverb_scale, 0.0f, 1.0f),
                                         std::memory_order_release);
-    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
     vacuum_depth_ = 0.0f;
     helmet_on_ = false;
     last_applied_3d_ = false;
@@ -347,6 +342,21 @@ void EdmpEngine::MarkConfigDirtyLocked() noexcept {
     config_dirty_anchor_ms_ = 0u;
 }
 
+void EdmpEngine::ResetAutoEnvStateLocked() noexcept {
+    auto_env_applied_count_ = 0u;
+    auto_env_current_count_ = 0u;
+    auto_env_last_tick_ms_ = 0u;
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
+        auto_env_applied_sends_[i] = CapturedAuxSend{};
+        auto_env_current_sends_[i] = CapturedAuxSend{};
+        auto_env_active_bus_ids_atomic_[i].store(0u, std::memory_order_release);
+        auto_env_active_gains_atomic_[i].store(0.0f, std::memory_order_release);
+    }
+    auto_env_active_count_atomic_.store(0u, std::memory_order_release);
+    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
+    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+}
+
 void EdmpEngine::StopCurrentPlaybackLocked() {
     if (playing_id_ != wwise::AK_INVALID_PLAYING_ID) {
         if (using_direct_source_ && api_.StopSourcePlugin) {
@@ -376,12 +386,7 @@ bool EdmpEngine::StartDirectPlaybackLocked(SourcePluginArgOrder order) {
         if (api_.SetGameObjectAuxSendValues) {
             api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), nullptr, 0u);
         }
-        auto_env_applied_count_ = 0u;
-        auto_env_pending_bus_id_ = 0u;
-        auto_env_pending_since_ms_ = 0u;
-        auto_env_smoothed_gain_ = 0.0f;
-        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+        ResetAutoEnvStateLocked();
     }
     direct_arg_order_ = order;
     source_arg_order_atomic_.store(static_cast<std::uint8_t>(order), std::memory_order_release);
@@ -416,12 +421,7 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
         if (api_.SetGameObjectAuxSendValues) {
             api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), nullptr, 0u);
         }
-        auto_env_applied_count_ = 0u;
-        auto_env_pending_bus_id_ = 0u;
-        auto_env_pending_since_ms_ = 0u;
-        auto_env_smoothed_gain_ = 0.0f;
-        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+        ResetAutoEnvStateLocked();
     }
 
     if (!api_.LoadBankMemoryCopy || !api_.PostEventById) {
@@ -617,12 +617,7 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
     }
 
     aux_send_enabled_atomic_.store(true, std::memory_order_release);
-    auto_env_applied_count_ = 0u;
-    auto_env_pending_bus_id_ = 0u;
-    auto_env_pending_since_ms_ = 0u;
-    auto_env_smoothed_gain_ = 0.0f;
-    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    ResetAutoEnvStateLocked();
     return true;
 }
 
@@ -640,12 +635,7 @@ void EdmpEngine::SetAutoEnvReverb(bool enabled, float wet_scale) {
         if (initialized_ && api_.SetGameObjectAuxSendValues) {
             api_.SetGameObjectAuxSendValues(TargetGameObjectLocked(), nullptr, 0u);
         }
-        auto_env_applied_count_ = 0u;
-        auto_env_pending_bus_id_ = 0u;
-        auto_env_pending_since_ms_ = 0u;
-        auto_env_smoothed_gain_ = 0.0f;
-        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+        ResetAutoEnvStateLocked();
     }
 }
 
@@ -667,38 +657,13 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
     auto clear_auto_sends = [&]() {
         if (auto_env_applied_count_ > 0u) {
             api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
-            auto_env_applied_count_ = 0u;
         }
-        auto_env_pending_bus_id_ = 0u;
-        auto_env_pending_since_ms_ = 0u;
-        auto_env_smoothed_gain_ = 0.0f;
-        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+        ResetAutoEnvStateLocked();
     };
 
-    if (!fresh || env.sends[0].aux_bus_id == 0u) {
+    if (!fresh) {
         clear_auto_sends();
         return;
-    }
-
-    const std::uint32_t candidate_bus = env.sends[0].aux_bus_id;
-    std::uint32_t effective_bus = candidate_bus;
-    if (auto_env_applied_count_ > 0u && candidate_bus != auto_env_applied_sends_[0].aux_bus_id) {
-        if (auto_env_pending_bus_id_ != candidate_bus) {
-            auto_env_pending_bus_id_ = candidate_bus;
-            auto_env_pending_since_ms_ = now_ms;
-            effective_bus = auto_env_applied_sends_[0].aux_bus_id;
-        } else if (now_ms >= auto_env_pending_since_ms_ &&
-                   (now_ms - auto_env_pending_since_ms_) >= 600u) {
-            auto_env_pending_bus_id_ = 0u;
-            auto_env_pending_since_ms_ = 0u;
-            effective_bus = candidate_bus;
-        } else {
-            effective_bus = auto_env_applied_sends_[0].aux_bus_id;
-        }
-    } else {
-        auto_env_pending_bus_id_ = 0u;
-        auto_env_pending_since_ms_ = 0u;
     }
 
     const float scale =
@@ -710,54 +675,207 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
     if (helmet_on_) {
         env_scale *= 0.5f;
     }
-    const float target_gain = std::clamp(env.sends[0].gain * scale * env_scale, 0.0f, 1.0f);
-    if (target_gain <= 0.001f) {
+    const float max_wet = std::clamp(scale * env_scale, 0.0f, 1.0f);
+    if (max_wet <= 0.001f) {
         clear_auto_sends();
         return;
     }
 
-    const bool switching_bus =
-        (auto_env_applied_count_ == 0u || effective_bus != auto_env_applied_sends_[0].aux_bus_id);
-    if (switching_bus) {
-        auto_env_smoothed_gain_ = std::min(auto_env_smoothed_gain_, target_gain * 0.5f);
+    float dt_sec = 0.025f;
+    if (auto_env_last_tick_ms_ > 0u && now_ms > auto_env_last_tick_ms_) {
+        dt_sec = std::clamp(static_cast<float>(now_ms - auto_env_last_tick_ms_) * 0.001f, 0.010f,
+                            0.200f);
     }
+    auto_env_last_tick_ms_ = now_ms;
 
-    constexpr float kMaxStep = 0.025f;
-    const float diff = target_gain - auto_env_smoothed_gain_;
-    if (std::fabs(diff) <= kMaxStep) {
-        auto_env_smoothed_gain_ = target_gain;
-    } else {
-        auto_env_smoothed_gain_ += (diff > 0.0f) ? kMaxStep : -kMaxStep;
+    CapturedAuxSend targets[4]{};
+    std::uint32_t target_count = 0u;
+    const std::uint32_t raw_count = std::min<std::uint32_t>(env.count, 4u);
+    for (std::uint32_t i = 0u; i < raw_count; ++i) {
+        const std::uint32_t bus_id = env.sends[i].aux_bus_id;
+        const float raw_gain = env.sends[i].gain;
+        if (bus_id == 0u || !std::isfinite(raw_gain) || raw_gain <= 0.001f) {
+            continue;
+        }
+        const float g = std::clamp(raw_gain, 0.0f, 1.0f);
+        bool merged = false;
+        for (std::uint32_t j = 0u; j < target_count; ++j) {
+            if (targets[j].aux_bus_id == bus_id) {
+                targets[j].gain = std::clamp(targets[j].gain + g, 0.0f, 1.0f);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && target_count < 4u) {
+            targets[target_count++] = CapturedAuxSend{bus_id, g};
+        }
     }
-    const float next_gain = std::clamp(auto_env_smoothed_gain_, 0.0f, 1.0f);
-
-    const bool settled_change =
-        std::fabs(next_gain - target_gain) < 1e-5f &&
-        std::fabs(target_gain - auto_env_applied_sends_[0].gain) >= 0.002f;
-    if (!switching_bus && !settled_change &&
-        std::fabs(next_gain - auto_env_applied_sends_[0].gain) < 0.015f) {
+    if (target_count == 0u) {
+        clear_auto_sends();
         return;
     }
 
-    wwise::AkAuxSendValue send{};
-    send.listenerID = bound_listener_id_atomic_.load(std::memory_order_acquire);
-    send.auxBusID = effective_bus;
-    send.fControlValue = next_gain;
+    float raw_target_sum = 0.0f;
+    for (std::uint32_t i = 0u; i < target_count; ++i) {
+        raw_target_sum += targets[i].gain;
+    }
+    const float target_norm = (raw_target_sum > 1.0f) ? (1.0f / raw_target_sum) : 1.0f;
+    for (std::uint32_t i = 0u; i < target_count; ++i) {
+        targets[i].gain *= target_norm * max_wet;
+    }
 
-    const wwise::AKRESULT res = api_.SetGameObjectAuxSendValues(target_go, &send, 1u);
+    struct CrossfadeSlot {
+        std::uint32_t bus_id = 0u;
+        float current = 0.0f;
+        float target = 0.0f;
+        float next = 0.0f;
+    };
+    CrossfadeSlot slots[8]{};
+    std::uint32_t slot_count = 0u;
+
+    for (std::uint32_t i = 0u; i < auto_env_current_count_ && i < 4u; ++i) {
+        if (auto_env_current_sends_[i].aux_bus_id != 0u) {
+            slots[slot_count++] = CrossfadeSlot{auto_env_current_sends_[i].aux_bus_id,
+                                                auto_env_current_sends_[i].gain, 0.0f, 0.0f};
+        }
+    }
+    for (std::uint32_t i = 0u; i < target_count; ++i) {
+        bool found = false;
+        for (std::uint32_t j = 0u; j < slot_count; ++j) {
+            if (slots[j].bus_id == targets[i].aux_bus_id) {
+                slots[j].target = targets[i].gain;
+                found = true;
+                break;
+            }
+        }
+        if (!found && slot_count < 8u) {
+            slots[slot_count++] = CrossfadeSlot{targets[i].aux_bus_id, 0.0f, targets[i].gain, 0.0f};
+        }
+    }
+
+    const float attack_step = 0.25f * dt_sec;
+    const float release_step = 0.50f * dt_sec;
+
+    CrossfadeSlot active_slots[8]{};
+    std::uint32_t active_slot_count = 0u;
+    for (std::uint32_t i = 0u; i < slot_count; ++i) {
+        CrossfadeSlot& s = slots[i];
+        const float diff = s.target - s.current;
+        if (diff > 0.0f) {
+            s.next = s.current + std::min(diff, attack_step);
+        } else {
+            s.next = s.current - std::min(-diff, release_step);
+        }
+        s.next = std::clamp(s.next, 0.0f, max_wet);
+        if (s.next >= 0.002f || s.target >= 0.002f) {
+            active_slots[active_slot_count++] = s;
+        }
+    }
+
+    std::sort(active_slots, active_slots + active_slot_count,
+              [](const CrossfadeSlot& a, const CrossfadeSlot& b) {
+                  if (a.next != b.next) {
+                      return a.next > b.next;
+                  }
+                  if (a.target != b.target) {
+                      return a.target > b.target;
+                  }
+                  return a.bus_id < b.bus_id;
+              });
+
+    const std::uint32_t next_count = std::min<std::uint32_t>(active_slot_count, 4u);
+    float total_next = 0.0f;
+    for (std::uint32_t i = 0u; i < next_count; ++i) {
+        total_next += active_slots[i].next;
+    }
+    if (total_next > max_wet && total_next > 1e-6f) {
+        const float scale_cap = max_wet / total_next;
+        total_next = 0.0f;
+        for (std::uint32_t i = 0u; i < next_count; ++i) {
+            active_slots[i].next *= scale_cap;
+            total_next += active_slots[i].next;
+        }
+    }
+
+    auto_env_current_count_ = next_count;
+    for (std::uint32_t i = 0u; i < 4u; ++i) {
+        if (i < next_count) {
+            auto_env_current_sends_[i] = CapturedAuxSend{active_slots[i].bus_id, active_slots[i].next};
+        } else {
+            auto_env_current_sends_[i] = CapturedAuxSend{};
+        }
+    }
+
+    if (next_count == 0u) {
+        if (auto_env_applied_count_ > 0u) {
+            clear_auto_sends();
+        }
+        return;
+    }
+
+    auto find_applied_gain = [&](std::uint32_t bus_id, float& out_gain) noexcept -> bool {
+        for (std::uint32_t j = 0u; j < auto_env_applied_count_ && j < 4u; ++j) {
+            if (auto_env_applied_sends_[j].aux_bus_id == bus_id) {
+                out_gain = auto_env_applied_sends_[j].gain;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool should_apply = (next_count != auto_env_applied_count_);
+    if (!should_apply) {
+        for (std::uint32_t i = 0u; i < next_count; ++i) {
+            float prev_gain = 0.0f;
+            if (!find_applied_gain(active_slots[i].bus_id, prev_gain)) {
+                should_apply = true;
+                break;
+            }
+            const float delta = std::fabs(active_slots[i].next - prev_gain);
+            const bool settled_change =
+                std::fabs(active_slots[i].next - active_slots[i].target) < 1e-5f &&
+                delta >= 0.002f;
+            if (delta >= 0.008f || settled_change) {
+                should_apply = true;
+                break;
+            }
+        }
+    }
+    if (!should_apply) {
+        return;
+    }
+
+    const wwise::AkGameObjectID listener_id =
+        bound_listener_id_atomic_.load(std::memory_order_acquire);
+    wwise::AkAuxSendValue ak_sends[4]{};
+    for (std::uint32_t i = 0u; i < next_count; ++i) {
+        ak_sends[i].listenerID = listener_id;
+        ak_sends[i].auxBusID = active_slots[i].bus_id;
+        ak_sends[i].fControlValue = active_slots[i].next;
+    }
+
+    const wwise::AKRESULT res = api_.SetGameObjectAuxSendValues(target_go, ak_sends, next_count);
     if (res == wwise::AK_Success) {
-        auto_env_applied_count_ = 1u;
-        auto_env_applied_sends_[0] = CapturedAuxSend{effective_bus, next_gain};
-        auto_env_active_bus_id_atomic_.store(effective_bus, std::memory_order_release);
-        auto_env_active_gain_atomic_.store(next_gain, std::memory_order_release);
-    } else if (auto_env_applied_count_ > 0u) {
-        api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
-        auto_env_applied_count_ = 0u;
-        auto_env_pending_bus_id_ = 0u;
-        auto_env_pending_since_ms_ = 0u;
-        auto_env_smoothed_gain_ = 0.0f;
-        auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-        auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+        auto_env_applied_count_ = next_count;
+        for (std::uint32_t i = 0u; i < 4u; ++i) {
+            if (i < next_count) {
+                auto_env_applied_sends_[i] =
+                    CapturedAuxSend{active_slots[i].bus_id, active_slots[i].next};
+                auto_env_active_bus_ids_atomic_[i].store(active_slots[i].bus_id,
+                                                         std::memory_order_release);
+                auto_env_active_gains_atomic_[i].store(active_slots[i].next,
+                                                       std::memory_order_release);
+            } else {
+                auto_env_applied_sends_[i] = CapturedAuxSend{};
+                auto_env_active_bus_ids_atomic_[i].store(0u, std::memory_order_release);
+                auto_env_active_gains_atomic_[i].store(0.0f, std::memory_order_release);
+            }
+        }
+        auto_env_active_count_atomic_.store(next_count, std::memory_order_release);
+        auto_env_active_bus_id_atomic_.store(active_slots[0].bus_id, std::memory_order_release);
+        auto_env_active_gain_atomic_.store(total_next, std::memory_order_release);
+    } else {
+        clear_auto_sends();
     }
 }
 
@@ -846,11 +964,24 @@ void EdmpEngine::SyncListenerPosition(const CapturedListenerTransformState& list
     const bool want_3d = cfg_.spatial_3d_enabled && active_mode_ != RoutingMode::Direct &&
                          active_mode_ != RoutingMode::Music;
     if (!want_3d) {
-        if (last_applied_3d_) {
-            if (api_.SetPosition(kEdmpGameObjectId, listener_tf.transform) == wwise::AK_Success) {
-                last_applied_pos_ = listener_tf.transform;
-                has_last_applied_pos_ = true;
+        if (active_mode_ == RoutingMode::Direct) {
+            if (last_applied_3d_) {
+                if (api_.SetPosition(kEdmpGameObjectId, listener_tf.transform) ==
+                    wwise::AK_Success) {
+                    last_applied_pos_ = listener_tf.transform;
+                    has_last_applied_pos_ = true;
+                }
+                last_applied_3d_ = false;
             }
+            return;
+        }
+        if (has_last_applied_pos_ && !last_applied_3d_ &&
+            TransformApproxEqual(last_applied_pos_, listener_tf.transform, 0.05f)) {
+            return;
+        }
+        if (api_.SetPosition(kEdmpGameObjectId, listener_tf.transform) == wwise::AK_Success) {
+            last_applied_pos_ = listener_tf.transform;
+            has_last_applied_pos_ = true;
             last_applied_3d_ = false;
         }
         return;
@@ -932,12 +1063,7 @@ void EdmpEngine::Shutdown() {
     listener_bound_atomic_.store(false, std::memory_order_release);
     bound_listener_id_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     aux_send_enabled_atomic_.store(false, std::memory_order_release);
-    auto_env_applied_count_ = 0u;
-    auto_env_pending_bus_id_ = 0u;
-    auto_env_pending_since_ms_ = 0u;
-    auto_env_smoothed_gain_ = 0.0f;
-    auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
-    auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    ResetAutoEnvStateLocked();
     vacuum_depth_ = 0.0f;
     helmet_on_ = false;
     last_applied_3d_ = false;
@@ -1037,6 +1163,14 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.auto_env_active_bus_id =
         auto_env_active_bus_id_atomic_.load(std::memory_order_acquire);
     snap.auto_env_active_gain = auto_env_active_gain_atomic_.load(std::memory_order_acquire);
+    snap.auto_env_active_count =
+        std::min<std::uint32_t>(auto_env_active_count_atomic_.load(std::memory_order_acquire), 4u);
+    for (std::uint32_t i = 0u; i < snap.auto_env_active_count; ++i) {
+        snap.auto_env_active_sends[i].aux_bus_id =
+            auto_env_active_bus_ids_atomic_[i].load(std::memory_order_acquire);
+        snap.auto_env_active_sends[i].gain =
+            auto_env_active_gains_atomic_[i].load(std::memory_order_acquire);
+    }
     snap.vacuum_filter_enabled =
         vacuum_filter_enabled_atomic_.load(std::memory_order_acquire);
     snap.covas_ducking_enabled =

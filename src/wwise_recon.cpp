@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string_view>
@@ -232,15 +233,21 @@ std::atomic<std::uint32_t> g_captured_bank_version{0u};
 std::mutex g_bus_set_mutex;
 std::unordered_set<std::uint32_t> g_captured_bus_ids;
 std::mutex g_env_aux_mutex;
-constexpr std::size_t kMaxEnvAuxBuckets = 16u;
-constexpr std::uint64_t kEnvAuxWindowMs = 1500u;
-struct EnvAuxBucket {
-    std::uint32_t aux_bus_id = 0u;
-    std::uint32_t votes = 0u;
-    double gain_sum = 0.0;
+constexpr std::size_t kMaxEnvEmitters = 1024u;
+constexpr std::size_t kMaxEmitterPositions = 2048u;
+constexpr std::uint64_t kEnvAuxWindowMs = 2000u;
+constexpr std::uint64_t kEmitterPosWindowMs = 5000u;
+struct EmitterAuxEntry {
+    std::uint32_t count = 0u;
+    CapturedAuxSend sends[4]{};
     std::uint64_t last_seen_ms = 0u;
 };
-EnvAuxBucket g_env_aux_buckets[kMaxEnvAuxBuckets]{};
+struct EmitterPosEntry {
+    wwise::AkVector pos{};
+    std::uint64_t updated_ms = 0u;
+};
+std::unordered_map<wwise::AkGameObjectID, EmitterAuxEntry> g_env_emitters;
+std::unordered_map<wwise::AkGameObjectID, EmitterPosEntry> g_emitter_positions;
 std::uint64_t g_env_latest_ms = 0u;
 
 std::mutex g_game_ctx_mutex;
@@ -378,6 +385,7 @@ WwiseApi::FnAddDefaultListener g_orig_add_default_listener = nullptr;
 WwiseApi::FnSetListeners g_orig_set_listeners = nullptr;
 WwiseApi::FnAddListener g_orig_add_listener = nullptr;
 WwiseApi::FnSetPosition g_orig_set_position = nullptr;
+WwiseApi::FnSetMultiplePositions g_orig_set_multiple_positions = nullptr;
 WwiseApi::FnLoadBankAnsi g_orig_load_bank_ansi = nullptr;
 WwiseApi::FnLoadBankAnsiAsync g_orig_load_bank_ansi_async = nullptr;
 WwiseApi::FnLoadBankWide g_orig_load_bank_wide = nullptr;
@@ -722,11 +730,51 @@ wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
                                  const wwise::AkTransform& position) {
     const auto res = g_orig_set_position(gameObj, position);
     if (res == wwise::AK_Success && gameObj != kEdmpOwnGameObjectId) {
+        const std::uint64_t now_ms = NowMs();
         const wwise::AkGameObjectID listener =
             g_captured_listener_id.load(std::memory_order_acquire);
         if (listener != wwise::AK_INVALID_GAME_OBJECT && gameObj == listener) {
-            WwiseRecon::RecordCapturedListenerTransform(gameObj, position, NowMs());
+            WwiseRecon::RecordCapturedListenerTransform(gameObj, position, now_ms);
+        } else {
+            WwiseRecon::RecordCapturedEmitterPosition(gameObj, position.position, now_ms);
         }
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetMultiplePositions(wwise::AkGameObjectID gameObj,
+                                          const wwise::AkTransform* positions,
+                                          wwise::AkUInt16 numPositions,
+                                          wwise::AkInt32 multiPosType) {
+    const auto res =
+        g_orig_set_multiple_positions(gameObj, positions, numPositions, multiPosType);
+    if (res == wwise::AK_Success && positions && numPositions > 0u &&
+        gameObj != kEdmpOwnGameObjectId) {
+        const std::uint64_t now_ms = NowMs();
+        const auto listener_tf = WwiseRecon::GetCapturedListenerTransform();
+        wwise::AkVector best_pos = positions[0].position;
+        if (listener_tf.valid && std::isfinite(listener_tf.transform.position.X) &&
+            std::isfinite(listener_tf.transform.position.Y) &&
+            std::isfinite(listener_tf.transform.position.Z)) {
+            const wwise::AkVector lp = listener_tf.transform.position;
+            double best_dist_sq = std::numeric_limits<double>::infinity();
+            const wwise::AkUInt16 scan_count = std::min<wwise::AkUInt16>(numPositions, 16u);
+            for (wwise::AkUInt16 i = 0u; i < scan_count; ++i) {
+                const wwise::AkVector p = positions[i].position;
+                if (!std::isfinite(p.X) || !std::isfinite(p.Y) || !std::isfinite(p.Z)) {
+                    continue;
+                }
+                const double dx = static_cast<double>(p.X) - static_cast<double>(lp.X);
+                const double dy = static_cast<double>(p.Y) - static_cast<double>(lp.Y);
+                const double dz = static_cast<double>(p.Z) - static_cast<double>(lp.Z);
+                const double d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_dist_sq) {
+                    best_dist_sq = d2;
+                    best_pos = p;
+                }
+            }
+        }
+        WwiseRecon::RecordCapturedEmitterPosition(gameObj, best_pos, now_ms);
     }
     return res;
 }
@@ -809,6 +857,7 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     g_captured_bank_version.store(0u, std::memory_order_release);
     ResetCapturedBusIds();
     ResetCapturedEnvAuxState();
+    ResetCapturedEmitterPositions();
     ResetCapturedGameAudioContext();
     ResetCapturedListenerTransform();
 
@@ -856,6 +905,8 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         TryHook(api.SetListeners, &Hook_SetListeners, &g_orig_set_listeners, "SetListeners");
         TryHook(api.AddListener, &Hook_AddListener, &g_orig_add_listener, "AddListener");
         TryHook(api.SetPosition, &Hook_SetPosition, &g_orig_set_position, "SetPosition");
+        TryHook(api.SetMultiplePositions, &Hook_SetMultiplePositions,
+                &g_orig_set_multiple_positions, "SetMultiplePositions");
         TryHook(api.LoadBankAnsi, &Hook_LoadBankAnsi, &g_orig_load_bank_ansi, "LoadBank(ANSI)");
         TryHook(api.LoadBankAnsiAsync, &Hook_LoadBankAnsiAsync, &g_orig_load_bank_ansi_async,
                 "LoadBank(ANSI,Async)");
@@ -929,6 +980,7 @@ void WwiseRecon::Uninstall() {
     g_captured_bank_version.store(0u, std::memory_order_release);
     ResetCapturedBusIds();
     ResetCapturedEnvAuxState();
+    ResetCapturedEmitterPositions();
     ResetCapturedGameAudioContext();
     ResetCapturedListenerTransform();
 }
@@ -1007,119 +1059,260 @@ void WwiseRecon::ResetCapturedBusIds() {
     g_captured_bus_ids.clear();
 }
 
+void WwiseRecon::RecordCapturedEmitterPosition(wwise::AkGameObjectID game_obj,
+                                               const wwise::AkVector& pos,
+                                               std::uint64_t now_ms) {
+    if (game_obj == kEdmpOwnGameObjectId || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
+        return;
+    }
+    if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_env_aux_mutex);
+    if (g_emitter_positions.find(game_obj) == g_emitter_positions.end() &&
+        g_emitter_positions.size() >= kMaxEmitterPositions) {
+        for (auto it = g_emitter_positions.begin(); it != g_emitter_positions.end();) {
+            if (now_ms > it->second.updated_ms &&
+                (now_ms - it->second.updated_ms) > kEmitterPosWindowMs) {
+                it = g_emitter_positions.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (g_emitter_positions.size() >= kMaxEmitterPositions) {
+            auto oldest = g_emitter_positions.begin();
+            for (auto it = g_emitter_positions.begin(); it != g_emitter_positions.end(); ++it) {
+                if (it->second.updated_ms < oldest->second.updated_ms) {
+                    oldest = it;
+                }
+            }
+            if (oldest != g_emitter_positions.end()) {
+                g_emitter_positions.erase(oldest);
+            }
+        }
+    }
+    g_emitter_positions[game_obj] = EmitterPosEntry{pos, now_ms};
+}
+
+void WwiseRecon::ResetCapturedEmitterPositions() {
+    std::lock_guard<std::mutex> lk(g_env_aux_mutex);
+    g_emitter_positions.clear();
+}
+
 void WwiseRecon::RecordCapturedEnvAuxSends(wwise::AkGameObjectID game_obj,
                                           const wwise::AkAuxSendValue* sends,
                                           wwise::AkUInt32 count, std::uint64_t now_ms) {
     if (game_obj == kEdmpOwnGameObjectId || !sends || count == 0u) {
         return;
     }
-    std::uint32_t best_bus = 0u;
-    float best_gain = 0.0f;
+
+    std::vector<CapturedAuxSend> parsed;
+    parsed.reserve(std::min<wwise::AkUInt32>(count, 8u));
     for (wwise::AkUInt32 i = 0u; i < count; ++i) {
         const std::uint32_t bus_id = sends[i].auxBusID;
-        const float gain = sends[i].fControlValue;
-        if (bus_id != 0u && gain > 0.001f && gain > best_gain) {
-            best_bus = bus_id;
-            best_gain = std::clamp(gain, 0.0f, 1.0f);
+        const float raw_gain = sends[i].fControlValue;
+        if (bus_id == 0u || !std::isfinite(raw_gain) || raw_gain <= 0.001f) {
+            continue;
+        }
+        const float gain = std::clamp(raw_gain, 0.0f, 1.0f);
+        bool merged = false;
+        for (auto& existing : parsed) {
+            if (existing.aux_bus_id == bus_id) {
+                existing.gain = std::clamp(existing.gain + gain, 0.0f, 1.0f);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) {
+            parsed.push_back(CapturedAuxSend{bus_id, gain});
         }
     }
-    if (best_bus == 0u) {
+    if (parsed.empty()) {
         return;
+    }
+
+    std::sort(parsed.begin(), parsed.end(), [](const CapturedAuxSend& a, const CapturedAuxSend& b) {
+        if (a.gain != b.gain) {
+            return a.gain > b.gain;
+        }
+        return a.aux_bus_id < b.aux_bus_id;
+    });
+    if (parsed.size() > 4u) {
+        parsed.resize(4u);
+    }
+
+    float sum = 0.0f;
+    for (const auto& s : parsed) {
+        sum += s.gain;
+    }
+    if (sum > 1.0f) {
+        const float inv = 1.0f / sum;
+        for (auto& s : parsed) {
+            s.gain *= inv;
+        }
     }
 
     std::lock_guard<std::mutex> lk(g_env_aux_mutex);
     g_env_latest_ms = (now_ms > g_env_latest_ms) ? now_ms : g_env_latest_ms;
 
-    EnvAuxBucket* match = nullptr;
-    EnvAuxBucket* empty_slot = nullptr;
-    EnvAuxBucket* oldest_slot = &g_env_aux_buckets[0];
-    std::uint32_t total_votes = 0u;
-
-    for (auto& b : g_env_aux_buckets) {
-        if (b.votes > 0u && g_env_latest_ms > b.last_seen_ms &&
-            (g_env_latest_ms - b.last_seen_ms) > kEnvAuxWindowMs) {
-            b = EnvAuxBucket{};
-        }
-        if (b.votes == 0u) {
-            if (!empty_slot) {
-                empty_slot = &b;
-            }
-            continue;
-        }
-        total_votes += b.votes;
-        if (b.aux_bus_id == best_bus) {
-            match = &b;
-        }
-        if (b.last_seen_ms < oldest_slot->last_seen_ms || oldest_slot->votes == 0u) {
-            oldest_slot = &b;
-        }
-    }
-
-    if (total_votes >= 256u) {
-        for (auto& b : g_env_aux_buckets) {
-            b.votes /= 2u;
-            b.gain_sum *= 0.5;
-            if (b.votes == 0u) {
-                b = EnvAuxBucket{};
+    if (g_env_emitters.find(game_obj) == g_env_emitters.end() &&
+        g_env_emitters.size() >= kMaxEnvEmitters) {
+        for (auto it = g_env_emitters.begin(); it != g_env_emitters.end();) {
+            if (g_env_latest_ms > it->second.last_seen_ms &&
+                (g_env_latest_ms - it->second.last_seen_ms) > kEnvAuxWindowMs) {
+                it = g_env_emitters.erase(it);
+            } else {
+                ++it;
             }
         }
-        match = nullptr;
-        empty_slot = nullptr;
-        for (auto& b : g_env_aux_buckets) {
-            if (b.votes == 0u && !empty_slot) {
-                empty_slot = &b;
-            } else if (b.votes > 0u && b.aux_bus_id == best_bus) {
-                match = &b;
+        if (g_env_emitters.size() >= kMaxEnvEmitters) {
+            auto oldest = g_env_emitters.begin();
+            for (auto it = g_env_emitters.begin(); it != g_env_emitters.end(); ++it) {
+                if (it->second.last_seen_ms < oldest->second.last_seen_ms) {
+                    oldest = it;
+                }
+            }
+            if (oldest != g_env_emitters.end()) {
+                g_env_emitters.erase(oldest);
             }
         }
     }
 
-    EnvAuxBucket* dst = match ? match : (empty_slot ? empty_slot : oldest_slot);
-    if (dst->aux_bus_id != best_bus || dst->votes == 0u) {
-        dst->aux_bus_id = best_bus;
-        dst->votes = 1u;
-        dst->gain_sum = static_cast<double>(best_gain);
-        dst->last_seen_ms = now_ms;
-    } else {
-        ++dst->votes;
-        dst->gain_sum += static_cast<double>(best_gain);
-        if (now_ms > dst->last_seen_ms) {
-            dst->last_seen_ms = now_ms;
-        }
+    EmitterAuxEntry entry{};
+    entry.count = static_cast<std::uint32_t>(parsed.size());
+    for (std::uint32_t i = 0u; i < entry.count; ++i) {
+        entry.sends[i] = parsed[i];
     }
+    entry.last_seen_ms = now_ms;
+    g_env_emitters[game_obj] = entry;
 }
 
 CapturedEnvAuxState WwiseRecon::CapturedEnvAuxState() {
+    const auto listener_tf = GetCapturedListenerTransform();
+    const bool listener_valid = listener_tf.valid &&
+                                std::isfinite(listener_tf.transform.position.X) &&
+                                std::isfinite(listener_tf.transform.position.Y) &&
+                                std::isfinite(listener_tf.transform.position.Z);
+
     std::lock_guard<std::mutex> lk(g_env_aux_mutex);
     edmp::CapturedEnvAuxState out{};
-    const EnvAuxBucket* best = nullptr;
-    for (const auto& b : g_env_aux_buckets) {
-        if (b.votes == 0u) {
-            continue;
-        }
-        if (g_env_latest_ms > b.last_seen_ms &&
-            (g_env_latest_ms - b.last_seen_ms) > kEnvAuxWindowMs) {
-            continue;
-        }
-        if (!best || b.votes > best->votes ||
-            (b.votes == best->votes && b.last_seen_ms > best->last_seen_ms)) {
-            best = &b;
+
+    for (auto it = g_env_emitters.begin(); it != g_env_emitters.end();) {
+        if (g_env_latest_ms > it->second.last_seen_ms &&
+            (g_env_latest_ms - it->second.last_seen_ms) > kEnvAuxWindowMs) {
+            it = g_env_emitters.erase(it);
+        } else {
+            ++it;
         }
     }
-    if (best) {
-        out.count = 1u;
-        const float avg_gain = static_cast<float>(best->gain_sum / static_cast<double>(best->votes));
-        out.sends[0] = CapturedAuxSend{best->aux_bus_id, std::clamp(avg_gain, 0.0f, 1.0f)};
-        out.updated_ms = best->last_seen_ms;
+    if (g_env_emitters.empty()) {
+        return out;
     }
+
+    auto is_pos_fresh = [&](const EmitterPosEntry& p) noexcept -> bool {
+        return !(g_env_latest_ms > p.updated_ms &&
+                 (g_env_latest_ms - p.updated_ms) > kEmitterPosWindowMs);
+    };
+
+    bool any_fresh_pos = false;
+    if (listener_valid) {
+        for (const auto& kv : g_env_emitters) {
+            const auto pos_it = g_emitter_positions.find(kv.first);
+            if (pos_it != g_emitter_positions.end() && is_pos_fresh(pos_it->second)) {
+                any_fresh_pos = true;
+                break;
+            }
+        }
+    }
+
+    std::unordered_map<std::uint32_t, double> bus_weighted_gain;
+    double total_weight = 0.0;
+    std::uint64_t latest_ms = 0u;
+
+    for (const auto& kv : g_env_emitters) {
+        const EmitterAuxEntry& e = kv.second;
+        double w = 1.0;
+        if (listener_valid) {
+            const auto pos_it = g_emitter_positions.find(kv.first);
+            if (pos_it != g_emitter_positions.end() && is_pos_fresh(pos_it->second)) {
+                const double dx = static_cast<double>(pos_it->second.pos.X) -
+                                  static_cast<double>(listener_tf.transform.position.X);
+                const double dy = static_cast<double>(pos_it->second.pos.Y) -
+                                  static_cast<double>(listener_tf.transform.position.Y);
+                const double dz = static_cast<double>(pos_it->second.pos.Z) -
+                                  static_cast<double>(listener_tf.transform.position.Z);
+                const double dist_sq = dx * dx + dy * dy + dz * dz;
+                w = 1.0 / (1.0 + dist_sq / 36.0);
+            } else if (any_fresh_pos) {
+                w = 0.15;
+            }
+        }
+        total_weight += w;
+        for (std::uint32_t i = 0u; i < e.count && i < 4u; ++i) {
+            bus_weighted_gain[e.sends[i].aux_bus_id] += w * static_cast<double>(e.sends[i].gain);
+        }
+        if (e.last_seen_ms > latest_ms) {
+            latest_ms = e.last_seen_ms;
+        }
+    }
+
+    if (total_weight <= 1e-9 || bus_weighted_gain.empty()) {
+        return out;
+    }
+
+    std::vector<CapturedAuxSend> ranked;
+    ranked.reserve(bus_weighted_gain.size());
+    for (const auto& kv : bus_weighted_gain) {
+        const float avg_gain =
+            std::clamp(static_cast<float>(kv.second / total_weight), 0.0f, 1.0f);
+        if (avg_gain > 0.001f) {
+            ranked.push_back(CapturedAuxSend{kv.first, avg_gain});
+        }
+    }
+    if (ranked.empty()) {
+        return out;
+    }
+
+    std::sort(ranked.begin(), ranked.end(), [](const CapturedAuxSend& a, const CapturedAuxSend& b) {
+        if (a.gain != b.gain) {
+            return a.gain > b.gain;
+        }
+        return a.aux_bus_id < b.aux_bus_id;
+    });
+
+    std::vector<CapturedAuxSend> kept;
+    kept.reserve(4u);
+    for (const auto& cand : ranked) {
+        if (kept.size() >= 4u) {
+            break;
+        }
+        if (cand.gain >= 0.04f || kept.empty()) {
+            kept.push_back(cand);
+        }
+    }
+
+    float kept_sum = 0.0f;
+    for (const auto& s : kept) {
+        kept_sum += s.gain;
+    }
+    if (kept_sum > 1.0f) {
+        const float inv = 1.0f / kept_sum;
+        for (auto& s : kept) {
+            s.gain *= inv;
+        }
+    }
+
+    out.count = static_cast<std::uint32_t>(kept.size());
+    for (std::uint32_t i = 0u; i < out.count; ++i) {
+        out.sends[i] = kept[i];
+    }
+    out.updated_ms = latest_ms;
     return out;
 }
 
 void WwiseRecon::ResetCapturedEnvAuxState() {
     std::lock_guard<std::mutex> lk(g_env_aux_mutex);
-    for (auto& b : g_env_aux_buckets) {
-        b = EnvAuxBucket{};
-    }
+    g_env_emitters.clear();
     g_env_latest_ms = 0u;
 }
 

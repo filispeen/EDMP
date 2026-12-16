@@ -316,24 +316,66 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C0ULL, &zero_send, 1u, 300u);
     EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 1u);
 
-    // Dominant-bus voting: 1 outlier does not flip majority; expiry > 1500ms lets a new room take over
-    for (int i = 0; i < 4; ++i) {
-        edmp::wwise::AkAuxSendValue v{1u, 0x78BE7A6Bu, 0.50f};
-        edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C0ULL, &v, 1u, 310u + i);
-    }
-    edmp::wwise::AkAuxSendValue outlier{1u, 0x64F359CCu, 1.0f};
-    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C1ULL, &outlier, 1u, 320u);
-    const auto voted = edmp::WwiseRecon::CapturedEnvAuxState();
-    EDMP_CHECK(voted.count == 1u);
-    EDMP_CHECK(voted.sends[0].aux_bus_id == 0x78BE7A6Bu);
+    // Multi-bus station blend on a single emitter preserves simultaneous buses
+    edmp::WwiseRecon::ResetCapturedEnvAuxState();
+    edmp::WwiseRecon::ResetCapturedEmitterPositions();
+    edmp::WwiseRecon::ResetCapturedListenerTransform();
+    edmp::wwise::AkAuxSendValue station_blend[2]{
+        {1u, 0x78BE7A6Bu, 0.60f},
+        {1u, 0x53E0172Fu, 0.40f},
+    };
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C0ULL, station_blend, 2u, 305u);
+    const auto blended = edmp::WwiseRecon::CapturedEnvAuxState();
+    EDMP_CHECK(blended.count == 2u);
+    EDMP_CHECK(blended.sends[0].aux_bus_id == 0x78BE7A6Bu);
+    EDMP_CHECK(std::fabs(blended.sends[0].gain - 0.60f) < 0.01f);
+    EDMP_CHECK(blended.sends[1].aux_bus_id == 0x53E0172Fu);
+    EDMP_CHECK(std::fabs(blended.sends[1].gain - 0.40f) < 0.01f);
 
-    // Advance past 1500ms window with a new room
+    // Per-GameObject deduplication: 1 spammy emitter does not outweigh 2 distinct emitters
+    edmp::WwiseRecon::ResetCapturedEnvAuxState();
+    for (int i = 0; i < 10; ++i) {
+        edmp::wwise::AkAuxSendValue spam{1u, 0x64F359CCu, 1.0f};
+        edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C1ULL, &spam, 1u, 310u + i);
+    }
+    edmp::wwise::AkAuxSendValue room_a{1u, 0x78BE7A6Bu, 1.0f};
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C2ULL, &room_a, 1u, 320u);
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C3ULL, &room_a, 1u, 321u);
+    const auto deduped = edmp::WwiseRecon::CapturedEnvAuxState();
+    EDMP_CHECK(deduped.count == 2u);
+    EDMP_CHECK(deduped.sends[0].aux_bus_id == 0x78BE7A6Bu);
+    EDMP_CHECK(deduped.sends[0].gain > deduped.sends[1].gain);
+
+    // Listener-proximity weighting: nearby emitter dominates cluster of distant emitters
+    edmp::WwiseRecon::ResetCapturedEnvAuxState();
+    edmp::WwiseRecon::ResetCapturedEmitterPositions();
+    edmp::wwise::AkTransform listener_tf{};
+    listener_tf.position = {0.0f, 0.0f, 0.0f};
+    edmp::WwiseRecon::RecordCapturedListenerTransform(1u, listener_tf, 325u);
+
+    edmp::wwise::AkAuxSendValue near_send{1u, 0x53E0172Fu, 1.0f};
+    edmp::WwiseRecon::RecordCapturedEmitterPosition(0x3001ULL, {2.0f, 0.0f, 0.0f}, 325u);
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x3001ULL, &near_send, 1u, 325u);
+
+    edmp::wwise::AkAuxSendValue far_send{1u, 0x64F359CCu, 1.0f};
+    for (int i = 0; i < 4; ++i) {
+        const auto go = static_cast<edmp::wwise::AkGameObjectID>(0x4000ULL + i);
+        edmp::WwiseRecon::RecordCapturedEmitterPosition(go, {80.0f, 0.0f, 0.0f}, 325u);
+        edmp::WwiseRecon::RecordCapturedEnvAuxSends(go, &far_send, 1u, 325u);
+    }
+    const auto prox = edmp::WwiseRecon::CapturedEnvAuxState();
+    EDMP_CHECK(prox.count >= 1u);
+    EDMP_CHECK(prox.sends[0].aux_bus_id == 0x53E0172Fu);
+
+    // Advance past 2000ms window with a new room
     edmp::wwise::AkAuxSendValue next_room{1u, 0x31E1F146u, 0.40f};
-    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C2ULL, &next_room, 1u, 2500u);
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x216E8EE80C4ULL, &next_room, 1u, 2500u);
     const auto expired_prev = edmp::WwiseRecon::CapturedEnvAuxState();
     EDMP_CHECK(expired_prev.count == 1u);
     EDMP_CHECK(expired_prev.sends[0].aux_bus_id == 0x31E1F146u);
 
+    edmp::WwiseRecon::ResetCapturedListenerTransform();
+    edmp::WwiseRecon::ResetCapturedEmitterPositions();
     edmp::WwiseRecon::ResetCapturedEnvAuxState();
     EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 0u);
 }

@@ -168,6 +168,9 @@ public:
     static void RecordCapturedEnvAuxSends(wwise::AkGameObjectID game_obj,
                                           const wwise::AkAuxSendValue* sends,
                                           wwise::AkUInt32 count, std::uint64_t now_ms);
+    static void RecordCapturedEmitterPosition(wwise::AkGameObjectID game_obj,
+                                              const wwise::AkVector& pos, std::uint64_t now_ms);
+    static void ResetCapturedEmitterPositions();
     [[nodiscard]] static edmp::CapturedEnvAuxState CapturedEnvAuxState();
     static void ResetCapturedEnvAuxState();
 

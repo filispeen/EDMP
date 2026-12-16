@@ -33,9 +33,11 @@ struct TelemetrySnapshot {
     std::uint32_t aux_bus_id = 0u;
     float aux_send_gain = 0.5f;
     bool auto_env_reverb_enabled = true;
-    float auto_env_reverb_scale = 0.20f;
+    float auto_env_reverb_scale = 0.15f;
     std::uint32_t auto_env_active_bus_id = 0u;
     float auto_env_active_gain = 0.0f;
+    std::uint32_t auto_env_active_count = 0u;
+    CapturedAuxSend auto_env_active_sends[4]{};
     bool vacuum_filter_enabled = true;
     bool covas_ducking_enabled = true;
     float covas_ducking_gain = 0.45f;
@@ -174,6 +176,7 @@ private:
     std::uint32_t EffectiveBankVersionLocked() const noexcept;
     bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
     void MarkConfigDirtyLocked() noexcept;
+    void ResetAutoEnvStateLocked() noexcept;
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
     bool StartDirectPlaybackLocked(SourcePluginArgOrder order);
@@ -195,9 +198,9 @@ private:
     std::uint32_t bank_generation_ = 0u;
     std::uint32_t auto_env_applied_count_ = 0u;
     CapturedAuxSend auto_env_applied_sends_[4]{};
-    std::uint32_t auto_env_pending_bus_id_ = 0u;
-    std::uint64_t auto_env_pending_since_ms_ = 0u;
-    float auto_env_smoothed_gain_ = 0.0f;
+    std::uint32_t auto_env_current_count_ = 0u;
+    CapturedAuxSend auto_env_current_sends_[4]{};
+    std::uint64_t auto_env_last_tick_ms_ = 0u;
     float vacuum_depth_ = 0.0f;
     bool helmet_on_ = false;
     bool last_applied_3d_ = false;
@@ -218,9 +221,12 @@ private:
     std::atomic<std::uint32_t> aux_bus_id_atomic_{0u};
     std::atomic<float> aux_send_gain_atomic_{0.5f};
     std::atomic<bool> auto_env_reverb_enabled_atomic_{true};
-    std::atomic<float> auto_env_reverb_scale_atomic_{0.20f};
+    std::atomic<float> auto_env_reverb_scale_atomic_{0.15f};
     std::atomic<std::uint32_t> auto_env_active_bus_id_atomic_{0u};
     std::atomic<float> auto_env_active_gain_atomic_{0.0f};
+    std::atomic<std::uint32_t> auto_env_active_count_atomic_{0u};
+    std::atomic<std::uint32_t> auto_env_active_bus_ids_atomic_[4]{};
+    std::atomic<float> auto_env_active_gains_atomic_[4]{};
     std::atomic<bool> vacuum_filter_enabled_atomic_{true};
     std::atomic<bool> covas_ducking_enabled_atomic_{true};
     std::atomic<float> covas_ducking_gain_atomic_{0.45f};

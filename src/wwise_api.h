@@ -79,6 +79,9 @@ struct WwiseApi {
     using FnAddListener = wwise::AKRESULT (*)(wwise::AkGameObjectID, wwise::AkGameObjectID);
     using FnResetListenersToDefault = wwise::AKRESULT (*)(wwise::AkGameObjectID);
     using FnSetPosition = wwise::AKRESULT (*)(wwise::AkGameObjectID, const wwise::AkTransform&);
+    using FnSetMultiplePositions = wwise::AKRESULT (*)(wwise::AkGameObjectID,
+                                                       const wwise::AkTransform*, wwise::AkUInt16,
+                                                       wwise::AkInt32);
     using FnSetGameObjectAuxSendValues = wwise::AKRESULT (*)(wwise::AkGameObjectID,
                                                              wwise::AkAuxSendValue*,
                                                              wwise::AkUInt32);
@@ -141,6 +144,7 @@ struct WwiseApi {
     FnAddListener AddListener = nullptr;
     FnResetListenersToDefault ResetListenersToDefault = nullptr;
     FnSetPosition SetPosition = nullptr;
+    FnSetMultiplePositions SetMultiplePositions = nullptr;
     FnSetGameObjectAuxSendValues SetGameObjectAuxSendValues = nullptr;
     FnSetBusEffectByAnsi SetBusEffectByAnsi = nullptr;
     FnSetRTPCValueById SetRTPCValueById = nullptr;

@@ -157,6 +157,28 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         std::snprintf(line, sizeof(line), "Env Reverb: Manual Override (0x%08x @ %.2f)",
                       snap.aux_bus_id, static_cast<double>(snap.aux_send_gain));
         ui->text(line);
+    } else if (snap.auto_env_active_count > 1u && snap.routing_mode != RoutingMode::Direct &&
+               snap.routing_mode != RoutingMode::Music) {
+        int pos = std::snprintf(line, sizeof(line), "Env Reverb: %u AuxBuses (",
+                                snap.auto_env_active_count);
+        const std::uint32_t count =
+            (snap.auto_env_active_count <= 4u) ? snap.auto_env_active_count : 4u;
+        for (std::uint32_t i = 0u;
+             i < count && pos > 0 && static_cast<std::size_t>(pos) < sizeof(line); ++i) {
+            const int n = std::snprintf(
+                line + pos, sizeof(line) - static_cast<std::size_t>(pos), "%s0x%08x@%.2f",
+                (i > 0u) ? " + " : "", snap.auto_env_active_sends[i].aux_bus_id,
+                static_cast<double>(snap.auto_env_active_sends[i].gain));
+            if (n < 0) {
+                break;
+            }
+            pos += n;
+        }
+        if (pos > 0 && static_cast<std::size_t>(pos) < sizeof(line)) {
+            std::snprintf(line + pos, sizeof(line) - static_cast<std::size_t>(pos), ", sum=%.2f)",
+                          static_cast<double>(snap.auto_env_active_gain));
+        }
+        ui->text(line);
     } else if (snap.auto_env_active_bus_id != 0u && snap.routing_mode != RoutingMode::Direct &&
                snap.routing_mode != RoutingMode::Music) {
         std::snprintf(line, sizeof(line), "Env Reverb: Active AuxBus 0x%08x (gain=%.2f)",
