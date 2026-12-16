@@ -14,10 +14,9 @@ without `dxgi.dll` filename collisions or duplicate `IDXGISwapChain::Present` ho
      - `EdpePlugin_OnImGuiTab()` *(optional — renders an EDMP tab inside EDPE's F5 overlay)*
      - `EdpePlugin_Shutdown()`
 2. **Standalone Mode (Without EDPE)**:
-   - `EDMP.dll` can be renamed to a secondary system proxy (`version.dll` or `winmm.dll`)
-     with a minimal export forwarder so it loads independently when EDPE is absent.
-   - If `EdpePlugin_Init` is never called within a short window after `DLL_PROCESS_ATTACH`,
-     EDMP initializes its own standalone hotkey/background loop.
+   - Build output provides `standalone/version.dll` alongside `EDMP.dll` so users without EDPE can drop `version.dll` directly next to `EliteDangerous64.exe` (keeping `dxgi.dll` free).
+   - `version.dll` lazily loads `%SystemRoot%\System32\version.dll` on first call via `InitOnceExecuteOnce` (never inside `DllMain`) and forwards all 17 Windows `version.dll` exports.
+   - `StartRuntimeInternal` guards each process with a named event (`Local\EDMP_Runtime_<pid>`) so accidentally installing both `edpe_plugins/EDMP.dll` and `version.dll` fails open without double-hooking Wwise.
 
 ## Minimal C ABI Header Sketch
 ```cpp

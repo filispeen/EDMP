@@ -129,6 +129,12 @@ wwise::AKRESULT EdmpSourcePlugin::Reset() {
     last_r_ = 0.0f;
     fade_remaining_ = 0u;
     tone_phase_ = 0.0;
+    current_duck_gain_ = 1.0f;
+    current_lpf_cutoff_hz_ = 20000.0f;
+    lpf_l1_ = 0.0f;
+    lpf_l2_ = 0.0f;
+    lpf_r1_ = 0.0f;
+    lpf_r2_ = 0.0f;
     return wwise::AK_Success;
 }
 
@@ -142,6 +148,88 @@ wwise::AKRESULT EdmpSourcePlugin::GetPluginInfo(wwise::AkPluginInfo& out_rPlugin
     out_rPluginInfo.bCanChangeRate = false;
     out_rPluginInfo.bReserved = false;
     return wwise::AK_Success;
+}
+
+void EdmpSourcePlugin::ApplyDspEffects(float* out_l, float* out_r,
+                                       std::uint32_t frames) noexcept {
+    if (!state_ || !out_l || frames == 0u) {
+        return;
+    }
+
+    float target_duck = state_->target_duck_gain.load(std::memory_order_relaxed);
+    if (!std::isfinite(target_duck)) {
+        target_duck = 1.0f;
+    }
+    target_duck = std::clamp(target_duck, 0.05f, 1.0f);
+
+    float target_cutoff = state_->target_lpf_cutoff_hz.load(std::memory_order_relaxed);
+    if (!std::isfinite(target_cutoff)) {
+        target_cutoff = 20000.0f;
+    }
+    target_cutoff = std::clamp(target_cutoff, 250.0f, 20000.0f);
+
+    const bool need_duck =
+        (target_duck < 0.9995f) || (current_duck_gain_ < 0.9995f);
+    const bool need_lpf =
+        (target_cutoff < 19500.0f) || (current_lpf_cutoff_hz_ < 19500.0f);
+    if (!need_duck && !need_lpf) {
+        current_duck_gain_ = 1.0f;
+        current_lpf_cutoff_hz_ = 20000.0f;
+        return;
+    }
+
+    const float sr = static_cast<float>(output_sample_rate_ > 0u ? output_sample_rate_ : 48000u);
+
+    if (need_duck) {
+        const float attack_coeff = 1.0f - std::exp(-1.0f / (0.120f * sr));
+        const float release_coeff = 1.0f - std::exp(-1.0f / (0.450f * sr));
+        for (std::uint32_t i = 0u; i < frames; ++i) {
+            const float coeff = (target_duck < current_duck_gain_) ? attack_coeff : release_coeff;
+            current_duck_gain_ += (target_duck - current_duck_gain_) * coeff;
+            if (std::fabs(target_duck - current_duck_gain_) < 1e-5f) {
+                current_duck_gain_ = target_duck;
+            }
+            out_l[i] *= current_duck_gain_;
+            if (out_r) {
+                out_r[i] *= current_duck_gain_;
+            }
+        }
+    }
+
+    if (need_lpf) {
+        const float block_sec = static_cast<float>(frames) / sr;
+        const float smooth_k = 1.0f - std::exp(-block_sec / 0.045f);
+        const float log_cur = std::log(std::max(current_lpf_cutoff_hz_, 250.0f));
+        const float log_tgt = std::log(std::max(target_cutoff, 250.0f));
+        current_lpf_cutoff_hz_ =
+            std::clamp(std::exp(log_cur + (log_tgt - log_cur) * smooth_k), 250.0f, 20000.0f);
+
+        if (target_cutoff >= 19500.0f && current_lpf_cutoff_hz_ >= 19500.0f) {
+            current_lpf_cutoff_hz_ = 20000.0f;
+            lpf_l1_ = 0.0f;
+            lpf_l2_ = 0.0f;
+            lpf_r1_ = 0.0f;
+            lpf_r2_ = 0.0f;
+            return;
+        }
+
+        const float alpha = std::clamp(
+            1.0f - std::exp((-static_cast<float>(kTwoPi) * current_lpf_cutoff_hz_) / sr),
+            0.001f, 0.999f);
+        auto flush_denorm = [](float v) noexcept -> float {
+            return (std::fabs(v) < 1e-20f) ? 0.0f : v;
+        };
+        for (std::uint32_t i = 0u; i < frames; ++i) {
+            lpf_l1_ = flush_denorm(lpf_l1_ + alpha * (out_l[i] - lpf_l1_));
+            lpf_l2_ = flush_denorm(lpf_l2_ + alpha * (lpf_l1_ - lpf_l2_));
+            out_l[i] = lpf_l2_;
+            if (out_r) {
+                lpf_r1_ = flush_denorm(lpf_r1_ + alpha * (out_r[i] - lpf_r1_));
+                lpf_r2_ = flush_denorm(lpf_r2_ + alpha * (lpf_r1_ - lpf_r2_));
+                out_r[i] = lpf_r2_;
+            }
+        }
+    }
 }
 
 void EdmpSourcePlugin::FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,
@@ -209,7 +297,6 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
 
     if (test_tone) {
         const double inc = (kTwoPi * kTestToneHz) / static_cast<double>(output_sample_rate_);
-        float peak = 0.0f;
         for (std::uint32_t i = 0; i < max_frames; ++i) {
             const float sample =
                 static_cast<float>(std::sin(tone_phase_)) * kTestToneAmplitude * volume;
@@ -217,15 +304,13 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
             if (out_r) {
                 out_r[i] = sample;
             }
-            const float abs_s = std::fabs(sample);
-            if (abs_s > peak) {
-                peak = abs_s;
-            }
             tone_phase_ += inc;
             if (tone_phase_ >= kTwoPi) {
                 tone_phase_ -= kTwoPi;
             }
         }
+        ApplyDspEffects(out_l, out_r, max_frames);
+        const float peak = ComputePeakAbs(out_l, out_r, max_frames);
         last_l_ = out_l[max_frames - 1u];
         last_r_ = out_r ? out_r[max_frames - 1u] : last_l_;
         fade_remaining_ = 0u;
@@ -339,6 +424,7 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
                 }
             }
         }
+        ApplyDspEffects(out_l, out_r, produced);
         last_l_ = out_l[produced - 1u];
         last_r_ = out_r ? out_r[produced - 1u] : last_l_;
         fade_remaining_ = 0u;

@@ -1,8 +1,10 @@
 #include "config.h"
 #include "wwise_api.h"
+#include "wwise_bank_builder.h"
 #include "wwise_recon.h"
 
 #include "test_check.h"
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -336,6 +338,115 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 0u);
 }
 
+void TestIniRoundTripAndSave() {
+    edmp::Config original{};
+    original.recon_enabled = true;
+    original.log_path = "edmp_recon.log";
+    original.recon_dedup_window_ms = 1500u;
+    original.debug_test_tone = true;
+    original.volume = 0.625f;
+    original.routing_mode = edmp::RoutingMode::RadioAtc;
+    original.bank_generator_version = 135u;
+    original.cockpit_bus_id = 0x80C77EB0u;
+    original.galnet_bus_id = 0xD4FC004Au;
+    original.music_bus_id = 0xEDF036D6u;
+    original.auto_env_reverb = false;
+    original.auto_env_reverb_scale = 0.33f;
+    original.aux_send_enabled = true;
+    original.aux_bus_id = 0x78BE7A6Bu;
+    original.aux_send_gain = 0.42f;
+    original.vacuum_filter_enabled = false;
+    original.covas_ducking_enabled = true;
+    original.covas_ducking_gain = 0.35f;
+    original.covas_ducking_hold_ms = 2400u;
+    original.spatial_3d_enabled = true;
+    original.emitter_offset_x = -0.45f;
+    original.emitter_offset_y = 0.30f;
+    original.emitter_offset_z = 0.95f;
+    original.ipc_enabled = true;
+    original.disconnect_timeout_ms = 400u;
+
+    const std::string ini_text = edmp::SerializeConfig(original);
+    const edmp::Config reparsed = edmp::ParseConfigString(ini_text);
+    EDMP_CHECK(reparsed.recon_enabled == original.recon_enabled);
+    EDMP_CHECK(reparsed.log_path == original.log_path);
+    EDMP_CHECK(std::fabs(reparsed.volume - original.volume) < 0.002f);
+    EDMP_CHECK(reparsed.routing_mode == original.routing_mode);
+    EDMP_CHECK(reparsed.bank_generator_version == 135u);
+    EDMP_CHECK(reparsed.auto_env_reverb == false);
+    EDMP_CHECK(std::fabs(reparsed.auto_env_reverb_scale - 0.33f) < 0.002f);
+    EDMP_CHECK(reparsed.aux_send_enabled == true);
+    EDMP_CHECK(reparsed.aux_bus_id == 0x78BE7A6Bu);
+    EDMP_CHECK(reparsed.vacuum_filter_enabled == false);
+    EDMP_CHECK(reparsed.covas_ducking_enabled == true);
+    EDMP_CHECK(std::fabs(reparsed.covas_ducking_gain - 0.35f) < 0.002f);
+    EDMP_CHECK(reparsed.covas_ducking_hold_ms == 2400u);
+    EDMP_CHECK(reparsed.spatial_3d_enabled == true);
+    EDMP_CHECK(std::fabs(reparsed.emitter_offset_x + 0.45f) < 0.002f);
+    EDMP_CHECK(std::fabs(reparsed.emitter_offset_y - 0.30f) < 0.002f);
+    EDMP_CHECK(std::fabs(reparsed.emitter_offset_z - 0.95f) < 0.002f);
+    EDMP_CHECK(reparsed.disconnect_timeout_ms == 400u);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "edmp_stage1_save_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    const auto ini_path = tmp_dir / "edmp.ini";
+    EDMP_CHECK(edmp::SaveConfig(ini_path, original));
+    const edmp::Config loaded = edmp::LoadConfig(ini_path);
+    EDMP_CHECK(loaded.routing_mode == edmp::RoutingMode::RadioAtc);
+    EDMP_CHECK(loaded.spatial_3d_enabled == true);
+    EDMP_CHECK(loaded.log_path == "edmp_recon.log");
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void TestGameAudioContextAndListenerCapture() {
+    edmp::WwiseRecon::ResetCapturedGameAudioContext();
+    edmp::WwiseRecon::ResetCapturedListenerTransform();
+
+    // Vacuum RTPC normalization (both 0..100 and 0..1)
+    edmp::WwiseRecon::RecordObservedRtpc(0x66ED1701u, 100.0f, 100u);
+    auto ctx = edmp::WwiseRecon::GetCapturedGameAudioContext();
+    EDMP_CHECK(ctx.has_vacuum_rtpc && std::fabs(ctx.vacuum_rtpc - 1.0f) < 1e-4f);
+
+    // Cockpit atmosphere drop only indicates breach after pressurized baseline was observed
+    edmp::WwiseRecon::RecordObservedRtpc(0xBCF9566Fu, 100.0f, 150u);
+    EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().saw_pressurized_atmosphere);
+    edmp::WwiseRecon::RecordObservedRtpc(0xBCF9566Fu, 0.0f, 200u);
+    ctx = edmp::WwiseRecon::GetCapturedGameAudioContext();
+    EDMP_CHECK(ctx.has_atmosphere_rtpc && std::fabs(ctx.cockpit_atmosphere_rtpc) < 1e-4f);
+
+    // Helmet & Location states/switches
+    edmp::WwiseRecon::RecordObservedState(0x8E24E444u, edmp::WwiseFnv1_32("helmet_on"), 250u);
+    EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().helmet_on);
+    edmp::WwiseRecon::RecordObservedState(0x8E24E444u, edmp::WwiseFnv1_32("helmet_off"), 260u);
+    EDMP_CHECK(!edmp::WwiseRecon::GetCapturedGameAudioContext().helmet_on);
+    edmp::WwiseRecon::RecordObservedSwitch(0xC10E8C4Cu, 0xABCD1234u, 270u);
+    EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().player_location_id == 0xABCD1234u);
+
+    // COVAS / Voice activity filtering
+    edmp::WwiseRecon::RecordObservedVoiceEvent("Play_COVAS_HullCritical", 0x45444D5000000001ULL,
+                                               300u);
+    EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().last_voice_activity_ms == 0u);
+    edmp::WwiseRecon::RecordObservedVoiceEvent("Play_UI_MenuClick", 0x1001ULL, 310u);
+    EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().last_voice_activity_ms == 0u);
+    edmp::WwiseRecon::RecordObservedVoiceEvent("Play_COVAS_HullCritical", 0x1001ULL, 350u);
+    EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().last_voice_activity_ms == 350u);
+
+    // Listener transform capture ignores EDMP gameObj and stores valid listener AkTransform
+    edmp::wwise::AkTransform tf{};
+    tf.position = {10.0f, 20.0f, 30.0f};
+    edmp::WwiseRecon::RecordCapturedListenerTransform(0x45444D5000000001ULL, tf, 400u);
+    EDMP_CHECK(!edmp::WwiseRecon::GetCapturedListenerTransform().valid);
+    edmp::WwiseRecon::RecordCapturedListenerTransform(0x1ULL, tf, 420u);
+    const auto cap_tf = edmp::WwiseRecon::GetCapturedListenerTransform();
+    EDMP_CHECK(cap_tf.valid);
+    EDMP_CHECK(std::fabs(cap_tf.transform.position.X - 10.0f) < 1e-4f);
+    EDMP_CHECK(std::fabs(cap_tf.transform.position.Z - 30.0f) < 1e-4f);
+
+    edmp::WwiseRecon::ResetCapturedGameAudioContext();
+    edmp::WwiseRecon::ResetCapturedListenerTransform();
+}
+
 }  // namespace
 
 int main() {
@@ -350,6 +461,8 @@ int main() {
     }
     TestBkhdParser();
     TestParseBankBusEntriesAndCapturedVersion();
+    TestIniRoundTripAndSave();
+    TestGameAudioContextAndListenerCapture();
     std::cout << "[PASS] Stage 1 tests (edmp.ini, Wwise baseline exports, ReconDeduplicator, BKHD)\n";
     return 0;
 }

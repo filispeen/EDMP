@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
@@ -20,7 +21,12 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#ifdef EDMP_STANDALONE_PROXY
+#include "version_proxy.h"
+#define EDMP_EXPORT
+#else
 #define EDMP_EXPORT __declspec(dllexport)
+#endif
 #else
 #define EDMP_EXPORT
 #endif
@@ -38,6 +44,9 @@ WwiseApi g_wwise_api{};
 EdmpEngine g_engine{};
 IpcControlServer g_control_server{};
 std::atomic<const EdpeHostApi*> g_host_api{nullptr};
+#ifdef _WIN32
+HANDLE g_instance_event = nullptr;
+#endif
 
 std::uint64_t EpochMs() noexcept {
     using namespace std::chrono;
@@ -119,17 +128,18 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     }
 
     Config cfg = LoadConfig(GetConfigPath());
-    if (!cfg.log_path.empty()) {
-        std::filesystem::path lp(cfg.log_path);
+    Config recon_cfg = cfg;
+    if (!recon_cfg.log_path.empty()) {
+        std::filesystem::path lp(recon_cfg.log_path);
         if (lp.is_relative()) {
-            cfg.log_path = (GetModuleDirectory() / lp).string();
+            recon_cfg.log_path = (GetModuleDirectory() / lp).string();
         }
     }
 
     const WwiseResolveResult resolved = g_wwise_api.Resolve();
 
-    if (cfg.recon_enabled) {
-        WwiseRecon::Install(g_wwise_api, cfg);
+    if (recon_cfg.recon_enabled) {
+        WwiseRecon::Install(g_wwise_api, recon_cfg);
         std::filesystem::path game_dir = GetModuleDirectory();
 #ifdef _WIN32
         wchar_t exe_path[MAX_PATH]{};
@@ -155,9 +165,9 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         std::ostringstream oss;
         oss << "RuntimeWorker started (managed="
             << (g_managed_by_edpe.load(std::memory_order_acquire) ? "true" : "false")
-            << ", recon=" << (cfg.recon_enabled ? "true" : "false")
+            << ", recon=" << (recon_cfg.recon_enabled ? "true" : "false")
             << ", ipc=" << (cfg.ipc_enabled ? "true" : "false")
-            << ", log=" << cfg.log_path << ")";
+            << ", log=" << recon_cfg.log_path << ")";
         LogMessage(oss.str());
     }
 
@@ -272,8 +282,17 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 g_engine.BindListener(captured, /*force=*/false);
             }
         }
-        g_engine.SyncAutoEnvReverb(WwiseRecon::CapturedEnvAuxState(),
-                                   WwiseRecon::NowMonotonicMs());
+        const std::uint64_t monotonic_ms = WwiseRecon::NowMonotonicMs();
+        g_engine.SyncAutoEnvReverb(WwiseRecon::CapturedEnvAuxState(), monotonic_ms);
+        g_engine.SyncGameAudioContext(WwiseRecon::GetCapturedGameAudioContext(), monotonic_ms);
+        g_engine.SyncListenerPosition(WwiseRecon::GetCapturedListenerTransform());
+
+        if (engine_ok) {
+            Config pending_cfg{};
+            if (g_engine.ConsumePendingConfigSave(monotonic_ms, 750u, pending_cfg)) {
+                SaveConfig(GetConfigPath(), pending_cfg);
+            }
+        }
 
         if (probe_state == PostInitProbeState::WaitingForGameEvent &&
             WwiseRecon::HasObservedGameEvent()) {
@@ -401,20 +420,46 @@ void StartRuntimeInternal(bool wait_for_edpe_handshake) {
     if (g_runtime_started.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+#ifdef _WIN32
+    wchar_t event_name[64]{};
+    std::swprintf(event_name, 64, L"Local\\EDMP_Runtime_%lu", ::GetCurrentProcessId());
+    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, event_name);
+    if (ev != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+        ::CloseHandle(ev);
+        g_runtime_started.store(false, std::memory_order_release);
+        return;
+    }
+    g_instance_event = ev;
+#endif
     g_stop_requested.store(false, std::memory_order_release);
     g_worker_thread = std::thread(&RuntimeWorker, wait_for_edpe_handshake);
 }
 
 void StopRuntimeInternal(bool process_terminating) {
     std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    if (!g_runtime_started.load(std::memory_order_acquire)) {
+        return;
+    }
     g_stop_requested.store(true, std::memory_order_release);
     if (!process_terminating && g_worker_thread.joinable()) {
         g_worker_thread.join();
+    }
+    if (!process_terminating) {
+        Config pending_cfg{};
+        if (g_engine.ConsumePendingConfigSave(0u, 0u, pending_cfg)) {
+            SaveConfig(GetConfigPath(), pending_cfg);
+        }
     }
     g_control_server.Stop();
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
     g_host_api.store(nullptr, std::memory_order_release);
+#ifdef _WIN32
+    if (g_instance_event) {
+        ::CloseHandle(g_instance_event);
+        g_instance_event = nullptr;
+    }
+#endif
     g_runtime_started.store(false, std::memory_order_release);
 }
 
@@ -423,13 +468,17 @@ void StopRuntimeInternal(bool process_terminating) {
 
 extern "C" {
 
+#ifndef EDMP_VERSION
+#define EDMP_VERSION "0.2.0"
+#endif
+
 EDMP_EXPORT bool EdpePlugin_GetInfo(EdpePluginInfo* outInfo) {
     if (!outInfo) {
         return false;
     }
     outInfo->abiVersion = EDPE_PLUGIN_ABI_VERSION;
     outInfo->name = "EDMP";
-    outInfo->version = "0.1.0";
+    outInfo->version = EDMP_VERSION;
     return true;
 }
 
@@ -464,10 +513,19 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
         case DLL_PROCESS_ATTACH:
             ::DisableThreadLibraryCalls(hinstDLL);
+#ifdef EDMP_STANDALONE_PROXY
+            edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/false);
+#else
             edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/true);
+#endif
             break;
         case DLL_PROCESS_DETACH:
             edmp::StopRuntimeInternal(lpvReserved != nullptr);
+#ifdef EDMP_STANDALONE_PROXY
+            if (lpvReserved == nullptr) {
+                edmp::VersionProxyUnload();
+            }
+#endif
             break;
         default:
             break;

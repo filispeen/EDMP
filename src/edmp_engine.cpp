@@ -18,7 +18,61 @@ std::pair<wwise::AkUInt32, wwise::AkUInt32> ResolveSourcePluginArgs(
     return {wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID};
 }
 
+wwise::AkVector NormalizeOrFallback(wwise::AkVector v, wwise::AkVector fallback) noexcept {
+    const float len_sq = v.X * v.X + v.Y * v.Y + v.Z * v.Z;
+    if (!std::isfinite(len_sq) || len_sq < 1e-8f) {
+        return fallback;
+    }
+    const float inv = 1.0f / std::sqrt(len_sq);
+    return {v.X * inv, v.Y * inv, v.Z * inv};
+}
+
+wwise::AkVector CrossProduct(wwise::AkVector a, wwise::AkVector b) noexcept {
+    return {a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X};
+}
+
+bool VectorApproxEqual(wwise::AkVector a, wwise::AkVector b, float eps) noexcept {
+    return std::fabs(a.X - b.X) <= eps && std::fabs(a.Y - b.Y) <= eps &&
+           std::fabs(a.Z - b.Z) <= eps;
+}
+
+bool TransformApproxEqual(const wwise::AkTransform& a, const wwise::AkTransform& b,
+                          float eps) noexcept {
+    return VectorApproxEqual(a.position, b.position, eps) &&
+           VectorApproxEqual(a.orientationFront, b.orientationFront, eps) &&
+           VectorApproxEqual(a.orientationTop, b.orientationTop, eps);
+}
+
 }  // namespace
+
+wwise::AkTransform ComputeListenerRelativeTransform(const wwise::AkTransform& listener,
+                                                  float offset_x, float offset_y,
+                                                  float offset_z) noexcept {
+    const wwise::AkVector front = NormalizeOrFallback(listener.orientationFront, {0.0f, 0.0f, 1.0f});
+    wwise::AkVector top = NormalizeOrFallback(listener.orientationTop, {0.0f, 1.0f, 0.0f});
+    // Wwise uses a left-handed coordinate system: right = top x front.
+    wwise::AkVector right = CrossProduct(top, front);
+    const float right_len_sq = right.X * right.X + right.Y * right.Y + right.Z * right.Z;
+    if (!std::isfinite(right_len_sq) || right_len_sq < 1e-8f) {
+        const wwise::AkVector alt_top =
+            (std::fabs(front.Y) < 0.9f) ? wwise::AkVector{0.0f, 1.0f, 0.0f}
+                                        : wwise::AkVector{0.0f, 0.0f, 1.0f};
+        right = NormalizeOrFallback(CrossProduct(alt_top, front), {1.0f, 0.0f, 0.0f});
+    } else {
+        right = NormalizeOrFallback(right, {1.0f, 0.0f, 0.0f});
+    }
+    top = NormalizeOrFallback(CrossProduct(front, right), {0.0f, 1.0f, 0.0f});
+
+    wwise::AkTransform out{};
+    out.position = {
+        listener.position.X + right.X * offset_x + top.X * offset_y + front.X * offset_z,
+        listener.position.Y + right.Y * offset_x + top.Y * offset_y + front.Y * offset_z,
+        listener.position.Z + right.Z * offset_x + top.Z * offset_y + front.Z * offset_z,
+    };
+    out.orientationFront = {-front.X, -front.Y, -front.Z};
+    out.orientationTop = top;
+    return out;
+}
 
 const char* SourcePluginArgOrderToString(SourcePluginArgOrder order) noexcept {
     switch (order) {
@@ -123,6 +177,32 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
                                         std::memory_order_release);
     auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
     auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    vacuum_depth_ = 0.0f;
+    helmet_on_ = false;
+    last_applied_3d_ = false;
+    has_last_applied_pos_ = false;
+    last_applied_pos_ = wwise::AkTransform{};
+    config_dirty_ = false;
+    config_dirty_has_anchor_ = false;
+    config_dirty_anchor_ms_ = 0u;
+    cfg_.covas_ducking_gain = std::clamp(cfg_.covas_ducking_gain, 0.10f, 1.0f);
+    cfg_.covas_ducking_hold_ms = std::clamp(cfg_.covas_ducking_hold_ms, 200u, 10000u);
+    cfg_.emitter_offset_x = std::clamp(cfg_.emitter_offset_x, -50.0f, 50.0f);
+    cfg_.emitter_offset_y = std::clamp(cfg_.emitter_offset_y, -50.0f, 50.0f);
+    cfg_.emitter_offset_z = std::clamp(cfg_.emitter_offset_z, -50.0f, 50.0f);
+    vacuum_filter_enabled_atomic_.store(cfg_.vacuum_filter_enabled, std::memory_order_release);
+    covas_ducking_enabled_atomic_.store(cfg_.covas_ducking_enabled, std::memory_order_release);
+    covas_ducking_gain_atomic_.store(cfg_.covas_ducking_gain, std::memory_order_release);
+    spatial_3d_enabled_atomic_.store(cfg_.spatial_3d_enabled, std::memory_order_release);
+    emitter_offset_x_atomic_.store(cfg_.emitter_offset_x, std::memory_order_release);
+    emitter_offset_y_atomic_.store(cfg_.emitter_offset_y, std::memory_order_release);
+    emitter_offset_z_atomic_.store(cfg_.emitter_offset_z, std::memory_order_release);
+    active_vacuum_depth_atomic_.store(0.0f, std::memory_order_release);
+    active_duck_gain_atomic_.store(1.0f, std::memory_order_release);
+    active_lpf_cutoff_hz_atomic_.store(20000.0f, std::memory_order_release);
+    helmet_on_atomic_.store(false, std::memory_order_release);
+    shared.target_duck_gain.store(1.0f, std::memory_order_relaxed);
+    shared.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
         last_remote_volume_.reset();
@@ -261,6 +341,12 @@ bool EdmpEngine::BindListener(wwise::AkGameObjectID listener_id, bool force) {
     return BindListenerLocked(listener_id, force);
 }
 
+void EdmpEngine::MarkConfigDirtyLocked() noexcept {
+    config_dirty_ = true;
+    config_dirty_has_anchor_ = false;
+    config_dirty_anchor_ms_ = 0u;
+}
+
 void EdmpEngine::StopCurrentPlaybackLocked() {
     if (playing_id_ != wwise::AK_INVALID_PLAYING_ID) {
         if (using_direct_source_ && api_.StopSourcePlugin) {
@@ -379,10 +465,26 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
 
     const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
 
-    if (mode == RoutingMode::Cockpit && api_.SetPosition && target_go == kEdmpGameObjectId) {
-        wwise::AkTransform cockpit_speaker{};
-        cockpit_speaker.position = {0.0f, 0.25f, 0.8f};
-        api_.SetPosition(target_go, cockpit_speaker);
+    if (api_.SetPosition && target_go == kEdmpGameObjectId) {
+        const auto listener_tf = WwiseRecon::GetCapturedListenerTransform();
+        if (listener_tf.valid) {
+            if (cfg_.spatial_3d_enabled && mode != RoutingMode::Music) {
+                const wwise::AkTransform rel = ComputeListenerRelativeTransform(
+                    listener_tf.transform, cfg_.emitter_offset_x, cfg_.emitter_offset_y,
+                    cfg_.emitter_offset_z);
+                if (api_.SetPosition(target_go, rel) == wwise::AK_Success) {
+                    last_applied_pos_ = rel;
+                    has_last_applied_pos_ = true;
+                    last_applied_3d_ = true;
+                }
+            } else {
+                if (api_.SetPosition(target_go, listener_tf.transform) == wwise::AK_Success) {
+                    last_applied_pos_ = listener_tf.transform;
+                    has_last_applied_pos_ = true;
+                    last_applied_3d_ = false;
+                }
+            }
+        }
     }
 
     playing_id_ = api_.PostEventById(params.play_event_id, target_go, 0u, nullptr, nullptr, 0u,
@@ -412,23 +514,28 @@ bool EdmpEngine::SetRoutingMode(RoutingMode mode) {
     if (!initialized_) {
         return false;
     }
+    bool ok = false;
     if (mode == RoutingMode::Direct) {
-        return StartDirectPlaybackLocked();
-    }
-    const std::uint32_t bus_id = ResolveBusIdForMode(mode);
-    const std::uint32_t bank_ver = EffectiveBankVersionLocked();
-    if (bus_id != 0u && bank_ver != 0u) {
-        if (StartBankRoutedPlaybackLocked(mode, bus_id)) {
-            return true;
-        }
+        ok = StartDirectPlaybackLocked();
     } else {
-        std::ostringstream oss;
-        oss << "EdmpEngine: SetRoutingMode(" << RoutingModeToString(mode) << ") bus_id=0x"
-            << std::hex << bus_id << " bank_ver=" << std::dec << bank_ver
-            << " -> unconfigured in edmp.ini, falling back to Direct";
-        WwiseRecon::LogLine(oss.str());
+        const std::uint32_t bus_id = ResolveBusIdForMode(mode);
+        const std::uint32_t bank_ver = EffectiveBankVersionLocked();
+        if (bus_id != 0u && bank_ver != 0u) {
+            ok = StartBankRoutedPlaybackLocked(mode, bus_id);
+        } else {
+            std::ostringstream oss;
+            oss << "EdmpEngine: SetRoutingMode(" << RoutingModeToString(mode) << ") bus_id=0x"
+                << std::hex << bus_id << " bank_ver=" << std::dec << bank_ver
+                << " -> unconfigured in edmp.ini, falling back to Direct";
+            WwiseRecon::LogLine(oss.str());
+        }
+        if (!ok) {
+            ok = StartDirectPlaybackLocked();
+        }
     }
-    return StartDirectPlaybackLocked();
+    cfg_.routing_mode = active_mode_;
+    MarkConfigDirtyLocked();
+    return ok;
 }
 
 bool EdmpEngine::RestartVoice() {
@@ -465,10 +572,15 @@ bool EdmpEngine::RebindAndRestartVoice(wwise::AkGameObjectID listener_id) {
 bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain) {
     std::lock_guard<std::mutex> lk(mutex_);
     const float clamped_gain = std::clamp(gain, 0.0f, 1.0f);
+    cfg_.aux_send_enabled = enabled && aux_bus_id != 0u;
+    cfg_.aux_bus_id = aux_bus_id;
+    cfg_.aux_send_gain = clamped_gain;
     aux_bus_id_atomic_.store(aux_bus_id, std::memory_order_release);
     aux_send_gain_atomic_.store(clamped_gain, std::memory_order_release);
+    MarkConfigDirtyLocked();
 
     if (!initialized_ || !api_.SetGameObjectAuxSendValues) {
+        cfg_.aux_send_enabled = false;
         aux_send_enabled_atomic_.store(false, std::memory_order_release);
         return false;
     }
@@ -476,6 +588,7 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
     const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
     if (!enabled || aux_bus_id == 0u) {
         const wwise::AKRESULT res = api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
+        cfg_.aux_send_enabled = false;
         aux_send_enabled_atomic_.store(false, std::memory_order_release);
         std::ostringstream oss;
         oss << "EdmpEngine: cleared AuxSend(gameObj=0x" << std::hex << target_go
@@ -498,6 +611,7 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
     if (res != wwise::AK_Success) {
         // Fail-open: clear aux send and keep Direct playback intact
         api_.SetGameObjectAuxSendValues(target_go, nullptr, 0u);
+        cfg_.aux_send_enabled = false;
         aux_send_enabled_atomic_.store(false, std::memory_order_release);
         return false;
     }
@@ -515,8 +629,11 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
 void EdmpEngine::SetAutoEnvReverb(bool enabled, float wet_scale) {
     std::lock_guard<std::mutex> lk(mutex_);
     const float clamped = std::clamp(wet_scale, 0.0f, 1.0f);
+    cfg_.auto_env_reverb = enabled;
+    cfg_.auto_env_reverb_scale = clamped;
     auto_env_reverb_enabled_atomic_.store(enabled, std::memory_order_release);
     auto_env_reverb_scale_atomic_.store(clamped, std::memory_order_release);
+    MarkConfigDirtyLocked();
 
     if (!enabled && !aux_send_enabled_atomic_.load(std::memory_order_acquire) &&
         auto_env_applied_count_ > 0u) {
@@ -586,7 +703,14 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
 
     const float scale =
         std::clamp(auto_env_reverb_scale_atomic_.load(std::memory_order_acquire), 0.0f, 1.0f);
-    const float target_gain = std::clamp(env.sends[0].gain * scale, 0.0f, 1.0f);
+    float env_scale = 1.0f;
+    if (vacuum_depth_ > 0.001f) {
+        env_scale *= (1.0f - 0.8f * std::clamp(vacuum_depth_, 0.0f, 1.0f));
+    }
+    if (helmet_on_) {
+        env_scale *= 0.5f;
+    }
+    const float target_gain = std::clamp(env.sends[0].gain * scale * env_scale, 0.0f, 1.0f);
     if (target_gain <= 0.001f) {
         clear_auto_sends();
         return;
@@ -637,6 +761,149 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
     }
 }
 
+void EdmpEngine::SetDynamicEffects(bool vacuum_enabled, bool covas_ducking_enabled,
+                                   float covas_ducking_gain) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const float clamped_gain = std::clamp(covas_ducking_gain, 0.10f, 1.0f);
+    cfg_.vacuum_filter_enabled = vacuum_enabled;
+    cfg_.covas_ducking_enabled = covas_ducking_enabled;
+    cfg_.covas_ducking_gain = clamped_gain;
+    vacuum_filter_enabled_atomic_.store(vacuum_enabled, std::memory_order_release);
+    covas_ducking_enabled_atomic_.store(covas_ducking_enabled, std::memory_order_release);
+    covas_ducking_gain_atomic_.store(clamped_gain, std::memory_order_release);
+    MarkConfigDirtyLocked();
+}
+
+void EdmpEngine::SetSpatial3D(bool enabled, float offset_x, float offset_y, float offset_z) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    cfg_.spatial_3d_enabled = enabled;
+    cfg_.emitter_offset_x = std::isfinite(offset_x) ? std::clamp(offset_x, -50.0f, 50.0f) : 0.0f;
+    cfg_.emitter_offset_y = std::isfinite(offset_y) ? std::clamp(offset_y, -50.0f, 50.0f) : 0.25f;
+    cfg_.emitter_offset_z = std::isfinite(offset_z) ? std::clamp(offset_z, -50.0f, 50.0f) : 0.80f;
+    spatial_3d_enabled_atomic_.store(cfg_.spatial_3d_enabled, std::memory_order_release);
+    emitter_offset_x_atomic_.store(cfg_.emitter_offset_x, std::memory_order_release);
+    emitter_offset_y_atomic_.store(cfg_.emitter_offset_y, std::memory_order_release);
+    emitter_offset_z_atomic_.store(cfg_.emitter_offset_z, std::memory_order_release);
+    MarkConfigDirtyLocked();
+}
+
+void EdmpEngine::SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::uint64_t now_ms) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_) {
+        return;
+    }
+
+    float vacuum_depth = ctx.vacuum_state_active ? 1.0f : 0.0f;
+    if (ctx.has_vacuum_rtpc) {
+        vacuum_depth = std::max(vacuum_depth, std::clamp(ctx.vacuum_rtpc, 0.0f, 1.0f));
+    }
+    if (ctx.saw_pressurized_atmosphere && ctx.has_atmosphere_rtpc) {
+        const float atmo_drop = std::clamp(1.0f - ctx.cockpit_atmosphere_rtpc, 0.0f, 1.0f);
+        vacuum_depth = std::max(vacuum_depth, atmo_drop);
+    }
+
+    const bool dry_bypass = (active_mode_ == RoutingMode::Direct);
+    const float effective_vac = (!dry_bypass && cfg_.vacuum_filter_enabled) ? vacuum_depth : 0.0f;
+    const bool covas_duck_active =
+        !dry_bypass && cfg_.covas_ducking_enabled && ctx.last_voice_activity_ms > 0u &&
+        now_ms >= ctx.last_voice_activity_ms &&
+        (now_ms - ctx.last_voice_activity_ms) <= cfg_.covas_ducking_hold_ms;
+
+    float cutoff_hz = 20000.0f;
+    if (effective_vac > 0.001f) {
+        cutoff_hz = std::clamp(20000.0f * std::pow(450.0f / 20000.0f, effective_vac), 450.0f,
+                               20000.0f);
+    }
+
+    float duck_gain = 1.0f;
+    if (effective_vac > 0.001f) {
+        duck_gain *= (1.0f - 0.35f * effective_vac);
+    }
+    if (covas_duck_active) {
+        duck_gain *= std::clamp(cfg_.covas_ducking_gain, 0.10f, 1.0f);
+    }
+    duck_gain = std::clamp(duck_gain, 0.05f, 1.0f);
+
+    vacuum_depth_ = effective_vac;
+    helmet_on_ = ctx.helmet_on;
+    active_vacuum_depth_atomic_.store(effective_vac, std::memory_order_release);
+    active_duck_gain_atomic_.store(duck_gain, std::memory_order_release);
+    active_lpf_cutoff_hz_atomic_.store(cutoff_hz, std::memory_order_release);
+    helmet_on_atomic_.store(ctx.helmet_on, std::memory_order_release);
+
+    auto& shared = GetGlobalAudioState();
+    shared.target_lpf_cutoff_hz.store(cutoff_hz, std::memory_order_relaxed);
+    shared.target_duck_gain.store(duck_gain, std::memory_order_relaxed);
+}
+
+void EdmpEngine::SyncListenerPosition(const CapturedListenerTransformState& listener_tf) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_ || !api_.SetPosition || !listener_tf.valid ||
+        TargetGameObjectLocked() != kEdmpGameObjectId) {
+        return;
+    }
+
+    const bool want_3d = cfg_.spatial_3d_enabled && active_mode_ != RoutingMode::Direct &&
+                         active_mode_ != RoutingMode::Music;
+    if (!want_3d) {
+        if (last_applied_3d_) {
+            if (api_.SetPosition(kEdmpGameObjectId, listener_tf.transform) == wwise::AK_Success) {
+                last_applied_pos_ = listener_tf.transform;
+                has_last_applied_pos_ = true;
+            }
+            last_applied_3d_ = false;
+        }
+        return;
+    }
+
+    const wwise::AkTransform next = ComputeListenerRelativeTransform(
+        listener_tf.transform, cfg_.emitter_offset_x, cfg_.emitter_offset_y,
+        cfg_.emitter_offset_z);
+    if (has_last_applied_pos_ && last_applied_3d_ &&
+        TransformApproxEqual(last_applied_pos_, next, 0.01f)) {
+        return;
+    }
+    if (api_.SetPosition(kEdmpGameObjectId, next) == wwise::AK_Success) {
+        last_applied_pos_ = next;
+        has_last_applied_pos_ = true;
+        last_applied_3d_ = true;
+    }
+}
+
+Config EdmpEngine::ExportRuntimeConfig() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    Config out = cfg_;
+    out.volume = std::clamp(GetGlobalAudioState().volume.load(std::memory_order_relaxed), 0.0f,
+                            1.0f);
+    out.routing_mode = active_mode_;
+    return out;
+}
+
+bool EdmpEngine::ConsumePendingConfigSave(std::uint64_t now_ms, std::uint64_t debounce_ms,
+                                          Config& out_cfg) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!config_dirty_) {
+        return false;
+    }
+    if (debounce_ms > 0u) {
+        if (!config_dirty_has_anchor_) {
+            config_dirty_has_anchor_ = true;
+            config_dirty_anchor_ms_ = now_ms;
+            return false;
+        }
+        if (now_ms < config_dirty_anchor_ms_ || (now_ms - config_dirty_anchor_ms_) < debounce_ms) {
+            return false;
+        }
+    }
+    config_dirty_ = false;
+    config_dirty_has_anchor_ = false;
+    out_cfg = cfg_;
+    out_cfg.volume =
+        std::clamp(GetGlobalAudioState().volume.load(std::memory_order_relaxed), 0.0f, 1.0f);
+    out_cfg.routing_mode = active_mode_;
+    return true;
+}
+
 void EdmpEngine::Shutdown() {
     std::lock_guard<std::mutex> lk(mutex_);
     if (!initialized_) {
@@ -671,6 +938,18 @@ void EdmpEngine::Shutdown() {
     auto_env_smoothed_gain_ = 0.0f;
     auto_env_active_bus_id_atomic_.store(0u, std::memory_order_release);
     auto_env_active_gain_atomic_.store(0.0f, std::memory_order_release);
+    vacuum_depth_ = 0.0f;
+    helmet_on_ = false;
+    last_applied_3d_ = false;
+    has_last_applied_pos_ = false;
+    config_dirty_ = false;
+    config_dirty_has_anchor_ = false;
+    active_vacuum_depth_atomic_.store(0.0f, std::memory_order_release);
+    active_duck_gain_atomic_.store(1.0f, std::memory_order_release);
+    active_lpf_cutoff_hz_atomic_.store(20000.0f, std::memory_order_release);
+    helmet_on_atomic_.store(false, std::memory_order_release);
+    shared.target_duck_gain.store(1.0f, std::memory_order_relaxed);
+    shared.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
         last_remote_volume_.reset();
@@ -693,6 +972,9 @@ void EdmpEngine::SetVolumeLocal(float volume, std::uint64_t now_ms) {
         last_local_volume_edit_ms_ = now_ms;
     }
     SetVolume(clamped);
+    std::lock_guard<std::mutex> lk(mutex_);
+    cfg_.volume = clamped;
+    MarkConfigDirtyLocked();
 }
 
 bool EdmpEngine::SyncRemoteVolume(float remote_volume, std::uint64_t now_ms) {
@@ -755,6 +1037,19 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.auto_env_active_bus_id =
         auto_env_active_bus_id_atomic_.load(std::memory_order_acquire);
     snap.auto_env_active_gain = auto_env_active_gain_atomic_.load(std::memory_order_acquire);
+    snap.vacuum_filter_enabled =
+        vacuum_filter_enabled_atomic_.load(std::memory_order_acquire);
+    snap.covas_ducking_enabled =
+        covas_ducking_enabled_atomic_.load(std::memory_order_acquire);
+    snap.covas_ducking_gain = covas_ducking_gain_atomic_.load(std::memory_order_acquire);
+    snap.spatial_3d_enabled = spatial_3d_enabled_atomic_.load(std::memory_order_acquire);
+    snap.emitter_offset_x = emitter_offset_x_atomic_.load(std::memory_order_acquire);
+    snap.emitter_offset_y = emitter_offset_y_atomic_.load(std::memory_order_acquire);
+    snap.emitter_offset_z = emitter_offset_z_atomic_.load(std::memory_order_acquire);
+    snap.active_vacuum_depth = active_vacuum_depth_atomic_.load(std::memory_order_acquire);
+    snap.active_duck_gain = active_duck_gain_atomic_.load(std::memory_order_acquire);
+    snap.active_lpf_cutoff_hz = active_lpf_cutoff_hz_atomic_.load(std::memory_order_acquire);
+    snap.helmet_on = helmet_on_atomic_.load(std::memory_order_acquire);
 
     const auto& shared = GetGlobalAudioState();
     snap.volume = shared.volume.load(std::memory_order_relaxed);

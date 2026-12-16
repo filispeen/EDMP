@@ -277,6 +277,98 @@ void TestIpcVolumeAuthorityAndNoDoubleAttenuation() {
     EDMP_CHECK(peak > 0.03f && peak <= 0.055f);
 }
 
+void TestVacuumLpfAndCovasDucking() {
+    edmp::AudioEngineSharedState state{};
+    edmp::OwnedSpscAudioRing owned(48000u, 8192u);
+    auto ring = owned.View();
+
+    owned.Header()->flags.store(edmp::ipc::kAudioFlagActive, std::memory_order_release);
+    owned.Header()->producer_sample_rate.store(48000u, std::memory_order_release);
+    state.ring_header.store(owned.Header(), std::memory_order_release);
+    state.ring_samples.store(
+        reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(owned.Header()) +
+                                 sizeof(edmp::ipc::AudioRingHeader)),
+        std::memory_order_release);
+    state.volume.store(1.0f, std::memory_order_release);
+    state.current_time_ms.store(1000u, std::memory_order_release);
+
+    edmp::EdmpSourcePlugin plugin(&state);
+    edmp::wwise::AkAudioFormat fmt{};
+    fmt.uSampleRate = 48000u;
+    EDMP_CHECK(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+
+    std::vector<float> planar(512u * 2u, 0.0f);
+    edmp::wwise::AkAudioBuffer buf{};
+    buf.pData = planar.data();
+    buf.channelConfig.SetStandard(edmp::wwise::AK_SPEAKER_SETUP_STEREO);
+    buf.uMaxFrames = 512u;
+
+    auto push_sine = [&](double freq_hz, float amp, std::uint32_t frames, double& phase) {
+        std::vector<float> interleaved(frames * 2u);
+        const double inc = (6.28318530717958647692 * freq_hz) / 48000.0;
+        for (std::uint32_t i = 0u; i < frames; ++i) {
+            const float s = static_cast<float>(std::sin(phase)) * amp;
+            interleaved[i * 2u] = s;
+            interleaved[i * 2u + 1u] = s;
+            phase += inc;
+        }
+        EDMP_CHECK(ring.PushInterleaved(interleaved.data(), frames, 1000u) == frames);
+    };
+
+    // 1. High-frequency (8 kHz) sine at bypass passes at full amplitude (discrete 6 samples/cycle -> ~0.433)
+    double phase = 0.0;
+    push_sine(8000.0, 0.5f, 512u, phase);
+    plugin.Execute(&buf);
+    EDMP_CHECK(state.last_peak_abs.load() > 0.40f);
+
+    // 2. Vacuum LPF at 450 Hz strongly attenuates 8 kHz over several blocks, while passing 120 Hz
+    state.target_lpf_cutoff_hz.store(450.0f, std::memory_order_relaxed);
+    for (int b = 0; b < 14; ++b) {
+        push_sine(8000.0, 0.5f, 512u, phase);
+        plugin.Execute(&buf);
+    }
+    const float high_attenuated_peak = state.last_peak_abs.load();
+    EDMP_CHECK(high_attenuated_peak < 0.06f);
+
+    phase = 0.0;
+    for (int b = 0; b < 8; ++b) {
+        push_sine(120.0, 0.5f, 512u, phase);
+        plugin.Execute(&buf);
+    }
+    EDMP_CHECK(state.last_peak_abs.load() > 0.35f);
+
+    // 3. Return cutoff to 20 kHz, then engage COVAS ducking to 0.40x and release back toward 1.0x
+    state.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
+    std::vector<float> dc(512u * 2u);
+    for (std::size_t i = 0; i < 512u; ++i) {
+        dc[i * 2u] = 0.8f;
+        dc[i * 2u + 1u] = -0.8f;
+    }
+    for (int b = 0; b < 12; ++b) {
+        EDMP_CHECK(ring.PushInterleaved(dc.data(), 512u, 1000u) == 512u);
+        plugin.Execute(&buf);
+    }
+
+    state.target_duck_gain.store(0.40f, std::memory_order_relaxed);
+    EDMP_CHECK(ring.PushInterleaved(dc.data(), 512u, 1000u) == 512u);
+    plugin.Execute(&buf);
+    const float duck_start = buf.GetChannel(0u)[0];
+    const float duck_mid = buf.GetChannel(0u)[511];
+    EDMP_CHECK(duck_start > duck_mid);  // smoothly attacks downwards without a sudden jump
+    for (int b = 0; b < 50; ++b) {
+        EDMP_CHECK(ring.PushInterleaved(dc.data(), 512u, 1000u) == 512u);
+        plugin.Execute(&buf);
+    }
+    EDMP_CHECK(std::fabs(buf.GetChannel(0u)[511] - 0.32f) < 0.03f);
+
+    state.target_duck_gain.store(1.0f, std::memory_order_relaxed);
+    for (int b = 0; b < 45; ++b) {
+        EDMP_CHECK(ring.PushInterleaved(dc.data(), 512u, 1000u) == 512u);
+        plugin.Execute(&buf);
+    }
+    EDMP_CHECK(buf.GetChannel(0u)[511] > 0.58f);
+}
+
 }  // namespace
 
 void TestFactoryAndLifecycleCounters() {
@@ -330,6 +422,7 @@ int main() {
     TestResampler44100To48000();
     TestSourcePluginFadeOutTelemetryAndTestTone();
     TestIpcVolumeAuthorityAndNoDoubleAttenuation();
+    TestVacuumLpfAndCovasDucking();
     TestFactoryAndLifecycleCounters();
     std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, RT fade-out, telemetry, 440Hz tone)\n";
     return 0;

@@ -1,13 +1,17 @@
 #include "wwise_recon.h"
+#include "wwise_bank_builder.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -239,6 +243,84 @@ struct EnvAuxBucket {
 EnvAuxBucket g_env_aux_buckets[kMaxEnvAuxBuckets]{};
 std::uint64_t g_env_latest_ms = 0u;
 
+std::mutex g_game_ctx_mutex;
+edmp::CapturedGameAudioContext g_game_ctx{};
+std::mutex g_listener_tf_mutex;
+edmp::CapturedListenerTransformState g_listener_tf{};
+
+constexpr std::uint32_t kIdCockpitAtmosphere = 0xBCF9566Fu;
+constexpr std::uint32_t kIdInsideVacuum = 0x66ED1701u;
+constexpr std::uint32_t kIdPlayerLocation = 0xC10E8C4Cu;
+constexpr std::uint32_t kIdHelmetOn = 0x8E24E444u;
+
+float NormalizeRtpc01(float value) noexcept {
+    if (!std::isfinite(value)) {
+        return 0.0f;
+    }
+    const float scaled = (value > 1.5f) ? (value * 0.01f) : value;
+    return std::clamp(scaled, 0.0f, 1.0f);
+}
+
+bool ContainsAsciiInsensitive(const char* haystack, std::string_view needle) noexcept {
+    if (!haystack || needle.empty()) {
+        return false;
+    }
+    const std::string_view hs(haystack);
+    if (hs.size() < needle.size()) {
+        return false;
+    }
+    for (std::size_t i = 0u; i + needle.size() <= hs.size(); ++i) {
+        bool match = true;
+        for (std::size_t j = 0u; j < needle.size(); ++j) {
+            const char a = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(hs[i + j])));
+            const char b = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(needle[j])));
+            if (a != b) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsTruthyStateHash(std::uint32_t state_id) noexcept {
+    return state_id == 1u || state_id == WwiseFnv1_32("yes") || state_id == WwiseFnv1_32("true") ||
+           state_id == WwiseFnv1_32("on") || state_id == WwiseFnv1_32("vacuum") ||
+           state_id == WwiseFnv1_32("breached") || state_id == WwiseFnv1_32("helmet_on") ||
+           state_id == WwiseFnv1_32("pressurized") || state_id == WwiseFnv1_32("normal") ||
+           state_id == WwiseFnv1_32("intact");
+}
+
+bool IsFalsyStateHash(std::uint32_t state_id) noexcept {
+    return state_id == 0u || state_id == WwiseFnv1_32("no") || state_id == WwiseFnv1_32("false") ||
+           state_id == WwiseFnv1_32("off") || state_id == WwiseFnv1_32("none") ||
+           state_id == WwiseFnv1_32("helmet_off") || state_id == WwiseFnv1_32("depressurized");
+}
+
+bool IsVacuumBreachStateHash(std::uint32_t state_id) noexcept {
+    return state_id == 1u || state_id == WwiseFnv1_32("yes") || state_id == WwiseFnv1_32("true") ||
+           state_id == WwiseFnv1_32("on") || state_id == WwiseFnv1_32("vacuum") ||
+           state_id == WwiseFnv1_32("breached");
+}
+
+bool IsAtmospherePressurizedHash(std::uint32_t state_id) noexcept {
+    return state_id == WwiseFnv1_32("pressurized") || state_id == WwiseFnv1_32("normal") ||
+           state_id == WwiseFnv1_32("intact") || state_id == WwiseFnv1_32("yes") ||
+           state_id == WwiseFnv1_32("true") || state_id == WwiseFnv1_32("on");
+}
+
+bool IsAtmosphereBreachedHash(std::uint32_t state_id) noexcept {
+    return state_id == WwiseFnv1_32("breached") || state_id == WwiseFnv1_32("vacuum") ||
+           state_id == WwiseFnv1_32("depressurized") || state_id == WwiseFnv1_32("no") ||
+           state_id == WwiseFnv1_32("false") || state_id == WwiseFnv1_32("off") ||
+           state_id == WwiseFnv1_32("none");
+}
+
 
 std::uint64_t NowMs() noexcept {
     using namespace std::chrono;
@@ -295,6 +377,7 @@ WwiseApi::FnSetDefaultListeners g_orig_set_default_listeners = nullptr;
 WwiseApi::FnAddDefaultListener g_orig_add_default_listener = nullptr;
 WwiseApi::FnSetListeners g_orig_set_listeners = nullptr;
 WwiseApi::FnAddListener g_orig_add_listener = nullptr;
+WwiseApi::FnSetPosition g_orig_set_position = nullptr;
 WwiseApi::FnLoadBankAnsi g_orig_load_bank_ansi = nullptr;
 WwiseApi::FnLoadBankAnsiAsync g_orig_load_bank_ansi_async = nullptr;
 WwiseApi::FnLoadBankWide g_orig_load_bank_wide = nullptr;
@@ -330,11 +413,13 @@ wwise::AkPlayingID Hook_PostEventByAnsi(const char* name, wwise::AkGameObjectID 
                                         wwise::AkPlayingID playingId) {
     const auto res =
         g_orig_post_event_ansi(name, gameObj, flags, cb, cookie, extCount, ext, playingId);
+    const std::uint64_t now_ms = NowMs();
     WwiseRecon::RecordObservedPostEvent(gameObj, res);
+    WwiseRecon::RecordObservedVoiceEvent(name, gameObj, now_ms);
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const std::uint32_t name_hash =
         name ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(name)) : 0u;
-    const auto d = g_dedup.Check({kPostEventAnsi, name_hash, 0, gameObj}, NowMs());
+    const auto d = g_dedup.Check({kPostEventAnsi, name_hash, 0, gameObj}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "PostEvent(ANSI) name=\"" << (name ? name : "<null>") << "\" gameObj=0x" << std::hex
@@ -351,8 +436,10 @@ wwise::AKRESULT Hook_SetRTPCValueById(wwise::AkRtpcID rtpcId, wwise::AkRtpcValue
                                       wwise::AkGameObjectID gameObj, wwise::AkTimeMs dur,
                                       wwise::AkCurveInterpolation curve, bool bypass) {
     const auto res = g_orig_set_rtpc_id(rtpcId, val, gameObj, dur, curve, bypass);
+    const std::uint64_t now_ms = NowMs();
+    WwiseRecon::RecordObservedRtpc(rtpcId, val, now_ms);
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    const auto d = g_dedup.Check({kSetRtpcId, rtpcId, 0, gameObj}, NowMs());
+    const auto d = g_dedup.Check({kSetRtpcId, rtpcId, 0, gameObj}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetRTPCValue(ID) rtpc=0x" << std::hex << rtpcId << " val=" << std::dec << val
@@ -369,10 +456,14 @@ wwise::AKRESULT Hook_SetRTPCValueByAnsi(const char* name, wwise::AkRtpcValue val
                                         wwise::AkGameObjectID gameObj, wwise::AkTimeMs dur,
                                         wwise::AkCurveInterpolation curve, bool bypass) {
     const auto res = g_orig_set_rtpc_ansi(name, val, gameObj, dur, curve, bypass);
+    const std::uint64_t now_ms = NowMs();
+    if (name) {
+        WwiseRecon::RecordObservedRtpc(WwiseFnv1_32(name), val, now_ms);
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const std::uint32_t name_hash =
         name ? static_cast<std::uint32_t>(std::hash<std::string_view>{}(name)) : 0u;
-    const auto d = g_dedup.Check({kSetRtpcAnsi, name_hash, 0, gameObj}, NowMs());
+    const auto d = g_dedup.Check({kSetRtpcAnsi, name_hash, 0, gameObj}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetRTPCValue(ANSI) name=\"" << (name ? name : "<null>") << "\" val=" << val
@@ -384,8 +475,10 @@ wwise::AKRESULT Hook_SetRTPCValueByAnsi(const char* name, wwise::AkRtpcValue val
 
 wwise::AKRESULT Hook_SetStateById(wwise::AkStateGroupID group, wwise::AkStateID state) {
     const auto res = g_orig_set_state_id(group, state);
+    const std::uint64_t now_ms = NowMs();
+    WwiseRecon::RecordObservedState(group, state, now_ms);
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    const auto d = g_dedup.Check({kSetStateId, group, state, 0}, NowMs());
+    const auto d = g_dedup.Check({kSetStateId, group, state, 0}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetState(ID) group=0x" << std::hex << group << " state=0x" << state;
@@ -396,6 +489,9 @@ wwise::AKRESULT Hook_SetStateById(wwise::AkStateGroupID group, wwise::AkStateID 
 
 wwise::AKRESULT Hook_SetStateByAnsi(const char* group, const char* state) {
     const auto res = g_orig_set_state_ansi(group, state);
+    if (group && state) {
+        WwiseRecon::RecordObservedState(WwiseFnv1_32(group), WwiseFnv1_32(state), NowMs());
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     std::ostringstream oss;
     oss << "SetState(ANSI) group=\"" << (group ? group : "<null>") << "\" state=\""
@@ -407,8 +503,10 @@ wwise::AKRESULT Hook_SetStateByAnsi(const char* group, const char* state) {
 wwise::AKRESULT Hook_SetSwitchById(wwise::AkSwitchGroupID group, wwise::AkSwitchStateID sw,
                                    wwise::AkGameObjectID gameObj) {
     const auto res = g_orig_set_switch_id(group, sw, gameObj);
+    const std::uint64_t now_ms = NowMs();
+    WwiseRecon::RecordObservedSwitch(group, sw, now_ms);
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    const auto d = g_dedup.Check({kSetSwitchId, group, sw, gameObj}, NowMs());
+    const auto d = g_dedup.Check({kSetSwitchId, group, sw, gameObj}, now_ms);
     if (d.should_log) {
         std::ostringstream oss;
         oss << "SetSwitch(ID) group=0x" << std::hex << group << " switch=0x" << sw
@@ -421,6 +519,9 @@ wwise::AKRESULT Hook_SetSwitchById(wwise::AkSwitchGroupID group, wwise::AkSwitch
 wwise::AKRESULT Hook_SetSwitchByAnsi(const char* group, const char* sw,
                                      wwise::AkGameObjectID gameObj) {
     const auto res = g_orig_set_switch_ansi(group, sw, gameObj);
+    if (group && sw) {
+        WwiseRecon::RecordObservedSwitch(WwiseFnv1_32(group), WwiseFnv1_32(sw), NowMs());
+    }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     std::ostringstream oss;
     oss << "SetSwitch(ANSI) group=\"" << (group ? group : "<null>") << "\" switch=\""
@@ -617,6 +718,19 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
     return res;
 }
 
+wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
+                                 const wwise::AkTransform& position) {
+    const auto res = g_orig_set_position(gameObj, position);
+    if (res == wwise::AK_Success && gameObj != kEdmpOwnGameObjectId) {
+        const wwise::AkGameObjectID listener =
+            g_captured_listener_id.load(std::memory_order_acquire);
+        if (listener != wwise::AK_INVALID_GAME_OBJECT && gameObj == listener) {
+            WwiseRecon::RecordCapturedListenerTransform(gameObj, position, NowMs());
+        }
+    }
+    return res;
+}
+
 wwise::AKRESULT Hook_LoadBankAnsi(const char* name, wwise::AkBankID& outBankId) {
     const auto res = g_orig_load_bank_ansi(name, outBankId);
     std::lock_guard<std::mutex> lk(g_log_mutex);
@@ -694,6 +808,9 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     g_observed_game_event.store(false, std::memory_order_release);
     g_captured_bank_version.store(0u, std::memory_order_release);
     ResetCapturedBusIds();
+    ResetCapturedEnvAuxState();
+    ResetCapturedGameAudioContext();
+    ResetCapturedListenerTransform();
 
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
@@ -738,6 +855,7 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
                 "AddDefaultListener");
         TryHook(api.SetListeners, &Hook_SetListeners, &g_orig_set_listeners, "SetListeners");
         TryHook(api.AddListener, &Hook_AddListener, &g_orig_add_listener, "AddListener");
+        TryHook(api.SetPosition, &Hook_SetPosition, &g_orig_set_position, "SetPosition");
         TryHook(api.LoadBankAnsi, &Hook_LoadBankAnsi, &g_orig_load_bank_ansi, "LoadBank(ANSI)");
         TryHook(api.LoadBankAnsiAsync, &Hook_LoadBankAnsiAsync, &g_orig_load_bank_ansi_async,
                 "LoadBank(ANSI,Async)");
@@ -811,6 +929,8 @@ void WwiseRecon::Uninstall() {
     g_captured_bank_version.store(0u, std::memory_order_release);
     ResetCapturedBusIds();
     ResetCapturedEnvAuxState();
+    ResetCapturedGameAudioContext();
+    ResetCapturedListenerTransform();
 }
 
 void WwiseRecon::LogLine(const std::string& line) {
@@ -1001,6 +1121,129 @@ void WwiseRecon::ResetCapturedEnvAuxState() {
         b = EnvAuxBucket{};
     }
     g_env_latest_ms = 0u;
+}
+
+void WwiseRecon::RecordObservedRtpc(std::uint32_t rtpc_id, float value, std::uint64_t now_ms) {
+    if (rtpc_id != kIdCockpitAtmosphere && rtpc_id != kIdInsideVacuum && rtpc_id != kIdHelmetOn) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_game_ctx_mutex);
+    if (rtpc_id == kIdInsideVacuum) {
+        g_game_ctx.has_vacuum_rtpc = true;
+        g_game_ctx.vacuum_rtpc = NormalizeRtpc01(value);
+        g_game_ctx.updated_ms = now_ms;
+    } else if (rtpc_id == kIdCockpitAtmosphere) {
+        const float norm = NormalizeRtpc01(value);
+        g_game_ctx.has_atmosphere_rtpc = true;
+        g_game_ctx.cockpit_atmosphere_rtpc = norm;
+        if (norm >= 0.5f) {
+            g_game_ctx.saw_pressurized_atmosphere = true;
+        }
+        g_game_ctx.updated_ms = now_ms;
+    } else if (rtpc_id == kIdHelmetOn) {
+        g_game_ctx.helmet_on = (NormalizeRtpc01(value) >= 0.5f);
+        g_game_ctx.updated_ms = now_ms;
+    }
+}
+
+void WwiseRecon::RecordObservedState(std::uint32_t group_id, std::uint32_t state_id,
+                                     std::uint64_t now_ms) {
+    if (group_id != kIdInsideVacuum && group_id != kIdCockpitAtmosphere &&
+        group_id != kIdHelmetOn && group_id != kIdPlayerLocation) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_game_ctx_mutex);
+    if (group_id == kIdInsideVacuum) {
+        if (IsVacuumBreachStateHash(state_id)) {
+            g_game_ctx.vacuum_state_active = true;
+        } else if (IsFalsyStateHash(state_id)) {
+            g_game_ctx.vacuum_state_active = false;
+        }
+        g_game_ctx.updated_ms = now_ms;
+    } else if (group_id == kIdCockpitAtmosphere) {
+        if (IsAtmospherePressurizedHash(state_id)) {
+            g_game_ctx.has_atmosphere_rtpc = true;
+            g_game_ctx.cockpit_atmosphere_rtpc = 1.0f;
+            g_game_ctx.saw_pressurized_atmosphere = true;
+        } else if (IsAtmosphereBreachedHash(state_id)) {
+            g_game_ctx.has_atmosphere_rtpc = true;
+            g_game_ctx.cockpit_atmosphere_rtpc = 0.0f;
+        }
+        g_game_ctx.updated_ms = now_ms;
+    } else if (group_id == kIdHelmetOn) {
+        if (IsTruthyStateHash(state_id) && state_id != WwiseFnv1_32("pressurized")) {
+            g_game_ctx.helmet_on = true;
+        } else if (IsFalsyStateHash(state_id)) {
+            g_game_ctx.helmet_on = false;
+        }
+        g_game_ctx.updated_ms = now_ms;
+    } else if (group_id == kIdPlayerLocation) {
+        g_game_ctx.player_location_id = state_id;
+        g_game_ctx.updated_ms = now_ms;
+    }
+}
+
+void WwiseRecon::RecordObservedSwitch(std::uint32_t group_id, std::uint32_t switch_id,
+                                      std::uint64_t now_ms) {
+    if (group_id != kIdPlayerLocation) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_game_ctx_mutex);
+    g_game_ctx.player_location_id = switch_id;
+    g_game_ctx.updated_ms = now_ms;
+}
+
+void WwiseRecon::RecordObservedVoiceEvent(const char* event_name,
+                                          wwise::AkGameObjectID game_obj,
+                                          std::uint64_t now_ms) {
+    if (!event_name || game_obj == kEdmpOwnGameObjectId) {
+        return;
+    }
+    const bool is_voice = ContainsAsciiInsensitive(event_name, "covas") ||
+                          ContainsAsciiInsensitive(event_name, "voice_ship") ||
+                          ContainsAsciiInsensitive(event_name, "shipvoice") ||
+                          ContainsAsciiInsensitive(event_name, "voice_atc") ||
+                          ContainsAsciiInsensitive(event_name, "voice_suit") ||
+                          ContainsAsciiInsensitive(event_name, "dialogue") ||
+                          ContainsAsciiInsensitive(event_name, "speech");
+    if (!is_voice) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_game_ctx_mutex);
+    g_game_ctx.last_voice_activity_ms = now_ms;
+    g_game_ctx.updated_ms = now_ms;
+}
+
+edmp::CapturedGameAudioContext WwiseRecon::GetCapturedGameAudioContext() {
+    std::lock_guard<std::mutex> lk(g_game_ctx_mutex);
+    return g_game_ctx;
+}
+
+void WwiseRecon::ResetCapturedGameAudioContext() {
+    std::lock_guard<std::mutex> lk(g_game_ctx_mutex);
+    g_game_ctx = edmp::CapturedGameAudioContext{};
+}
+
+void WwiseRecon::RecordCapturedListenerTransform(wwise::AkGameObjectID game_obj,
+                                                 const wwise::AkTransform& tf,
+                                                 std::uint64_t now_ms) {
+    if (game_obj == kEdmpOwnGameObjectId || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_listener_tf_mutex);
+    g_listener_tf.transform = tf;
+    g_listener_tf.updated_ms = now_ms;
+    g_listener_tf.valid = true;
+}
+
+edmp::CapturedListenerTransformState WwiseRecon::GetCapturedListenerTransform() {
+    std::lock_guard<std::mutex> lk(g_listener_tf_mutex);
+    return g_listener_tf;
+}
+
+void WwiseRecon::ResetCapturedListenerTransform() {
+    std::lock_guard<std::mutex> lk(g_listener_tf_mutex);
+    g_listener_tf = edmp::CapturedListenerTransformState{};
 }
 
 std::uint64_t WwiseRecon::NowMonotonicMs() noexcept { return NowMs(); }

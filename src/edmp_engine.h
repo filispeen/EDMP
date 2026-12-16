@@ -20,6 +20,10 @@ enum class SourcePluginArgOrder : std::uint8_t {
 
 [[nodiscard]] const char* SourcePluginArgOrderToString(SourcePluginArgOrder order) noexcept;
 
+// Computes a listener-relative 3D emitter AkTransform using Wwise's left-handed basis.
+[[nodiscard]] wwise::AkTransform ComputeListenerRelativeTransform(
+    const wwise::AkTransform& listener, float offset_x, float offset_y, float offset_z) noexcept;
+
 struct TelemetrySnapshot {
     bool initialized = false;
     bool ipc_connected = false;
@@ -32,6 +36,17 @@ struct TelemetrySnapshot {
     float auto_env_reverb_scale = 0.20f;
     std::uint32_t auto_env_active_bus_id = 0u;
     float auto_env_active_gain = 0.0f;
+    bool vacuum_filter_enabled = true;
+    bool covas_ducking_enabled = true;
+    float covas_ducking_gain = 0.45f;
+    bool spatial_3d_enabled = false;
+    float emitter_offset_x = 0.0f;
+    float emitter_offset_y = 0.25f;
+    float emitter_offset_z = 0.80f;
+    float active_vacuum_depth = 0.0f;
+    float active_duck_gain = 1.0f;
+    float active_lpf_cutoff_hz = 20000.0f;
+    bool helmet_on = false;
     float volume = 0.85f;
     RoutingMode routing_mode = RoutingMode::Direct;
     SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
@@ -107,6 +122,16 @@ public:
     void SetAutoEnvReverb(bool enabled, float wet_scale);
     void SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t now_ms);
 
+    // Coordinates vacuum filter, COVAS voice ducking, and optional listener-relative 3D positioning.
+    void SetDynamicEffects(bool vacuum_enabled, bool covas_ducking_enabled, float covas_ducking_gain);
+    void SetSpatial3D(bool enabled, float offset_x, float offset_y, float offset_z);
+    void SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::uint64_t now_ms);
+    void SyncListenerPosition(const CapturedListenerTransformState& listener_tf);
+
+    // Returns current config merged with live runtime edits, and consumes debounced INI saves.
+    [[nodiscard]] Config ExportRuntimeConfig() const;
+    bool ConsumePendingConfigSave(std::uint64_t now_ms, std::uint64_t debounce_ms, Config& out_cfg);
+
     // Stops active playback, unloads custom bank, unregisters GameObject, closes SHM.
     void Shutdown();
 
@@ -148,6 +173,7 @@ private:
     std::uint32_t ResolveBusIdForMode(RoutingMode mode) const;
     std::uint32_t EffectiveBankVersionLocked() const noexcept;
     bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
+    void MarkConfigDirtyLocked() noexcept;
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
     bool StartDirectPlaybackLocked(SourcePluginArgOrder order);
@@ -172,6 +198,14 @@ private:
     std::uint32_t auto_env_pending_bus_id_ = 0u;
     std::uint64_t auto_env_pending_since_ms_ = 0u;
     float auto_env_smoothed_gain_ = 0.0f;
+    float vacuum_depth_ = 0.0f;
+    bool helmet_on_ = false;
+    bool last_applied_3d_ = false;
+    bool has_last_applied_pos_ = false;
+    wwise::AkTransform last_applied_pos_{};
+    bool config_dirty_ = false;
+    bool config_dirty_has_anchor_ = false;
+    std::uint64_t config_dirty_anchor_ms_ = 0u;
 
     std::atomic<bool> initialized_atomic_{false};
     std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
@@ -187,6 +221,17 @@ private:
     std::atomic<float> auto_env_reverb_scale_atomic_{0.20f};
     std::atomic<std::uint32_t> auto_env_active_bus_id_atomic_{0u};
     std::atomic<float> auto_env_active_gain_atomic_{0.0f};
+    std::atomic<bool> vacuum_filter_enabled_atomic_{true};
+    std::atomic<bool> covas_ducking_enabled_atomic_{true};
+    std::atomic<float> covas_ducking_gain_atomic_{0.45f};
+    std::atomic<bool> spatial_3d_enabled_atomic_{false};
+    std::atomic<float> emitter_offset_x_atomic_{0.0f};
+    std::atomic<float> emitter_offset_y_atomic_{0.25f};
+    std::atomic<float> emitter_offset_z_atomic_{0.80f};
+    std::atomic<float> active_vacuum_depth_atomic_{0.0f};
+    std::atomic<float> active_duck_gain_atomic_{1.0f};
+    std::atomic<float> active_lpf_cutoff_hz_atomic_{20000.0f};
+    std::atomic<bool> helmet_on_atomic_{false};
 
     mutable std::mutex volume_sync_mutex_;
     std::optional<float> last_remote_volume_;

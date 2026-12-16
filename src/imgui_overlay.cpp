@@ -167,6 +167,39 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         ui->textDisabled("Env Reverb: Idle / Dry (Direct/Music)");
     }
 
+    bool vac_enabled = snap.vacuum_filter_enabled;
+    bool duck_enabled = snap.covas_ducking_enabled;
+    float duck_gain = snap.covas_ducking_gain;
+    bool dyn_changed = false;
+    if (ui->checkbox("Canopy Vacuum LPF##edmp_vac", &vac_enabled)) {
+        dyn_changed = true;
+    }
+    ui->sameLine();
+    if (ui->checkbox("COVAS Voice Ducking##edmp_duck", &duck_enabled)) {
+        dyn_changed = true;
+    }
+    if (ui->sliderFloat("Ducking Gain##edmp_duck_gain", &duck_gain, 0.15f, 1.00f, "%.2f")) {
+        dyn_changed = true;
+    }
+    if (dyn_changed) {
+        engine.SetDynamicEffects(vac_enabled, duck_enabled, duck_gain);
+    }
+
+    bool spatial_3d = snap.spatial_3d_enabled;
+    if (ui->checkbox("3D Cockpit Speaker##edmp_3d", &spatial_3d)) {
+        engine.SetSpatial3D(spatial_3d, snap.emitter_offset_x, snap.emitter_offset_y,
+                            snap.emitter_offset_z);
+    }
+
+    std::snprintf(line, sizeof(line),
+                  "DSP Live: vac=%.2f lpf=%.0f Hz duck=%.2f helmet=%s 3D=%s",
+                  static_cast<double>(snap.active_vacuum_depth),
+                  static_cast<double>(snap.active_lpf_cutoff_hz),
+                  static_cast<double>(snap.active_duck_gain),
+                  snap.helmet_on ? "On" : "Off",
+                  snap.spatial_3d_enabled ? "On" : "Off");
+    ui->text(line);
+
     ui->separator();
     static constexpr std::uint32_t kCapturedAuxBuses[4] = {
         0x31e1f146u, 0x78be7a6bu, 0x64f359ccu, 0x3a912abcu,

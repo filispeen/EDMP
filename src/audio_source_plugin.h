@@ -29,6 +29,8 @@ struct AudioEngineSharedState {
     std::atomic<bool> ipc_volume_controlled{false};
     std::atomic<bool> muted{false};
     std::atomic<bool> debug_test_tone{false};
+    std::atomic<float> target_duck_gain{1.0f};
+    std::atomic<float> target_lpf_cutoff_hz{20000.0f};
     std::atomic<std::uint32_t> disconnect_timeout_ms{250u};
     // Monotonic wall/epoch clock (ms) refreshed by control/heartbeat thread so Execute()
     // never invokes Win32 time syscalls on the Wwise audio thread.
@@ -93,6 +95,7 @@ public:
 private:
     void FillFadeOutOrSilence(float* out_l, float* out_r, std::uint32_t start_idx,
                               std::uint32_t total_frames) noexcept;
+    void ApplyDspEffects(float* out_l, float* out_r, std::uint32_t frames) noexcept;
 
     AudioEngineSharedState* state_ = nullptr;
     LinearStereoResampler resampler_{};
@@ -102,6 +105,12 @@ private:
     float last_r_ = 0.0f;
     std::uint32_t fade_remaining_ = 0u;
     double tone_phase_ = 0.0;
+    float current_duck_gain_ = 1.0f;
+    float current_lpf_cutoff_hz_ = 20000.0f;
+    float lpf_l1_ = 0.0f;
+    float lpf_l2_ = 0.0f;
+    float lpf_r1_ = 0.0f;
+    float lpf_r2_ = 0.0f;
 };
 
 // Wwise plugin factories passed to AK::SoundEngine::RegisterPlugin().

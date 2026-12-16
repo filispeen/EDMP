@@ -24,6 +24,9 @@ struct MockWwiseState {
     int unregister_go_calls = 0;
     int set_listeners_calls = 0;
     int reset_listeners_calls = 0;
+    int set_position_calls = 0;
+    edmp::wwise::AkGameObjectID last_position_go = 0u;
+    edmp::wwise::AkTransform last_position{};
     int set_aux_calls = 0;
     edmp::wwise::AkUInt32 last_aux_count = 0u;
     edmp::wwise::AkAuxBusID last_aux_bus = 0u;
@@ -124,6 +127,14 @@ edmp::wwise::AKRESULT MockResetListenersToDefault(edmp::wwise::AkGameObjectID em
     return edmp::wwise::AK_Success;
 }
 
+edmp::wwise::AKRESULT MockSetPosition(edmp::wwise::AkGameObjectID emitter,
+                                      const edmp::wwise::AkTransform& tf) {
+    ++g_mock.set_position_calls;
+    g_mock.last_position_go = emitter;
+    g_mock.last_position = tf;
+    return edmp::wwise::AK_Success;
+}
+
 edmp::wwise::AKRESULT MockSetGameObjectAuxSendValues(edmp::wwise::AkGameObjectID,
                                                      edmp::wwise::AkAuxSendValue* sends,
                                                      edmp::wwise::AkUInt32 count) {
@@ -147,6 +158,7 @@ edmp::WwiseApi MakeMockApi() {
     api.UnregisterGameObj = &MockUnregisterGameObj;
     api.SetListeners = &MockSetListeners;
     api.ResetListenersToDefault = &MockResetListenersToDefault;
+    api.SetPosition = &MockSetPosition;
     api.SetGameObjectAuxSendValues = &MockSetGameObjectAuxSendValues;
     return api;
 }
@@ -544,6 +556,108 @@ void TestBidirectionalVolumeSync() {
     engine.Shutdown();
 }
 
+void TestListenerRelative3DAndDynamicDspAndConfigSave() {
+    // 1. Pure left-handed Wwise basis transform with rotated listener
+    edmp::wwise::AkTransform listener{};
+    listener.position = {100.0f, 20.0f, -50.0f};
+    listener.orientationFront = {1.0f, 0.0f, 0.0f};  // facing +X
+    listener.orientationTop = {0.0f, 1.0f, 0.0f};    // up +Y -> right = (0,1,0)x(1,0,0) = (0,0,-1)
+    const edmp::wwise::AkTransform rel =
+        edmp::ComputeListenerRelativeTransform(listener, 1.0f, 0.5f, 2.0f);
+    EDMP_CHECK(std::fabs(rel.position.X - 102.0f) < 1e-4f);
+    EDMP_CHECK(std::fabs(rel.position.Y - 20.5f) < 1e-4f);
+    EDMP_CHECK(std::fabs(rel.position.Z + 51.0f) < 1e-4f);
+    EDMP_CHECK(std::fabs(rel.orientationFront.X + 1.0f) < 1e-4f);
+    EDMP_CHECK(std::fabs(rel.orientationFront.Z) < 1e-4f);
+
+    // 2. Engine DSP coordination, 3D listener sync, and debounced INI save
+    g_mock = MockWwiseState{};
+    edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
+    edmp::WwiseRecon::ResetCapturedBusIds();
+    edmp::WwiseRecon::ResetCapturedListenerTransform();
+    edmp::WwiseRecon::RecordCapturedBankGeneratorVersion(135u);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultCockpitBusId);
+
+    const auto api = MakeMockApi();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.routing_mode = edmp::RoutingMode::Direct;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(engine.Initialize(api, cfg));
+
+    // Direct mode stays dry of vacuum/COVAS DSP
+    edmp::CapturedGameAudioContext ctx{};
+    ctx.vacuum_state_active = true;
+    ctx.helmet_on = true;
+    ctx.last_voice_activity_ms = 9500u;
+    engine.SyncGameAudioContext(ctx, 10000u);
+    auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(std::fabs(snap.active_lpf_cutoff_hz - 20000.0f) < 1.0f);
+    EDMP_CHECK(std::fabs(snap.active_duck_gain - 1.0f) < 1e-4f);
+
+    // Switch to Cockpit -> vacuum LPF (450 Hz) + COVAS ducking + reduced env reverb engage
+    EDMP_CHECK(engine.SetRoutingMode(edmp::RoutingMode::Cockpit));
+    engine.SyncGameAudioContext(ctx, 10000u);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(std::fabs(snap.active_vacuum_depth - 1.0f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.active_lpf_cutoff_hz - 450.0f) < 5.0f);
+    EDMP_CHECK(snap.active_duck_gain < 0.35f);
+    EDMP_CHECK(snap.helmet_on);
+
+    edmp::CapturedEnvAuxState env{};
+    env.count = 1u;
+    env.sends[0] = {0x78BE7A6Bu, 1.0f};
+    env.updated_ms = 10000u;
+    engine.SetAutoEnvReverb(true, 0.25f);
+    for (int i = 0; i < 6; ++i) {
+        engine.SyncAutoEnvReverb(env, 10010u + static_cast<std::uint64_t>(i) * 25u);
+    }
+    // 0.25 * (1 - 0.8 * 1.0) * 0.5 = 0.025 max wet during vacuum + helmet
+    EDMP_CHECK(g_mock.last_aux_gain <= 0.03f);
+
+    // Past covas_ducking_hold_ms (1800ms) -> COVAS releases while vacuum stays (0.65)
+    engine.SyncGameAudioContext(ctx, 12000u);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(std::fabs(snap.active_duck_gain - 0.65f) < 0.02f);
+
+    // 3D cockpit listener positioning + dedup + snap-back on disable
+    engine.SetSpatial3D(true, 0.0f, 0.25f, 0.80f);
+    edmp::CapturedListenerTransformState ltf{};
+    ltf.transform = listener;
+    ltf.updated_ms = 12100u;
+    ltf.valid = true;
+    engine.SyncListenerPosition(ltf);
+    EDMP_CHECK(g_mock.set_position_calls == 1);
+    EDMP_CHECK(std::fabs(g_mock.last_position.position.X - 100.80f) < 1e-3f);
+    EDMP_CHECK(std::fabs(g_mock.last_position.position.Y - 20.25f) < 1e-3f);
+    engine.SyncListenerPosition(ltf);
+    EDMP_CHECK(g_mock.set_position_calls == 1);  // unchanged -> deduped
+
+    engine.SetSpatial3D(false, 0.0f, 0.25f, 0.80f);
+    engine.SyncListenerPosition(ltf);
+    EDMP_CHECK(g_mock.set_position_calls == 2);  // snapped back to listener
+    EDMP_CHECK(std::fabs(g_mock.last_position.position.X - 100.0f) < 1e-3f);
+
+    // Debounced INI config save
+    edmp::Config out_cfg{};
+    EDMP_CHECK(!engine.ConsumePendingConfigSave(5000u, 750u, out_cfg));
+    EDMP_CHECK(!engine.ConsumePendingConfigSave(5500u, 750u, out_cfg));
+    EDMP_CHECK(engine.ConsumePendingConfigSave(5800u, 750u, out_cfg));
+    EDMP_CHECK(!out_cfg.spatial_3d_enabled);
+    EDMP_CHECK(out_cfg.routing_mode == edmp::RoutingMode::Cockpit);
+    EDMP_CHECK(!engine.ConsumePendingConfigSave(6000u, 750u, out_cfg));
+
+    engine.SetVolumeLocal(0.55f, 6100u);
+    EDMP_CHECK(engine.ConsumePendingConfigSave(0u, 0u, out_cfg));
+    EDMP_CHECK(std::fabs(out_cfg.volume - 0.55f) < 1e-4f);
+
+    engine.Shutdown();
+    edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();
+    edmp::WwiseRecon::ResetCapturedBusIds();
+    edmp::WwiseRecon::ResetCapturedListenerTransform();
+}
+
 }  // namespace
 
 int main() {
@@ -554,6 +668,7 @@ int main() {
     TestSourcePluginArgOrderAndObservedGameEvent();
     TestLiveInitBusAutoRouting();
     TestBidirectionalVolumeSync();
+    TestListenerRelative3DAndDynamicDspAndConfigSave();
     std::cout << "[PASS] Stage 3 tests (Wwise ABI layout, FNV-1-32, BKHD+HIRC builder, listener binding, EdmpEngine routing & fail-open)\n";
     return 0;
 }

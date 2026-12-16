@@ -44,6 +44,25 @@ struct CapturedEnvAuxState {
     std::uint64_t updated_ms = 0u;
 };
 
+struct CapturedGameAudioContext {
+    float vacuum_rtpc = 0.0f;
+    bool has_vacuum_rtpc = false;
+    bool vacuum_state_active = false;
+    float cockpit_atmosphere_rtpc = 1.0f;
+    bool has_atmosphere_rtpc = false;
+    bool saw_pressurized_atmosphere = false;
+    bool helmet_on = false;
+    std::uint32_t player_location_id = 0u;
+    std::uint64_t last_voice_activity_ms = 0u;
+    std::uint64_t updated_ms = 0u;
+};
+
+struct CapturedListenerTransformState {
+    wwise::AkTransform transform{};
+    std::uint64_t updated_ms = 0u;
+    bool valid = false;
+};
+
 // Parses HIRC CAkBus (0x08) and CAkAuxBus (0x12) IDs, parent OverrideBusIds, and DSP state/RTPC tags from an in-memory .bnk buffer.
 [[nodiscard]] std::vector<HircBusEntry> ParseBankBusEntries(const void* data,
                                                             std::uint32_t size_bytes);
@@ -151,6 +170,24 @@ public:
                                           wwise::AkUInt32 count, std::uint64_t now_ms);
     [[nodiscard]] static edmp::CapturedEnvAuxState CapturedEnvAuxState();
     static void ResetCapturedEnvAuxState();
+
+    // Captures live cockpit vacuum, atmosphere, helmet, location, and COVAS voice telemetry.
+    static void RecordObservedRtpc(std::uint32_t rtpc_id, float value, std::uint64_t now_ms);
+    static void RecordObservedState(std::uint32_t group_id, std::uint32_t state_id,
+                                    std::uint64_t now_ms);
+    static void RecordObservedSwitch(std::uint32_t group_id, std::uint32_t switch_id,
+                                     std::uint64_t now_ms);
+    static void RecordObservedVoiceEvent(const char* event_name, wwise::AkGameObjectID game_obj,
+                                         std::uint64_t now_ms);
+    [[nodiscard]] static edmp::CapturedGameAudioContext GetCapturedGameAudioContext();
+    static void ResetCapturedGameAudioContext();
+
+    // Captures active listener AkTransform from Hook_SetPosition without log spam.
+    static void RecordCapturedListenerTransform(wwise::AkGameObjectID game_obj,
+                                                const wwise::AkTransform& tf,
+                                                std::uint64_t now_ms);
+    [[nodiscard]] static edmp::CapturedListenerTransformState GetCapturedListenerTransform();
+    static void ResetCapturedListenerTransform();
 
     [[nodiscard]] static std::uint64_t NowMonotonicMs() noexcept;
 };

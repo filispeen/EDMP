@@ -39,6 +39,14 @@ struct Config {
     bool aux_send_enabled = false;
     std::uint32_t aux_bus_id = 0;
     float aux_send_gain = 0.5f;
+    bool vacuum_filter_enabled = true;
+    bool covas_ducking_enabled = true;
+    float covas_ducking_gain = 0.45f;
+    std::uint32_t covas_ducking_hold_ms = 1800u;
+    bool spatial_3d_enabled = false;
+    float emitter_offset_x = 0.0f;
+    float emitter_offset_y = 0.25f;
+    float emitter_offset_z = 0.80f;
 
     // [IPC]
     bool ipc_enabled = true;
@@ -53,5 +61,11 @@ struct Config {
 
 // Loads edmp.ini from disk if present, then applies EDMP_RECON environment override.
 [[nodiscard]] Config LoadConfig(const std::filesystem::path& ini_path);
+
+// Serializes Config into clean [General]/[Routing]/[IPC] edmp.ini text.
+[[nodiscard]] std::string SerializeConfig(const Config& cfg);
+
+// Atomically writes serialized Config to disk via a temporary sibling file.
+bool SaveConfig(const std::filesystem::path& ini_path, const Config& cfg);
 
 }  // namespace edmp

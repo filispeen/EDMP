@@ -1,0 +1,18 @@
+EXPORTS
+    GetFileVersionInfoA = EdmpProxy_GetFileVersionInfoA @1
+    GetFileVersionInfoByHandle = EdmpProxy_GetFileVersionInfoByHandle @2
+    GetFileVersionInfoExA = EdmpProxy_GetFileVersionInfoExA @3
+    GetFileVersionInfoExW = EdmpProxy_GetFileVersionInfoExW @4
+    GetFileVersionInfoSizeA = EdmpProxy_GetFileVersionInfoSizeA @5
+    GetFileVersionInfoSizeExA = EdmpProxy_GetFileVersionInfoSizeExA @6
+    GetFileVersionInfoSizeExW = EdmpProxy_GetFileVersionInfoSizeExW @7
+    GetFileVersionInfoSizeW = EdmpProxy_GetFileVersionInfoSizeW @8
+    GetFileVersionInfoW = EdmpProxy_GetFileVersionInfoW @9
+    VerFindFileA = EdmpProxy_VerFindFileA @10
+    VerFindFileW = EdmpProxy_VerFindFileW @11
+    VerInstallFileA = EdmpProxy_VerInstallFileA @12
+    VerInstallFileW = EdmpProxy_VerInstallFileW @13
+    VerLanguageNameA = EdmpProxy_VerLanguageNameA @14
+    VerLanguageNameW = EdmpProxy_VerLanguageNameW @15
+    VerQueryValueA = EdmpProxy_VerQueryValueA @16
+    VerQueryValueW = EdmpProxy_VerQueryValueW @17

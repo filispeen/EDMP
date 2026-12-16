@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 namespace edmp {
@@ -201,6 +203,33 @@ Config ParseConfigString(std::string_view ini_text) {
                 cfg.aux_bus_id = ParseUint<std::uint32_t>(val, cfg.aux_bus_id);
             } else if (key == "aux_send_gain") {
                 cfg.aux_send_gain = std::clamp(ParseFloat(val, cfg.aux_send_gain), 0.0f, 1.0f);
+            } else if (key == "vacuum_filter_enabled") {
+                cfg.vacuum_filter_enabled = ParseBool(val, cfg.vacuum_filter_enabled);
+            } else if (key == "covas_ducking_enabled") {
+                cfg.covas_ducking_enabled = ParseBool(val, cfg.covas_ducking_enabled);
+            } else if (key == "covas_ducking_gain") {
+                cfg.covas_ducking_gain =
+                    std::clamp(ParseFloat(val, cfg.covas_ducking_gain), 0.10f, 1.0f);
+            } else if (key == "covas_ducking_hold_ms") {
+                cfg.covas_ducking_hold_ms =
+                    std::clamp(ParseUint<std::uint32_t>(val, cfg.covas_ducking_hold_ms), 200u, 10000u);
+            } else if (key == "spatial_3d_enabled") {
+                cfg.spatial_3d_enabled = ParseBool(val, cfg.spatial_3d_enabled);
+            } else if (key == "emitter_offset_x") {
+                const float v = ParseFloat(val, cfg.emitter_offset_x);
+                if (std::isfinite(v)) {
+                    cfg.emitter_offset_x = std::clamp(v, -50.0f, 50.0f);
+                }
+            } else if (key == "emitter_offset_y") {
+                const float v = ParseFloat(val, cfg.emitter_offset_y);
+                if (std::isfinite(v)) {
+                    cfg.emitter_offset_y = std::clamp(v, -50.0f, 50.0f);
+                }
+            } else if (key == "emitter_offset_z") {
+                const float v = ParseFloat(val, cfg.emitter_offset_z);
+                if (std::isfinite(v)) {
+                    cfg.emitter_offset_z = std::clamp(v, -50.0f, 50.0f);
+                }
             }
         } else if (current_section == "ipc") {
             if (key == "enabled") {
@@ -237,6 +266,113 @@ Config LoadConfig(const std::filesystem::path& ini_path) {
 #endif
 
     return cfg;
+}
+
+std::string SerializeConfig(const Config& cfg) {
+    auto write_hex_or_zero = [](std::ostringstream& oss, std::uint64_t val) {
+        if (val == 0u) {
+            oss << '0';
+        } else {
+            oss << "0x" << std::hex << val << std::dec;
+        }
+    };
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    oss << "[General]\n";
+    oss << "recon_enabled = " << (cfg.recon_enabled ? "true" : "false") << "\n";
+    oss << "log_path = " << (cfg.log_path.empty() ? "edmp_recon.log" : cfg.log_path) << "\n";
+    oss << "recon_dedup_window_ms = " << cfg.recon_dedup_window_ms << "\n";
+    oss << "debug_test_tone = " << (cfg.debug_test_tone ? "true" : "false") << "\n";
+    oss << "volume = " << std::clamp(cfg.volume, 0.0f, 1.0f) << "\n\n";
+
+    oss << "[Routing]\n";
+    oss << "mode = " << RoutingModeToString(cfg.routing_mode) << "\n";
+    oss << "bank_generator_version = " << cfg.bank_generator_version << "\n";
+    oss << "cockpit_bus_id = ";
+    write_hex_or_zero(oss, cfg.cockpit_bus_id);
+    oss << "\n";
+    oss << "galnet_bus_id = ";
+    write_hex_or_zero(oss, cfg.galnet_bus_id);
+    oss << "\n";
+    oss << "music_bus_id = ";
+    write_hex_or_zero(oss, cfg.music_bus_id);
+    oss << "\n";
+    oss << "cockpit_game_object_id = ";
+    write_hex_or_zero(oss, cfg.cockpit_game_object_id);
+    oss << "\n";
+    oss << "auto_env_reverb = " << (cfg.auto_env_reverb ? "true" : "false") << "\n";
+    oss << "auto_env_reverb_scale = " << std::clamp(cfg.auto_env_reverb_scale, 0.0f, 1.0f) << "\n";
+    oss << "aux_send_enabled = " << (cfg.aux_send_enabled ? "true" : "false") << "\n";
+    oss << "aux_bus_id = ";
+    write_hex_or_zero(oss, cfg.aux_bus_id);
+    oss << "\n";
+    oss << "aux_send_gain = " << std::clamp(cfg.aux_send_gain, 0.0f, 1.0f) << "\n";
+    oss << "vacuum_filter_enabled = " << (cfg.vacuum_filter_enabled ? "true" : "false") << "\n";
+    oss << "covas_ducking_enabled = " << (cfg.covas_ducking_enabled ? "true" : "false") << "\n";
+    oss << "covas_ducking_gain = " << std::clamp(cfg.covas_ducking_gain, 0.10f, 1.0f) << "\n";
+    oss << "covas_ducking_hold_ms = " << std::clamp(cfg.covas_ducking_hold_ms, 200u, 10000u)
+        << "\n";
+    oss << "spatial_3d_enabled = " << (cfg.spatial_3d_enabled ? "true" : "false") << "\n";
+    oss << "emitter_offset_x = " << std::clamp(cfg.emitter_offset_x, -50.0f, 50.0f) << "\n";
+    oss << "emitter_offset_y = " << std::clamp(cfg.emitter_offset_y, -50.0f, 50.0f) << "\n";
+    oss << "emitter_offset_z = " << std::clamp(cfg.emitter_offset_z, -50.0f, 50.0f) << "\n\n";
+
+    oss << "[IPC]\n";
+    oss << "enabled = " << (cfg.ipc_enabled ? "true" : "false") << "\n";
+    oss << "disconnect_timeout_ms = " << std::clamp(cfg.disconnect_timeout_ms, 50u, 5000u) << "\n";
+    return oss.str();
+}
+
+bool SaveConfig(const std::filesystem::path& ini_path, const Config& cfg) {
+    if (ini_path.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    const auto parent = ini_path.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+
+    const std::string text = SerializeConfig(cfg);
+    std::filesystem::path tmp_path = ini_path;
+    tmp_path += ".tmp";
+
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            std::filesystem::remove(tmp_path, ec);
+            return false;
+        }
+    }
+
+    std::filesystem::rename(tmp_path, ini_path, ec);
+    if (!ec) {
+        return true;
+    }
+
+    ec.clear();
+    std::filesystem::copy_file(tmp_path, ini_path,
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    if (!ec) {
+        return true;
+    }
+
+    std::ofstream direct(ini_path, std::ios::binary | std::ios::trunc);
+    if (!direct.is_open()) {
+        return false;
+    }
+    direct.write(text.data(), static_cast<std::streamsize>(text.size()));
+    direct.flush();
+    return direct.good();
 }
 
 }  // namespace edmp

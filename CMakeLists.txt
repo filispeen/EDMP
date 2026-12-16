@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
-project(EDMP VERSION 0.1.0 LANGUAGES C CXX)
+project(EDMP VERSION 0.2.0 LANGUAGES C CXX)
+
+# Ensure compatibility with Wine/Proton builtin MSVCP140.dll and pre-14.40 VC++ runtimes
+add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+
+if(DEFINED CACHE{EDMP_VERSION} AND NOT "$CACHE{EDMP_VERSION}" STREQUAL "")
+    set(EDMP_BUILD_VERSION "$CACHE{EDMP_VERSION}")
+else()
+    set(EDMP_BUILD_VERSION "${PROJECT_VERSION}")
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,6 +16,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(EDMP_BUILD_TESTS "Build offline unit tests" ON)
 option(EDMP_FETCH_MINHOOK "Fetch MinHook via FetchContent on Windows" ON)
+option(EDMP_BUILD_VERSION_PROXY "Build standalone version.dll proxy fallback on Windows" ON)
+option(EDMP_ENABLE_LTCG "Enable MSVC Whole Program Optimization (/GL + /LTCG) for release DLLs" OFF)
 
 add_library(edmp_core STATIC
     src/config.cpp
@@ -20,6 +31,7 @@ add_library(edmp_core STATIC
     src/imgui_overlay.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
+target_compile_definitions(edmp_core PUBLIC EDMP_VERSION="${EDMP_BUILD_VERSION}")
 
 if(MSVC)
     target_compile_options(edmp_core PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
@@ -55,6 +67,66 @@ if(WIN32)
     target_link_libraries(EDMP PRIVATE edmp_core)
     if(MSVC)
         target_compile_options(EDMP PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+        if(EDMP_ENABLE_LTCG)
+            target_compile_options(EDMP PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw;/GL>)
+            target_link_options(EDMP PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/LTCG;/OPT:REF;/OPT:ICF>)
+        endif()
+    endif()
+
+    if(EDMP_BUILD_VERSION_PROXY)
+        add_library(edmp_version_proxy SHARED
+            src/dllmain.cpp
+            src/version_proxy.cpp
+            src/version_proxy.def
+        )
+        target_link_libraries(edmp_version_proxy PRIVATE edmp_core)
+        target_compile_definitions(edmp_version_proxy PRIVATE EDMP_STANDALONE_PROXY=1)
+        set_target_properties(edmp_version_proxy PROPERTIES
+            OUTPUT_NAME "version"
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/standalone"
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/standalone"
+        )
+        if(MSVC)
+            target_compile_options(edmp_version_proxy PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
+            if(EDMP_ENABLE_LTCG)
+                target_compile_options(edmp_version_proxy PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/Oi;/Ot;/Gw;/GL>)
+                target_link_options(edmp_version_proxy PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/LTCG;/OPT:REF;/OPT:ICF>)
+            endif()
+        endif()
+    endif()
+
+    set(EDMP_STAGE "${CMAKE_CURRENT_BINARY_DIR}/stage")
+    add_custom_target(edmp_stage ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${EDMP_STAGE}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:EDMP> "${EDMP_STAGE}/EDMP.dll"
+        DEPENDS EDMP
+    )
+    if(EDMP_BUILD_VERSION_PROXY)
+        add_custom_command(TARGET edmp_stage PRE_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${EDMP_STAGE}/standalone"
+        )
+        add_dependencies(edmp_stage edmp_version_proxy)
+        add_custom_command(TARGET edmp_stage POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:edmp_version_proxy> "${EDMP_STAGE}/standalone/version.dll"
+        )
+    endif()
+    if(MSVC)
+        set(_edmp_copy_if_exists "${CMAKE_CURRENT_BINARY_DIR}/copy_if_exists.cmake")
+        file(WRITE "${_edmp_copy_if_exists}"
+            "if(EXISTS \"\${SRC}\")\n"
+            "    execute_process(COMMAND \"\${CMAKE_COMMAND}\" -E copy_if_different \"\${SRC}\" \"\${DST}\")\n"
+            "endif()\n")
+        add_custom_command(TARGET edmp_stage POST_BUILD
+            COMMAND ${CMAKE_COMMAND} "-DSRC=$<TARGET_PDB_FILE:EDMP>" "-DDST=${EDMP_STAGE}/EDMP.pdb" -P "${_edmp_copy_if_exists}"
+            COMMAND ${CMAKE_COMMAND} "-DSRC=$<TARGET_FILE_DIR:EDMP>/EDMP.map" "-DDST=${EDMP_STAGE}/EDMP.map" -P "${_edmp_copy_if_exists}"
+        )
+        if(EDMP_BUILD_VERSION_PROXY)
+            add_custom_command(TARGET edmp_stage POST_BUILD
+                COMMAND ${CMAKE_COMMAND} "-DSRC=$<TARGET_PDB_FILE:edmp_version_proxy>" "-DDST=${EDMP_STAGE}/standalone/version.pdb" -P "${_edmp_copy_if_exists}"
+                COMMAND ${CMAKE_COMMAND} "-DSRC=$<TARGET_FILE_DIR:edmp_version_proxy>/version.map" "-DDST=${EDMP_STAGE}/standalone/version.map" -P "${_edmp_copy_if_exists}"
+            )
+        endif()
     endif()
 endif()
 
@@ -80,5 +152,13 @@ if(EDMP_BUILD_TESTS)
     edmp_add_test(test_stage2 stage2_ring_buffer_and_source_plugin tests/test_stage2.cpp)
     edmp_add_test(test_stage3 stage3_bank_builder_and_routing tests/test_stage3.cpp)
     edmp_add_test(test_stage4 stage4_ipc_control_server tests/test_stage4.cpp)
-    edmp_add_test(test_stage5 stage5_edpe_plugin_abi tests/test_stage5.cpp src/dllmain.cpp)
+    if(WIN32 AND EDMP_BUILD_VERSION_PROXY)
+        edmp_add_test(test_stage5 stage5_edpe_plugin_abi
+            tests/test_stage5.cpp src/dllmain.cpp src/version_proxy.cpp)
+        target_compile_definitions(test_stage5 PRIVATE
+            EDMP_VERSION_PROXY_PATH="$<TARGET_FILE:edmp_version_proxy>"
+        )
+    else()
+        edmp_add_test(test_stage5 stage5_edpe_plugin_abi tests/test_stage5.cpp src/dllmain.cpp)
+    endif()
 endif()

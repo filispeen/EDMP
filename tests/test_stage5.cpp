@@ -5,7 +5,19 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include "version_proxy.h"
+
+extern "C" DWORD WINAPI EdmpProxy_GetFileVersionInfoSizeW(LPCWSTR lptstrFilename,
+                                                          LPDWORD lpdwHandle);
+#endif
 
 extern "C" {
 bool EdpePlugin_GetInfo(EdpePluginInfo* outInfo);
@@ -112,23 +124,85 @@ void TestDiagnosticUiRendering() {
     EDMP_CHECK(edmp::GetGlobalAudioState().debug_test_tone.load(std::memory_order_acquire));
 
     bool saw_rt_line = false;
+    bool saw_dsp_line = false;
     for (const auto& l : log.lines) {
         if (l.find("Wwise RT:") != std::string::npos) {
             saw_rt_line = true;
-            break;
+        }
+        if (l.find("DSP Live:") != std::string::npos) {
+            saw_dsp_line = true;
         }
     }
     EDMP_CHECK(saw_rt_line);
+    EDMP_CHECK(saw_dsp_line);
 
     edmp::GetGlobalAudioState().debug_test_tone.store(false, std::memory_order_release);
     g_mock_ui = nullptr;
 }
+
+#ifdef _WIN32
+void TestVersionProxyForwardingAndPeExports() {
+    EDMP_CHECK(edmp::VersionProxyResolveAll());
+    DWORD dummy_handle = 0u;
+    const DWORD k32_ver_size = EdmpProxy_GetFileVersionInfoSizeW(L"kernel32.dll", &dummy_handle);
+    EDMP_CHECK(k32_ver_size > 0u);
+    edmp::VersionProxyUnload();
+
+#ifdef EDMP_VERSION_PROXY_PATH
+    const std::string utf8_path(EDMP_VERSION_PROXY_PATH);
+    const int needed = ::MultiByteToWideChar(CP_UTF8, 0u, utf8_path.c_str(), -1, nullptr, 0);
+    EDMP_CHECK(needed > 0);
+    std::wstring wpath(static_cast<std::size_t>(needed), L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0u, utf8_path.c_str(), -1, wpath.data(), needed);
+
+    HMODULE proxy_mod = ::LoadLibraryExW(wpath.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    EDMP_CHECK(proxy_mod != nullptr);
+
+    const auto* base = reinterpret_cast<const std::uint8_t*>(proxy_mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    EDMP_CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    EDMP_CHECK(nt->Signature == IMAGE_NT_SIGNATURE);
+
+    const IMAGE_DATA_DIRECTORY& exp_dir_entry =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    EDMP_CHECK(exp_dir_entry.VirtualAddress != 0u && exp_dir_entry.Size > 0u);
+
+    const auto* exp_dir =
+        reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dir_entry.VirtualAddress);
+    EDMP_CHECK(exp_dir->NumberOfNames == 17u);
+
+    const auto* name_rvas =
+        reinterpret_cast<const std::uint32_t*>(base + exp_dir->AddressOfNames);
+    std::unordered_set<std::string> exported_names;
+    for (DWORD i = 0u; i < exp_dir->NumberOfNames; ++i) {
+        exported_names.emplace(reinterpret_cast<const char*>(base + name_rvas[i]));
+    }
+
+    static const char* const kExpectedExports[17] = {
+        "GetFileVersionInfoA",      "GetFileVersionInfoByHandle", "GetFileVersionInfoExA",
+        "GetFileVersionInfoExW",    "GetFileVersionInfoSizeA",    "GetFileVersionInfoSizeExA",
+        "GetFileVersionInfoSizeExW","GetFileVersionInfoSizeW",    "GetFileVersionInfoW",
+        "VerFindFileA",             "VerFindFileW",               "VerInstallFileA",
+        "VerInstallFileW",          "VerLanguageNameA",           "VerLanguageNameW",
+        "VerQueryValueA",           "VerQueryValueW",
+    };
+    for (const char* expected : kExpectedExports) {
+        EDMP_CHECK(exported_names.find(expected) != exported_names.end());
+    }
+    ::FreeLibrary(proxy_mod);
+#endif
+}
+#endif
 
 }  // namespace
 
 int main() {
     TestPluginInfoAndAbiValidation();
     TestDiagnosticUiRendering();
+#ifdef _WIN32
+    TestVersionProxyForwardingAndPeExports();
+#endif
     std::cout << "[PASS] Stage 5 EDMP tests (EDPE Plugin ABI, EdpeUiApi diagnostic panel & fail-open)\n";
     return 0;
 }
