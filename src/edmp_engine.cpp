@@ -3,8 +3,10 @@
 #include "wwise_recon.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <sstream>
+#include <thread>
 #include <utility>
 
 namespace edmp {
@@ -372,6 +374,7 @@ void EdmpEngine::StopCurrentPlaybackLocked() {
     if (loaded_bank_id_ != wwise::AK_INVALID_BANK_ID && api_.UnloadBankById) {
         api_.UnloadBankById(loaded_bank_id_, nullptr);
         loaded_bank_id_ = wwise::AK_INVALID_BANK_ID;
+        loaded_bank_id_atomic_.store(wwise::AK_INVALID_BANK_ID, std::memory_order_release);
     }
     using_direct_source_ = false;
 }
@@ -397,6 +400,14 @@ bool EdmpEngine::StartDirectPlaybackLocked(SourcePluginArgOrder order) {
     active_mode_ = RoutingMode::Direct;
     active_mode_atomic_.store(static_cast<int>(active_mode_), std::memory_order_release);
     playing_id_atomic_.store(playing_id_, std::memory_order_release);
+    // Clear dynamic vacuum/COVAS DSP immediately when entering Direct (dry) mode.
+    vacuum_depth_ = 0.0f;
+    active_vacuum_depth_atomic_.store(0.0f, std::memory_order_release);
+    active_duck_gain_atomic_.store(1.0f, std::memory_order_release);
+    active_lpf_cutoff_hz_atomic_.store(20000.0f, std::memory_order_release);
+    auto& shared = GetGlobalAudioState();
+    shared.target_duck_gain.store(1.0f, std::memory_order_relaxed);
+    shared.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
 
     std::ostringstream oss;
     oss << "EdmpEngine: Direct PlaySourcePlugin(" << arg1 << ", " << arg2
@@ -462,6 +473,7 @@ bool EdmpEngine::StartBankRoutedPlaybackLocked(RoutingMode mode, std::uint32_t b
     }
 
     loaded_bank_id_ = (out_bank_id != wwise::AK_INVALID_BANK_ID) ? out_bank_id : params.bank_id;
+    loaded_bank_id_atomic_.store(loaded_bank_id_, std::memory_order_release);
 
     const wwise::AkGameObjectID target_go = TargetGameObjectLocked();
 
@@ -571,7 +583,7 @@ bool EdmpEngine::RebindAndRestartVoice(wwise::AkGameObjectID listener_id) {
 
 bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain) {
     std::lock_guard<std::mutex> lk(mutex_);
-    const float clamped_gain = std::clamp(gain, 0.0f, 1.0f);
+    const float clamped_gain = std::isfinite(gain) ? std::clamp(gain, 0.0f, 1.0f) : 0.0f;
     cfg_.aux_send_enabled = enabled && aux_bus_id != 0u;
     cfg_.aux_bus_id = aux_bus_id;
     cfg_.aux_send_gain = clamped_gain;
@@ -623,7 +635,7 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
 
 void EdmpEngine::SetAutoEnvReverb(bool enabled, float wet_scale) {
     std::lock_guard<std::mutex> lk(mutex_);
-    const float clamped = std::clamp(wet_scale, 0.0f, 1.0f);
+    const float clamped = std::isfinite(wet_scale) ? std::clamp(wet_scale, 0.0f, 1.0f) : 0.0f;
     cfg_.auto_env_reverb = enabled;
     cfg_.auto_env_reverb_scale = clamped;
     auto_env_reverb_enabled_atomic_.store(enabled, std::memory_order_release);
@@ -772,16 +784,25 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
         }
     }
 
-    std::sort(active_slots, active_slots + active_slot_count,
-              [](const CrossfadeSlot& a, const CrossfadeSlot& b) {
-                  if (a.next != b.next) {
-                      return a.next > b.next;
-                  }
-                  if (a.target != b.target) {
-                      return a.target > b.target;
-                  }
-                  return a.bus_id < b.bus_id;
-              });
+    auto slot_better = [](const CrossfadeSlot& a, const CrossfadeSlot& b) noexcept -> bool {
+        if (a.next != b.next) {
+            return a.next > b.next;
+        }
+        if (a.target != b.target) {
+            return a.target > b.target;
+        }
+        return a.bus_id < b.bus_id;
+    };
+    const std::uint32_t bounded_count = std::min<std::uint32_t>(active_slot_count, 8u);
+    for (std::uint32_t i = 1u; i < bounded_count; ++i) {
+        const CrossfadeSlot key = active_slots[i];
+        std::uint32_t j = i;
+        while (j > 0u && slot_better(key, active_slots[j - 1u])) {
+            active_slots[j] = active_slots[j - 1u];
+            --j;
+        }
+        active_slots[j] = key;
+    }
 
     const std::uint32_t next_count = std::min<std::uint32_t>(active_slot_count, 4u);
     float total_next = 0.0f;
@@ -882,7 +903,8 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
 void EdmpEngine::SetDynamicEffects(bool vacuum_enabled, bool covas_ducking_enabled,
                                    float covas_ducking_gain) {
     std::lock_guard<std::mutex> lk(mutex_);
-    const float clamped_gain = std::clamp(covas_ducking_gain, 0.10f, 1.0f);
+    const float clamped_gain =
+        std::isfinite(covas_ducking_gain) ? std::clamp(covas_ducking_gain, 0.10f, 1.0f) : 0.45f;
     cfg_.vacuum_filter_enabled = vacuum_enabled;
     cfg_.covas_ducking_enabled = covas_ducking_enabled;
     cfg_.covas_ducking_gain = clamped_gain;
@@ -912,10 +934,11 @@ void EdmpEngine::SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::
     }
 
     float vacuum_depth = ctx.vacuum_state_active ? 1.0f : 0.0f;
-    if (ctx.has_vacuum_rtpc) {
+    if (ctx.has_vacuum_rtpc && std::isfinite(ctx.vacuum_rtpc)) {
         vacuum_depth = std::max(vacuum_depth, std::clamp(ctx.vacuum_rtpc, 0.0f, 1.0f));
     }
-    if (ctx.saw_pressurized_atmosphere && ctx.has_atmosphere_rtpc) {
+    if (ctx.saw_pressurized_atmosphere && ctx.has_atmosphere_rtpc &&
+        std::isfinite(ctx.cockpit_atmosphere_rtpc)) {
         const float atmo_drop = std::clamp(1.0f - ctx.cockpit_atmosphere_rtpc, 0.0f, 1.0f);
         vacuum_depth = std::max(vacuum_depth, atmo_drop);
     }
@@ -1051,6 +1074,12 @@ void EdmpEngine::Shutdown() {
     shared.ipc_volume_controlled.store(false, std::memory_order_release);
     shared.ring_header.store(nullptr, std::memory_order_release);
     shared.ring_samples.store(nullptr, std::memory_order_release);
+    // Drain any in-flight Wwise audio-thread Execute() reader before unmapping shared memory.
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (shared.active_ring_readers.load(std::memory_order_acquire) > 0u &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::yield();
+    }
     audio_receiver_.Close();
 
     initialized_ = false;
@@ -1084,7 +1113,8 @@ void EdmpEngine::Shutdown() {
 }
 
 void EdmpEngine::SetVolume(float volume) {
-    GetGlobalAudioState().volume.store(std::clamp(volume, 0.0f, 1.0f), std::memory_order_release);
+    const float clamped = std::isfinite(volume) ? std::clamp(volume, 0.0f, 1.0f) : 0.0f;
+    GetGlobalAudioState().volume.store(clamped, std::memory_order_release);
 }
 
 void EdmpEngine::SetIpcVolumeControlled(bool controlled) noexcept {
@@ -1092,7 +1122,7 @@ void EdmpEngine::SetIpcVolumeControlled(bool controlled) noexcept {
 }
 
 void EdmpEngine::SetVolumeLocal(float volume, std::uint64_t now_ms) {
-    const float clamped = std::clamp(volume, 0.0f, 1.0f);
+    const float clamped = std::isfinite(volume) ? std::clamp(volume, 0.0f, 1.0f) : 0.0f;
     {
         std::lock_guard<std::mutex> vlk(volume_sync_mutex_);
         last_local_volume_edit_ms_ = now_ms;

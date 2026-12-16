@@ -357,6 +357,15 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         return;
     }
 
+    struct RingReaderGuard {
+        std::atomic<std::uint32_t>& counter;
+        explicit RingReaderGuard(std::atomic<std::uint32_t>& c) noexcept : counter(c) {
+            counter.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        ~RingReaderGuard() noexcept { counter.fetch_sub(1u, std::memory_order_release); }
+    };
+    RingReaderGuard ring_guard(state_->active_ring_readers);
+
     auto* hdr = state_->ring_header.load(std::memory_order_acquire);
     auto* samples = state_->ring_samples.load(std::memory_order_acquire);
     SpscAudioRingView ring(hdr, samples);

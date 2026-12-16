@@ -76,7 +76,7 @@ public:
     IpcControlServer& operator=(const IpcControlServer&) = delete;
 
     bool Start(MetadataCallback on_metadata = nullptr);
-    void Stop();
+    void Stop(bool process_terminating = false);
 
     // Enqueues an outgoing command to ytm-rs (thread-safe, non-blocking).
     void EnqueueCommand(const ControlCommand& cmd);

@@ -39,7 +39,8 @@ struct VersionProxyTable {
 
 INIT_ONCE g_version_init_once = INIT_ONCE_STATIC_INIT;
 VersionProxyTable g_table{};
-std::atomic<bool> g_resolved_ok{false};
+std::atomic<bool> g_loaded{false};
+std::atomic<bool> g_all_resolved{false};
 
 template <typename FnPtr>
 bool ResolveProc(HMODULE mod, const char* name, FnPtr& out) noexcept {
@@ -87,27 +88,31 @@ BOOL CALLBACK InitVersionProxyOnce(PINIT_ONCE, PVOID, PVOID*) noexcept {
     all_ok &= ResolveProc(mod, "VerQueryValueW", tmp.pVerQueryValueW);
 
     g_table = tmp;
-    g_resolved_ok.store(all_ok, std::memory_order_release);
+    g_all_resolved.store(all_ok, std::memory_order_release);
+    g_loaded.store(true, std::memory_order_release);
     return TRUE;
 }
 
 bool EnsureLoaded() noexcept {
-    if (g_resolved_ok.load(std::memory_order_acquire)) {
+    if (g_loaded.load(std::memory_order_acquire)) {
         return true;
     }
     ::InitOnceExecuteOnce(&g_version_init_once, &InitVersionProxyOnce, nullptr, nullptr);
-    return g_resolved_ok.load(std::memory_order_acquire);
+    return g_loaded.load(std::memory_order_acquire);
 }
 
 }  // namespace
 
 namespace edmp {
 
-bool VersionProxyResolveAll() noexcept { return EnsureLoaded(); }
+bool VersionProxyResolveAll() noexcept {
+    return EnsureLoaded() && g_all_resolved.load(std::memory_order_acquire);
+}
 
 void VersionProxyUnload() noexcept {
     HMODULE mod = g_table.real_dll;
-    g_resolved_ok.store(false, std::memory_order_release);
+    g_loaded.store(false, std::memory_order_release);
+    g_all_resolved.store(false, std::memory_order_release);
     g_table = VersionProxyTable{};
     g_version_init_once = INIT_ONCE_STATIC_INIT;
     if (mod) {

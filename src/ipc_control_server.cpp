@@ -270,9 +270,13 @@ private:
         if (token == "true" || token == "false" || token == "null") {
             return true;
         }
-        // Negative/float number
-        if (!token.empty() && token.front() == '-') {
-            return token.size() > 1u;
+        // Negative integer/float number
+        if (token.size() > 1u && token.front() == '-') {
+            double ignored = 0.0;
+            const auto [ptr, ec] =
+                std::from_chars(token.data(), token.data() + token.size(), ignored);
+            return ec == std::errc{} && ptr == token.data() + token.size() &&
+                   std::isfinite(ignored);
         }
         return false;
     }
@@ -360,7 +364,8 @@ std::string SerializeControlCommand(const ControlCommand& cmd) {
             oss << "{\"cmd\":\"seek_ms\",\"value\":" << cmd.seek_ms << "}\n";
             break;
         case ControlCommandType::SetVolume: {
-            const float clamped = std::clamp(cmd.volume, 0.0f, 1.0f);
+            const float clamped =
+                std::isfinite(cmd.volume) ? std::clamp(cmd.volume, 0.0f, 1.0f) : 0.0f;
             oss << "{\"cmd\":\"set_volume\",\"value\":" << std::fixed << std::setprecision(3)
                 << clamped << "}\n";
             break;
@@ -404,7 +409,7 @@ bool IpcControlServer::Start(MetadataCallback on_metadata) {
     return true;
 }
 
-void IpcControlServer::Stop() {
+void IpcControlServer::Stop(bool process_terminating) {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -413,28 +418,43 @@ void IpcControlServer::Stop() {
         ::SetEvent(static_cast<HANDLE>(stop_event_));
     }
     if (worker_.joinable()) {
-        worker_.join();
+        if (process_terminating) {
+            worker_.detach();
+        } else {
+            worker_.join();
+        }
     }
-    if (stop_event_) {
-        ::CloseHandle(static_cast<HANDLE>(stop_event_));
-        stop_event_ = nullptr;
+    if (!process_terminating) {
+        void* wake_to_close = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(state_mutex_);
+            wake_to_close = wake_event_;
+            wake_event_ = nullptr;
+            on_metadata_ = nullptr;
+        }
+        if (stop_event_) {
+            ::CloseHandle(static_cast<HANDLE>(stop_event_));
+            stop_event_ = nullptr;
+        }
+        if (wake_to_close) {
+            ::CloseHandle(static_cast<HANDLE>(wake_to_close));
+        }
     }
-    if (wake_event_) {
-        ::CloseHandle(static_cast<HANDLE>(wake_event_));
-        wake_event_ = nullptr;
+#else
+    if (!process_terminating) {
+        std::lock_guard<std::mutex> lk(state_mutex_);
+        on_metadata_ = nullptr;
     }
 #endif
     client_connected_.store(false, std::memory_order_release);
 }
 
 void IpcControlServer::EnqueueCommand(const ControlCommand& cmd) {
-    {
-        std::lock_guard<std::mutex> lk(state_mutex_);
-        if (outgoing_queue_.size() >= kMaxOutgoingQueue) {
-            outgoing_queue_.pop_front();
-        }
-        outgoing_queue_.push_back(SerializeControlCommand(cmd));
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    if (outgoing_queue_.size() >= kMaxOutgoingQueue) {
+        outgoing_queue_.pop_front();
     }
+    outgoing_queue_.push_back(SerializeControlCommand(cmd));
 #ifdef _WIN32
     if (wake_event_) {
         ::SetEvent(static_cast<HANDLE>(wake_event_));
@@ -584,24 +604,36 @@ void IpcControlServer::ServerLoop() {
 
         if (!connected) {
             ::CloseHandle(hPipe);
+            ::WaitForSingleObject(hStop, 50);
             continue;
         }
 
+        const std::uint64_t connected_at_ms = WwiseRecon::NowMonotonicMs();
         client_connected_.store(true, std::memory_order_release);
         std::string read_accum;
+        bool discard_until_newline = false;
         char chunk[1024];
 
         auto process_read_chunk = [&](DWORD bytes_read) {
-            read_accum.append(chunk, bytes_read);
-            if (read_accum.size() > ipc::kMaxControlLineBytes * 2u) {
-                read_accum.clear();  // Drop runaway line safely
-                return;
+            std::string_view incoming(chunk, bytes_read);
+            if (discard_until_newline) {
+                const std::size_t nl = incoming.find('\n');
+                if (nl == std::string_view::npos) {
+                    return;
+                }
+                incoming.remove_prefix(nl + 1u);
+                discard_until_newline = false;
             }
+            read_accum.append(incoming.data(), incoming.size());
             std::size_t nl = 0;
             while ((nl = read_accum.find('\n')) != std::string::npos) {
                 const std::string line = read_accum.substr(0, nl);
                 read_accum.erase(0, nl + 1u);
                 HandleIncomingLine(line);
+            }
+            if (read_accum.size() > ipc::kMaxControlLineBytes) {
+                read_accum.clear();
+                discard_until_newline = true;
             }
         };
 
@@ -677,6 +709,10 @@ void IpcControlServer::ServerLoop() {
         client_connected_.store(false, std::memory_order_release);
         ::DisconnectNamedPipe(hPipe);
         ::CloseHandle(hPipe);
+        if (running_.load(std::memory_order_acquire) &&
+            (WwiseRecon::NowMonotonicMs() - connected_at_ms) < 50u) {
+            ::WaitForSingleObject(hStop, 50);
+        }
     }
 
     ::CloseHandle(hReadEvent);

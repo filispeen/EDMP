@@ -1,10 +1,16 @@
+#include "audio_source_plugin.h"
+#include "edmp_engine.h"
 #include "edpe_plugin_abi.h"
 #include "imgui_overlay.h"
 
 #include "test_check.h"
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -140,6 +146,82 @@ void TestDiagnosticUiRendering() {
     g_mock_ui = nullptr;
 }
 
+void TestEngineNonFiniteGuardsAndRingDrain() {
+    edmp::EdmpEngine engine;
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    const float inf_val = std::numeric_limits<float>::infinity();
+
+    engine.SetVolume(0.75f);
+    engine.SetVolume(nan_val);
+    engine.SetVolume(inf_val);
+    const float vol = edmp::GetGlobalAudioState().volume.load(std::memory_order_acquire);
+    EDMP_CHECK(std::isfinite(vol));
+    EDMP_CHECK(vol >= 0.0f && vol <= 1.0f);
+
+    engine.SetVolumeLocal(nan_val, 1000u);
+    EDMP_CHECK(std::isfinite(edmp::GetGlobalAudioState().volume.load(std::memory_order_acquire)));
+
+    engine.SetAutoEnvReverb(true, nan_val);
+    engine.SetDynamicEffects(true, true, nan_val);
+    const auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(std::isfinite(snap.auto_env_reverb_scale));
+    EDMP_CHECK(std::isfinite(snap.covas_ducking_gain));
+
+    // SyncGameAudioContext with non-finite vacuum depth must never poison target LPF
+    edmp::CapturedGameAudioContext bad_ctx{};
+    bad_ctx.vacuum_rtpc = nan_val;
+    bad_ctx.has_vacuum_rtpc = true;
+    bad_ctx.helmet_on = false;
+    bad_ctx.last_voice_activity_ms = 0u;
+    engine.SyncGameAudioContext(bad_ctx, 5000u);
+    EDMP_CHECK(std::isfinite(
+        edmp::GetGlobalAudioState().target_lpf_cutoff_hz.load(std::memory_order_acquire)));
+
+    // Verify ring reader drain safety when Execute() runs concurrently with Shutdown()
+    std::vector<std::uint8_t> ring_mem(edmp::ipc::AudioRingTotalBytes(1024u, 2u), 0u);
+    auto* hdr = reinterpret_cast<edmp::ipc::AudioRingHeader*>(ring_mem.data());
+    edmp::SpscAudioRingView::InitializeHeader(hdr, 48000u, 1024u);
+    auto& state = edmp::GetGlobalAudioState();
+    state.ring_header.store(hdr, std::memory_order_release);
+
+    edmp::EdmpSourcePlugin plugin;
+    edmp::wwise::AkAudioFormat fmt{};
+    fmt.uSampleRate = 48000u;
+    fmt.channelConfig.uNumChannels = 2u;
+    EDMP_CHECK(plugin.Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+
+    std::atomic<bool> stop_exec{false};
+    std::thread audio_thread([&]() {
+        float planar[2 * 128]{};
+        edmp::wwise::AkAudioBuffer buf{};
+        buf.pData = planar;
+        buf.channelConfig.uNumChannels = 2u;
+        buf.uMaxFrames = 128u;
+        while (!stop_exec.load(std::memory_order_acquire)) {
+            buf.uValidFrames = 0u;
+            plugin.Execute(&buf);
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    engine.Shutdown();
+    stop_exec.store(true, std::memory_order_release);
+    audio_thread.join();
+
+    EDMP_CHECK(state.active_ring_readers.load(std::memory_order_acquire) == 0u);
+    state.ring_header.store(nullptr, std::memory_order_release);
+}
+
+void TestEdpePluginLifecycleIdempotency() {
+    EdpeHostApi host{EDPE_PLUGIN_ABI_VERSION, nullptr, nullptr};
+    EDMP_CHECK(EdpePlugin_Init(&host));
+    // Second Init while active must be idempotent and return true
+    EDMP_CHECK(EdpePlugin_Init(&host));
+    EdpePlugin_Shutdown();
+    // Second Shutdown must be a safe no-op
+    EdpePlugin_Shutdown();
+}
+
 #ifdef _WIN32
 void TestVersionProxyForwardingAndPeExports() {
     EDMP_CHECK(edmp::VersionProxyResolveAll());
@@ -200,9 +282,11 @@ void TestVersionProxyForwardingAndPeExports() {
 int main() {
     TestPluginInfoAndAbiValidation();
     TestDiagnosticUiRendering();
+    TestEngineNonFiniteGuardsAndRingDrain();
+    TestEdpePluginLifecycleIdempotency();
 #ifdef _WIN32
     TestVersionProxyForwardingAndPeExports();
 #endif
-    std::cout << "[PASS] Stage 5 EDMP tests (EDPE Plugin ABI, EdpeUiApi diagnostic panel & fail-open)\n";
+    std::cout << "[PASS] Stage 5 EDMP tests (EDPE Plugin ABI, EdpeUiApi diagnostic panel, engine NaN guards, ring drain, lifecycle)\n";
     return 0;
 }

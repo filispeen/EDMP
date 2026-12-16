@@ -364,8 +364,9 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             probe_state = PostInitProbeState::Done;
         }
 
-        if (now_ms >= last_telemetry_log_ms + 2500u) {
-            last_telemetry_log_ms = now_ms;
+        if (monotonic_ms >= last_telemetry_log_ms &&
+            (monotonic_ms - last_telemetry_log_ms) >= 2500u) {
+            last_telemetry_log_ms = monotonic_ms;
             const TelemetrySnapshot snap =
                 g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
             const bool state_changed =
@@ -387,14 +388,15 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 snap.source_arg_order != prev_logged.source_arg_order ||
                 std::fabs(snap.volume - prev_logged.volume) > 0.005f;
             const bool active_heartbeat =
-                (now_ms >= last_telemetry_heartbeat_ms + 30000u) &&
+                (monotonic_ms >= last_telemetry_heartbeat_ms &&
+                 (monotonic_ms - last_telemetry_heartbeat_ms) >= 30000u) &&
                 (snap.ipc_connected || snap.debug_tone_enabled ||
                  snap.execute_calls != prev_logged.execute_calls);
             if (state_changed || active_heartbeat) {
                 LogTelemetrySnapshot(snap);
                 prev_logged = snap;
                 has_logged_telemetry = true;
-                last_telemetry_heartbeat_ms = now_ms;
+                last_telemetry_heartbeat_ms = monotonic_ms;
             }
         }
 
@@ -443,21 +445,35 @@ void StartRuntimeInternal(bool wait_for_edpe_handshake) {
 }
 
 void StopRuntimeInternal(bool process_terminating) {
+    if (process_terminating) {
+        // Under DLL_PROCESS_DETACH with lpvReserved != nullptr, Windows holds the loader lock
+        // and other threads may already be terminated. Never join threads, acquire contended
+        // locks, or call MinHook/Wwise APIs; detach std::thread handles to avoid std::terminate().
+        g_stop_requested.store(true, std::memory_order_release);
+        g_host_api.store(nullptr, std::memory_order_release);
+        if (g_worker_thread.joinable()) {
+            g_worker_thread.detach();
+        }
+        g_control_server.Stop(/*process_terminating=*/true);
+        g_runtime_started.store(false, std::memory_order_release);
+        return;
+    }
+
     std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
     if (!g_runtime_started.load(std::memory_order_acquire)) {
         return;
     }
     g_stop_requested.store(true, std::memory_order_release);
-    if (!process_terminating && g_worker_thread.joinable()) {
+    if (g_worker_thread.joinable()) {
         g_worker_thread.join();
     }
-    if (!process_terminating) {
+    {
         Config pending_cfg{};
         if (g_engine.ConsumePendingConfigSave(0u, 0u, pending_cfg)) {
             SaveConfig(GetConfigPath(), pending_cfg);
         }
     }
-    g_control_server.Stop();
+    g_control_server.Stop(/*process_terminating=*/false);
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
     g_host_api.store(nullptr, std::memory_order_release);

@@ -1,3 +1,4 @@
+#include "ipc_audio_receiver.h"
 #include "ipc_control_server.h"
 
 #include "test_check.h"
@@ -5,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -81,6 +83,16 @@ void TestMalformedAndOversizedRejection() {
     EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"unknown_msg"})").has_value());
     // Nested objects rejected
     EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","nested":{"a":1}})").has_value());
+    // Malformed negative / non-numeric primitives in unknown fields must be rejected
+    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":-abc})").has_value());
+    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":-})").has_value());
+    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":--5})").has_value());
+    // Valid negative number in unknown field is skipped cleanly
+    EDMP_CHECK(edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":-42.5,"title":"OK"})").has_value());
+    // Negative volume is safely ignored as a negative primitive without corrupting metadata
+    const auto neg_vol = edmp::ParseControlMessageLine(R"({"type":"state_changed","state":"playing","volume":-0.5})");
+    EDMP_CHECK(neg_vol.has_value());
+    EDMP_CHECK(!neg_vol->metadata.volume.has_value());
 
     // Oversized line (> 4096 bytes) rejected
     std::string huge = R"({"type":"now_playing","title":")";
@@ -99,6 +111,18 @@ void TestCommandSerializationAndQueueCap() {
     edmp::ControlCommand c3{edmp::ControlCommandType::SetVolume, 0, 0.75f, {}};
     EDMP_CHECK(edmp::SerializeControlCommand(c3) == "{\"cmd\":\"set_volume\",\"value\":0.750}\n");
 
+    // Non-finite volume values must never emit "nan" or "inf" into JSON
+    edmp::ControlCommand c_nan{edmp::ControlCommandType::SetVolume, 0,
+                               std::numeric_limits<float>::quiet_NaN(), {}};
+    EDMP_CHECK(edmp::SerializeControlCommand(c_nan) == "{\"cmd\":\"set_volume\",\"value\":0.000}\n");
+
+    edmp::ControlCommand c_inf{edmp::ControlCommandType::SetVolume, 0,
+                               std::numeric_limits<float>::infinity(), {}};
+    EDMP_CHECK(edmp::SerializeControlCommand(c_inf) == "{\"cmd\":\"set_volume\",\"value\":0.000}\n");
+
+    edmp::ControlCommand c_hi{edmp::ControlCommandType::SetVolume, 0, 2.5f, {}};
+    EDMP_CHECK(edmp::SerializeControlCommand(c_hi) == "{\"cmd\":\"set_volume\",\"value\":1.000}\n");
+
     edmp::ControlCommand c4{edmp::ControlCommandType::StatusUpdate, 0, 0.0f, "cockpit"};
     EDMP_CHECK(edmp::SerializeControlCommand(c4) == "{\"type\":\"edmp_status\",\"bus\":\"cockpit\"}\n");
 
@@ -107,6 +131,61 @@ void TestCommandSerializationAndQueueCap() {
         server.EnqueueCommand(c1);
     }
     EDMP_CHECK(server.PendingOutgoingCount() <= 64u);
+}
+
+void TestAudioReceiverValidationAndLifecycle() {
+    edmp::IpcAudioReceiver rx;
+    // Reject non-power-of-two, zero, and oversized capacity
+    EDMP_CHECK(!rx.Open(48000u, 0u));
+    EDMP_CHECK(!rx.Open(48000u, 3000u));
+    EDMP_CHECK(!rx.Open(48000u, 1u << 22));
+    EDMP_CHECK(!rx.IsOpen());
+
+    // Reject invalid sample rates
+    EDMP_CHECK(!rx.Open(0u, 1024u));
+    EDMP_CHECK(!rx.Open(1000u, 1024u));
+    EDMP_CHECK(!rx.Open(1000000u, 1024u));
+    EDMP_CHECK(!rx.IsOpen());
+
+#ifdef _WIN32
+    // Valid parameters succeed on Windows Named SHM
+    EDMP_CHECK(rx.Open(48000u, 1024u));
+    EDMP_CHECK(rx.IsOpen());
+    EDMP_CHECK(rx.View().IsValid());
+    EDMP_CHECK(rx.View().CapacityFrames() == 1024u);
+    EDMP_CHECK(rx.View().Header()->sample_rate == 48000u);
+    rx.Close();
+    EDMP_CHECK(!rx.IsOpen());
+#endif
+}
+
+void TestControlServerConcurrentEnqueueAndStop() {
+    edmp::IpcControlServer server;
+    std::atomic<int> cb_count{0};
+    EDMP_CHECK(server.Start([&](const edmp::TrackMetadata&) {
+        cb_count.fetch_add(1, std::memory_order_relaxed);
+    }));
+
+    std::atomic<bool> stop_flag{false};
+    std::thread producer([&]() {
+        for (int i = 0; i < 200 && !stop_flag.load(std::memory_order_acquire); ++i) {
+            server.EnqueueCommand({edmp::ControlCommandType::PlayPause, 0, 0.0f, {}});
+            std::this_thread::yield();
+        }
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    server.Stop(false);
+    stop_flag.store(true, std::memory_order_release);
+    producer.join();
+
+    // After Stop(), callback must be cleared so late lines do not invoke dangling closures
+    const int before = cb_count.load(std::memory_order_acquire);
+    EDMP_CHECK(server.HandleIncomingLine(R"({"type":"state_changed","state":"paused","position_ms":100})"));
+    EDMP_CHECK(cb_count.load(std::memory_order_acquire) == before);
+
+    // Calling Stop(true) when already stopped must be a safe no-op
+    server.Stop(true);
 }
 
 void TestNamedPipeLowLatencyRoundtrip() {
@@ -174,7 +253,9 @@ int main() {
     TestValidNowPlayingAndStateChanged();
     TestMalformedAndOversizedRejection();
     TestCommandSerializationAndQueueCap();
+    TestAudioReceiverValidationAndLifecycle();
+    TestControlServerConcurrentEnqueueAndStop();
     TestNamedPipeLowLatencyRoundtrip();
-    std::cout << "[PASS] Stage 4 EDMP tests (JSON-lines control parser, oversized/malformed rejection, queue cap, Named Pipe roundtrip)\n";
+    std::cout << "[PASS] Stage 4 EDMP tests (JSON-lines control parser, oversized/malformed rejection, queue cap, SHM bounds, concurrent stop, Named Pipe roundtrip)\n";
     return 0;
 }

@@ -167,7 +167,9 @@ public:
     [[nodiscard]] wwise::AkGameObjectID BoundListenerId() const noexcept {
         return bound_listener_id_atomic_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] wwise::AkBankID LoadedBankId() const noexcept { return loaded_bank_id_; }
+    [[nodiscard]] wwise::AkBankID LoadedBankId() const noexcept {
+        return loaded_bank_id_atomic_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const IpcAudioReceiver& AudioReceiver() const noexcept { return audio_receiver_; }
 
 private:
@@ -214,6 +216,7 @@ private:
     std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
     std::atomic<std::uint8_t> source_arg_order_atomic_{
         static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst)};
+    std::atomic<wwise::AkBankID> loaded_bank_id_atomic_{wwise::AK_INVALID_BANK_ID};
     std::atomic<wwise::AkPlayingID> playing_id_atomic_{wwise::AK_INVALID_PLAYING_ID};
     std::atomic<bool> listener_bound_atomic_{false};
     std::atomic<wwise::AkGameObjectID> bound_listener_id_atomic_{wwise::AK_INVALID_GAME_OBJECT};

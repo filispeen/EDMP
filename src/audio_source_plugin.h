@@ -37,6 +37,9 @@ struct AudioEngineSharedState {
     std::atomic<std::uint64_t> current_time_ms{0u};
     std::atomic<ipc::AudioRingHeader*> ring_header{nullptr};
     std::atomic<float*> ring_samples{nullptr};
+    // Lock-free in-flight reader counter incremented/decremented around ring access in Execute()
+    // so Shutdown() can drain active RT readers before UnmapViewOfFile().
+    std::atomic<std::uint32_t> active_ring_readers{0u};
 
     // Lock-free RT telemetry counters (written exclusively via relaxed atomics on Wwise RT thread).
     std::atomic<std::uint64_t> create_plugin_calls{0u};

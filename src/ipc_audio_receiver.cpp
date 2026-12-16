@@ -14,6 +14,14 @@ IpcAudioReceiver::~IpcAudioReceiver() { Close(); }
 bool IpcAudioReceiver::Open(std::uint32_t default_sample_rate, std::uint32_t capacity_frames) {
     Close();
 
+    if (capacity_frames == 0u || (capacity_frames & (capacity_frames - 1u)) != 0u ||
+        capacity_frames > (1u << 20u)) {
+        return false;
+    }
+    if (default_sample_rate < 8000u || default_sample_rate > 384000u) {
+        default_sample_rate = 48000u;
+    }
+
 #ifdef _WIN32
     const std::size_t total_bytes =
         ipc::AudioRingTotalBytes(capacity_frames, ipc::kDefaultChannels);
@@ -38,7 +46,8 @@ bool IpcAudioReceiver::Open(std::uint32_t default_sample_rate, std::uint32_t cap
                                              sizeof(ipc::AudioRingHeader));
 
     if (!already_existed || hdr->magic != ipc::kAudioRingMagic ||
-        hdr->version != ipc::kAudioRingVersion) {
+        hdr->version != ipc::kAudioRingVersion || hdr->channels != ipc::kDefaultChannels ||
+        hdr->capacity_frames != capacity_frames || hdr->sample_rate == 0u) {
         SpscAudioRingView::InitializeHeader(hdr, default_sample_rate, capacity_frames);
     }
 
