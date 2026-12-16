@@ -933,14 +933,18 @@ void EdmpEngine::SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::
         return;
     }
 
-    float vacuum_depth = ctx.vacuum_state_active ? 1.0f : 0.0f;
-    if (ctx.has_vacuum_rtpc && std::isfinite(ctx.vacuum_rtpc)) {
-        vacuum_depth = std::max(vacuum_depth, std::clamp(ctx.vacuum_rtpc, 0.0f, 1.0f));
-    }
+    float vacuum_depth = 0.0f;
     if (ctx.saw_pressurized_atmosphere && ctx.has_atmosphere_rtpc &&
         std::isfinite(ctx.cockpit_atmosphere_rtpc)) {
-        const float atmo_drop = std::clamp(1.0f - ctx.cockpit_atmosphere_rtpc, 0.0f, 1.0f);
-        vacuum_depth = std::max(vacuum_depth, atmo_drop);
+        // Elite Dangerous sets global inside_vacuum=1 at 60 FPS while the ship is in space even
+        // when the canopy is intact (cockpit_atmosphere=1 / "pressurised" 0x3ef470c8). Once
+        // cockpit_atmosphere is observed, drive the canopy-breach LPF strictly from atmosphere loss.
+        vacuum_depth = std::clamp(1.0f - ctx.cockpit_atmosphere_rtpc, 0.0f, 1.0f);
+    } else {
+        vacuum_depth = ctx.vacuum_state_active ? 1.0f : 0.0f;
+        if (ctx.has_vacuum_rtpc && std::isfinite(ctx.vacuum_rtpc)) {
+            vacuum_depth = std::max(vacuum_depth, std::clamp(ctx.vacuum_rtpc, 0.0f, 1.0f));
+        }
     }
 
     const bool dry_bypass = (active_mode_ == RoutingMode::Direct);

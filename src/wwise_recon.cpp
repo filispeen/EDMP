@@ -316,7 +316,8 @@ bool IsTruthyStateHash(std::uint32_t state_id) noexcept {
 bool IsFalsyStateHash(std::uint32_t state_id) noexcept {
     return state_id == 0u || state_id == WwiseFnv1_32("no") || state_id == WwiseFnv1_32("false") ||
            state_id == WwiseFnv1_32("off") || state_id == WwiseFnv1_32("none") ||
-           state_id == WwiseFnv1_32("helmet_off") || state_id == WwiseFnv1_32("depressurized");
+           state_id == WwiseFnv1_32("helmet_off") || state_id == WwiseFnv1_32("depressurized") ||
+           state_id == WwiseFnv1_32("depressurised");
 }
 
 bool IsVacuumBreachStateHash(std::uint32_t state_id) noexcept {
@@ -326,16 +327,17 @@ bool IsVacuumBreachStateHash(std::uint32_t state_id) noexcept {
 }
 
 bool IsAtmospherePressurizedHash(std::uint32_t state_id) noexcept {
-    return state_id == WwiseFnv1_32("pressurized") || state_id == WwiseFnv1_32("normal") ||
-           state_id == WwiseFnv1_32("intact") || state_id == WwiseFnv1_32("yes") ||
-           state_id == WwiseFnv1_32("true") || state_id == WwiseFnv1_32("on");
+    return state_id == WwiseFnv1_32("pressurized") || state_id == WwiseFnv1_32("pressurised") ||
+           state_id == WwiseFnv1_32("normal") || state_id == WwiseFnv1_32("intact") ||
+           state_id == WwiseFnv1_32("yes") || state_id == WwiseFnv1_32("true") ||
+           state_id == WwiseFnv1_32("on");
 }
 
 bool IsAtmosphereBreachedHash(std::uint32_t state_id) noexcept {
     return state_id == WwiseFnv1_32("breached") || state_id == WwiseFnv1_32("vacuum") ||
-           state_id == WwiseFnv1_32("depressurized") || state_id == WwiseFnv1_32("no") ||
-           state_id == WwiseFnv1_32("false") || state_id == WwiseFnv1_32("off") ||
-           state_id == WwiseFnv1_32("none");
+           state_id == WwiseFnv1_32("depressurized") || state_id == WwiseFnv1_32("depressurised") ||
+           state_id == WwiseFnv1_32("no") || state_id == WwiseFnv1_32("false") ||
+           state_id == WwiseFnv1_32("off") || state_id == WwiseFnv1_32("none");
 }
 
 

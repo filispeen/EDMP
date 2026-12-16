@@ -480,6 +480,15 @@ void TestGameAudioContextAndListenerCapture() {
     EDMP_CHECK(ctx.has_atmosphere_rtpc && std::fabs(ctx.cockpit_atmosphere_rtpc) < 1e-4f);
 
     // Helmet & Location states/switches
+    // British spelling used by Elite Dangerous: "pressurised" (0x3ef470c8) / "depressurised"
+    EDMP_CHECK(edmp::WwiseFnv1_32("pressurised") == 0x3EF470C8u);
+    edmp::WwiseRecon::RecordObservedState(0xBCF9566Fu, 0x3EF470C8u, 220u);
+    ctx = edmp::WwiseRecon::GetCapturedGameAudioContext();
+    EDMP_CHECK(ctx.saw_pressurized_atmosphere && std::fabs(ctx.cockpit_atmosphere_rtpc - 1.0f) < 1e-4f);
+    edmp::WwiseRecon::RecordObservedState(0xBCF9566Fu, edmp::WwiseFnv1_32("depressurised"), 230u);
+    ctx = edmp::WwiseRecon::GetCapturedGameAudioContext();
+    EDMP_CHECK(std::fabs(ctx.cockpit_atmosphere_rtpc) < 1e-4f);
+
     edmp::WwiseRecon::RecordObservedState(0x8E24E444u, edmp::WwiseFnv1_32("helmet_on"), 250u);
     EDMP_CHECK(edmp::WwiseRecon::GetCapturedGameAudioContext().helmet_on);
     edmp::WwiseRecon::RecordObservedState(0x8E24E444u, edmp::WwiseFnv1_32("helmet_off"), 260u);

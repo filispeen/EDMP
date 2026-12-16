@@ -675,6 +675,25 @@ void TestListenerRelative3DAndDynamicDspAndConfigSave() {
     // 0.25 * (1 - 0.8 * 1.0) * 0.5 = 0.025 max wet during vacuum + helmet
     EDMP_CHECK(g_mock.last_aux_gain <= 0.03f);
 
+    // Intact pressurized cockpit in space (cockpit_atmosphere=1.0 + inside_vacuum=1.0) must stay clean
+    edmp::CapturedGameAudioContext intact_space{};
+    intact_space.has_atmosphere_rtpc = true;
+    intact_space.saw_pressurized_atmosphere = true;
+    intact_space.cockpit_atmosphere_rtpc = 1.0f;
+    intact_space.has_vacuum_rtpc = true;
+    intact_space.vacuum_rtpc = 1.0f;
+    engine.SyncGameAudioContext(intact_space, 11000u);
+    snap = engine.GetTelemetrySnapshot(true);
+    EDMP_CHECK(std::fabs(snap.active_vacuum_depth) < 1e-4f);
+    EDMP_CHECK(snap.active_lpf_cutoff_hz > 19900.0f);
+
+    // Canopy breach (cockpit_atmosphere drops to 0.0) engages 450 Hz LPF
+    intact_space.cockpit_atmosphere_rtpc = 0.0f;
+    engine.SyncGameAudioContext(intact_space, 11500u);
+    snap = engine.GetTelemetrySnapshot(true);
+    EDMP_CHECK(std::fabs(snap.active_vacuum_depth - 1.0f) < 1e-4f);
+    EDMP_CHECK(snap.active_lpf_cutoff_hz < 500.0f);
+
     // Past covas_ducking_hold_ms (1800ms) -> COVAS releases while vacuum stays (0.65)
     engine.SyncGameAudioContext(ctx, 12000u);
     snap = engine.GetTelemetrySnapshot(false);
