@@ -43,7 +43,8 @@ std::thread g_worker_thread;
 WwiseApi g_wwise_api{};
 EdmpEngine g_engine{};
 IpcControlServer g_control_server{};
-std::atomic<const EdpeHostApi*> g_host_api{nullptr};
+using HostLogFn = void (*)(const char*, const char*);
+std::atomic<HostLogFn> g_host_log_fn{nullptr};
 #ifdef _WIN32
 HANDLE g_instance_event = nullptr;
 #endif
@@ -56,9 +57,8 @@ std::uint64_t EpochMs() noexcept {
 
 void LogMessage(const std::string& msg) {
     WwiseRecon::LogLine(msg);
-    const EdpeHostApi* host = g_host_api.load(std::memory_order_acquire);
-    if (host && host->logFn) {
-        host->logFn("EDMP", msg.c_str());
+    if (const HostLogFn log_fn = g_host_log_fn.load(std::memory_order_acquire)) {
+        log_fn("EDMP", msg.c_str());
     }
 }
 
@@ -450,7 +450,7 @@ void StopRuntimeInternal(bool process_terminating) {
         // and other threads may already be terminated. Never join threads, acquire contended
         // locks, or call MinHook/Wwise APIs; detach std::thread handles to avoid std::terminate().
         g_stop_requested.store(true, std::memory_order_release);
-        g_host_api.store(nullptr, std::memory_order_release);
+        g_host_log_fn.store(nullptr, std::memory_order_release);
         if (g_worker_thread.joinable()) {
             g_worker_thread.detach();
         }
@@ -476,7 +476,7 @@ void StopRuntimeInternal(bool process_terminating) {
     g_control_server.Stop(/*process_terminating=*/false);
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
-    g_host_api.store(nullptr, std::memory_order_release);
+    g_host_log_fn.store(nullptr, std::memory_order_release);
 #ifdef _WIN32
     if (g_instance_event) {
         ::CloseHandle(g_instance_event);
@@ -509,7 +509,7 @@ EDMP_EXPORT bool EdpePlugin_Init(const EdpeHostApi* hostApi) {
     if (!edmp::ValidateHostApi(hostApi)) {
         return false;
     }
-    edmp::g_host_api.store(hostApi, std::memory_order_release);
+    edmp::g_host_log_fn.store(hostApi->logFn, std::memory_order_release);
     edmp::g_managed_by_edpe.store(true, std::memory_order_release);
     edmp::SetImGuiContext(hostApi->imguiContext);
     edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/false);

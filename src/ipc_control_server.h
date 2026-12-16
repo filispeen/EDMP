@@ -88,6 +88,7 @@ public:
         return client_connected_.load(std::memory_order_acquire);
     }
     [[nodiscard]] TrackMetadata LatestMetadata() const;
+    void CopyLatestMetadata(TrackMetadata& out) const;
     [[nodiscard]] std::size_t PendingOutgoingCount() const;
 
 private:

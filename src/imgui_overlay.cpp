@@ -24,7 +24,8 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         return;
     }
 
-    const TrackMetadata meta = control.LatestMetadata();
+    thread_local TrackMetadata meta{};
+    control.CopyLatestMetadata(meta);
     const bool connected = control.IsClientConnected();
     const TelemetrySnapshot snap = engine.GetTelemetrySnapshot(connected);
 
@@ -124,7 +125,8 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         "Suit (Voice_Suit)",
     };
     int current_mode = static_cast<int>(snap.routing_mode);
-    if (ui->combo("Bus Mode##edmp_bus", &current_mode, modes, 8)) {
+    if (ui->combo("Bus Mode##edmp_bus", &current_mode, modes, 8) &&
+        current_mode >= 0 && current_mode < 8) {
         const auto next_mode = static_cast<RoutingMode>(current_mode);
         engine.SetRoutingMode(next_mode);
         control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,

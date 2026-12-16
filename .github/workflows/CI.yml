@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   CI:

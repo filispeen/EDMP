@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -212,6 +213,101 @@ void TestEngineNonFiniteGuardsAndRingDrain() {
     state.ring_header.store(nullptr, std::memory_order_release);
 }
 
+
+void TestConfigParsingValidationAndAtomicSave() {
+    // UTF-8 BOM + corrupt / NaN / Inf / out-of-range values
+    const std::string ini_with_bom =
+        "\xEF\xBB\xBF[General]\n"
+        "volume = nan\n"
+        "max_log_size_mb = 999\n"
+        "recon_dedup_window_ms = 999999\n"
+        "debug_test_tone = yes\n"
+        "[Routing]\n"
+        "mode = cockpit\n"
+        "auto_env_reverb_scale = inf\n"
+        "aux_send_gain = -5.0\n"
+        "covas_ducking_gain = nan\n"
+        "covas_ducking_hold_ms = 50\n"
+        "emitter_offset_x = 120.0\n"
+        "emitter_offset_y = -120.0\n"
+        "emitter_offset_z = nan\n"
+        "[IPC]\n"
+        "disconnect_timeout_ms = 10\n";
+
+    const edmp::Config parsed = edmp::ParseConfigString(ini_with_bom);
+    EDMP_CHECK(std::isfinite(parsed.volume) && std::fabs(parsed.volume - 0.85f) < 1e-5f);
+    EDMP_CHECK(parsed.max_log_size_mb == 100u);
+    EDMP_CHECK(parsed.recon_dedup_window_ms == 60000u);
+    EDMP_CHECK(parsed.debug_test_tone);
+    EDMP_CHECK(parsed.routing_mode == edmp::RoutingMode::Cockpit);
+    EDMP_CHECK(std::isfinite(parsed.auto_env_reverb_scale) &&
+               std::fabs(parsed.auto_env_reverb_scale - 0.15f) < 1e-5f);
+    EDMP_CHECK(std::fabs(parsed.aux_send_gain - 0.0f) < 1e-5f);
+    EDMP_CHECK(std::isfinite(parsed.covas_ducking_gain) &&
+               std::fabs(parsed.covas_ducking_gain - 0.45f) < 1e-5f);
+    EDMP_CHECK(parsed.covas_ducking_hold_ms == 200u);
+    EDMP_CHECK(std::fabs(parsed.emitter_offset_x - 50.0f) < 1e-5f);
+    EDMP_CHECK(std::fabs(parsed.emitter_offset_y + 50.0f) < 1e-5f);
+    EDMP_CHECK(std::isfinite(parsed.emitter_offset_z) &&
+               std::fabs(parsed.emitter_offset_z - 0.80f) < 1e-5f);
+    EDMP_CHECK(parsed.disconnect_timeout_ms == 50u);
+
+    // SerializeConfig must never emit NaN/Inf or embedded newlines in log_path
+    edmp::Config dirty{};
+    dirty.volume = std::numeric_limits<float>::quiet_NaN();
+    dirty.auto_env_reverb_scale = std::numeric_limits<float>::infinity();
+    dirty.log_path = "my_log\n[Routing]\nmode=direct";
+    const std::string serialized = edmp::SerializeConfig(dirty);
+    EDMP_CHECK(serialized.find("nan") == std::string::npos);
+    EDMP_CHECK(serialized.find("inf") == std::string::npos);
+    const edmp::Config reparsed = edmp::ParseConfigString(serialized);
+    EDMP_CHECK(reparsed.log_path.find('\n') == std::string::npos);
+    EDMP_CHECK(std::fabs(reparsed.volume - 0.85f) < 1e-5f);
+
+    // Missing file returns clean defaults
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto missing_path = tmp_dir / "edmp_nonexistent_config_test_99123.ini";
+    std::error_code ec;
+    std::filesystem::remove(missing_path, ec);
+    const edmp::Config fallback = edmp::LoadConfig(missing_path);
+    EDMP_CHECK(fallback.routing_mode == edmp::RoutingMode::Direct);
+    EDMP_CHECK(std::fabs(fallback.volume - 0.85f) < 1e-5f);
+
+    // Atomic SaveConfig + LoadConfig roundtrip
+    const auto save_path = tmp_dir / "edmp_atomic_save_test.ini";
+    edmp::Config to_save{};
+    to_save.routing_mode = edmp::RoutingMode::GalNet;
+    to_save.volume = 0.42f;
+    to_save.spatial_3d_enabled = true;
+    to_save.emitter_offset_z = 1.25f;
+    EDMP_CHECK(edmp::SaveConfig(save_path, to_save));
+    const edmp::Config loaded = edmp::LoadConfig(save_path);
+    EDMP_CHECK(loaded.routing_mode == edmp::RoutingMode::GalNet);
+    EDMP_CHECK(std::fabs(loaded.volume - 0.42f) < 1e-3f);
+    EDMP_CHECK(loaded.spatial_3d_enabled);
+    EDMP_CHECK(std::fabs(loaded.emitter_offset_z - 1.25f) < 1e-3f);
+    std::filesystem::remove(save_path, ec);
+}
+
+void TestUiApiPartialNullAndVersionGuards() {
+    EdpeUiApi bad_ver{
+        EDPE_UI_API_VERSION + 1u, &MockText, &MockText, &MockSep, &MockSameLine,
+        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
+    };
+    EDMP_CHECK(!edmp::ValidateUiApi(&bad_ver));
+
+    EdpeUiApi null_combo{
+        EDPE_UI_API_VERSION, &MockText, &MockText, &MockSep, &MockSameLine,
+        &MockButton, &MockCheckbox, &MockSliderFloat, nullptr,
+    };
+    EDMP_CHECK(!edmp::ValidateUiApi(&null_combo));
+
+    edmp::EdmpEngine engine;
+    edmp::IpcControlServer control;
+    edmp::RenderEdmpUi(&bad_ver, engine, control);
+    edmp::RenderEdmpUi(&null_combo, engine, control);
+}
+
 void TestEdpePluginLifecycleIdempotency() {
     EdpeHostApi host{EDPE_PLUGIN_ABI_VERSION, nullptr, nullptr};
     EDMP_CHECK(EdpePlugin_Init(&host));
@@ -283,6 +379,8 @@ int main() {
     TestPluginInfoAndAbiValidation();
     TestDiagnosticUiRendering();
     TestEngineNonFiniteGuardsAndRingDrain();
+    TestConfigParsingValidationAndAtomicSave();
+    TestUiApiPartialNullAndVersionGuards();
     TestEdpePluginLifecycleIdempotency();
 #ifdef _WIN32
     TestVersionProxyForwardingAndPeExports();

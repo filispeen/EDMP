@@ -69,7 +69,7 @@ float ParseFloat(std::string_view sv, float fallback) noexcept {
     std::string tmp(sv);
     char* end = nullptr;
     const float value = std::strtof(tmp.c_str(), &end);
-    if (end != tmp.c_str() && *end == '\0') {
+    if (end != tmp.c_str() && *end == '\0' && std::isfinite(value)) {
         return value;
     }
     return fallback;
@@ -126,6 +126,11 @@ const char* RoutingModeToString(RoutingMode mode) noexcept {
 }
 
 Config ParseConfigString(std::string_view ini_text) {
+    if (ini_text.size() >= 3u && static_cast<unsigned char>(ini_text[0]) == 0xEFu &&
+        static_cast<unsigned char>(ini_text[1]) == 0xBBu &&
+        static_cast<unsigned char>(ini_text[2]) == 0xBFu) {
+        ini_text.remove_prefix(3u);
+    }
     Config cfg{};
     std::string current_section;
 
@@ -173,7 +178,8 @@ Config ParseConfigString(std::string_view ini_text) {
             } else if (key == "log_path" && !val.empty()) {
                 cfg.log_path = std::string(val);
             } else if (key == "recon_dedup_window_ms") {
-                cfg.recon_dedup_window_ms = ParseUint<std::uint32_t>(val, cfg.recon_dedup_window_ms);
+                cfg.recon_dedup_window_ms =
+                    std::clamp(ParseUint<std::uint32_t>(val, cfg.recon_dedup_window_ms), 0u, 60000u);
             } else if (key == "max_log_size_mb") {
                 cfg.max_log_size_mb =
                     std::clamp(ParseUint<std::uint32_t>(val, cfg.max_log_size_mb), 1u, 100u);
@@ -292,16 +298,30 @@ std::string SerializeConfig(const Config& cfg) {
         }
     };
 
+    auto safe_float = [](float val, float lo, float hi, float fallback) noexcept -> float {
+        return std::isfinite(val) ? std::clamp(val, lo, hi) : fallback;
+    };
+    std::string safe_log_path;
+    safe_log_path.reserve(cfg.log_path.size());
+    for (char ch : cfg.log_path) {
+        if (ch != '\r' && ch != '\n' && static_cast<unsigned char>(ch) >= 0x20u) {
+            safe_log_path.push_back(ch);
+        }
+    }
+    if (safe_log_path.empty()) {
+        safe_log_path = "edmp_recon.log";
+    }
+
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(3);
     oss << "[General]\n";
     oss << "recon_enabled = " << (cfg.recon_enabled ? "true" : "false") << "\n";
     oss << "recon_verbose_hooks = " << (cfg.recon_verbose_hooks ? "true" : "false") << "\n";
-    oss << "log_path = " << (cfg.log_path.empty() ? "edmp_recon.log" : cfg.log_path) << "\n";
-    oss << "recon_dedup_window_ms = " << cfg.recon_dedup_window_ms << "\n";
+    oss << "log_path = " << safe_log_path << "\n";
+    oss << "recon_dedup_window_ms = " << std::clamp(cfg.recon_dedup_window_ms, 0u, 60000u) << "\n";
     oss << "max_log_size_mb = " << std::clamp(cfg.max_log_size_mb, 1u, 100u) << "\n";
     oss << "debug_test_tone = " << (cfg.debug_test_tone ? "true" : "false") << "\n";
-    oss << "volume = " << std::clamp(cfg.volume, 0.0f, 1.0f) << "\n\n";
+    oss << "volume = " << safe_float(cfg.volume, 0.0f, 1.0f, 0.85f) << "\n\n";
 
     oss << "[Routing]\n";
     oss << "mode = " << RoutingModeToString(cfg.routing_mode) << "\n";
@@ -319,21 +339,21 @@ std::string SerializeConfig(const Config& cfg) {
     write_hex_or_zero(oss, cfg.cockpit_game_object_id);
     oss << "\n";
     oss << "auto_env_reverb = " << (cfg.auto_env_reverb ? "true" : "false") << "\n";
-    oss << "auto_env_reverb_scale = " << std::clamp(cfg.auto_env_reverb_scale, 0.0f, 1.0f) << "\n";
+    oss << "auto_env_reverb_scale = " << safe_float(cfg.auto_env_reverb_scale, 0.0f, 1.0f, 0.15f) << "\n";
     oss << "aux_send_enabled = " << (cfg.aux_send_enabled ? "true" : "false") << "\n";
     oss << "aux_bus_id = ";
     write_hex_or_zero(oss, cfg.aux_bus_id);
     oss << "\n";
-    oss << "aux_send_gain = " << std::clamp(cfg.aux_send_gain, 0.0f, 1.0f) << "\n";
+    oss << "aux_send_gain = " << safe_float(cfg.aux_send_gain, 0.0f, 1.0f, 0.5f) << "\n";
     oss << "vacuum_filter_enabled = " << (cfg.vacuum_filter_enabled ? "true" : "false") << "\n";
     oss << "covas_ducking_enabled = " << (cfg.covas_ducking_enabled ? "true" : "false") << "\n";
-    oss << "covas_ducking_gain = " << std::clamp(cfg.covas_ducking_gain, 0.10f, 1.0f) << "\n";
+    oss << "covas_ducking_gain = " << safe_float(cfg.covas_ducking_gain, 0.10f, 1.0f, 0.45f) << "\n";
     oss << "covas_ducking_hold_ms = " << std::clamp(cfg.covas_ducking_hold_ms, 200u, 10000u)
         << "\n";
     oss << "spatial_3d_enabled = " << (cfg.spatial_3d_enabled ? "true" : "false") << "\n";
-    oss << "emitter_offset_x = " << std::clamp(cfg.emitter_offset_x, -50.0f, 50.0f) << "\n";
-    oss << "emitter_offset_y = " << std::clamp(cfg.emitter_offset_y, -50.0f, 50.0f) << "\n";
-    oss << "emitter_offset_z = " << std::clamp(cfg.emitter_offset_z, -50.0f, 50.0f) << "\n\n";
+    oss << "emitter_offset_x = " << safe_float(cfg.emitter_offset_x, -50.0f, 50.0f, 0.0f) << "\n";
+    oss << "emitter_offset_y = " << safe_float(cfg.emitter_offset_y, -50.0f, 50.0f, 0.25f) << "\n";
+    oss << "emitter_offset_z = " << safe_float(cfg.emitter_offset_z, -50.0f, 50.0f, 0.80f) << "\n\n";
 
     oss << "[IPC]\n";
     oss << "enabled = " << (cfg.ipc_enabled ? "true" : "false") << "\n";

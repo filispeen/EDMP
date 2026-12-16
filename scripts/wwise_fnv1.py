@@ -19,7 +19,11 @@ FNV1_32_PRIME = 0x01000193
 def wwise_fnv1_32(name: str) -> int:
     """Wwise GetIDFromString: lowercase ASCII + 32-bit FNV-1 (multiply then XOR)."""
     h = FNV1_32_BASIS
-    for b in name.lower().encode("ascii"):
+    try:
+        raw = name.lower().encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Wwise ID name must be ASCII: {name!r}") from exc
+    for b in raw:
         h = (h * FNV1_32_PRIME) & 0xFFFFFFFF
         h ^= b
     return h
@@ -30,6 +34,10 @@ def inspect_bnk_header(path: Path) -> None:
     if len(data) < 16 or data[:4] != b"BKHD":
         raise ValueError(f"{path} does not start with a valid BKHD chunk")
     chunk_size, bank_gen_version, bank_id = struct.unpack_from("<III", data, 4)
+    if chunk_size < 8 or len(data) < 8 + chunk_size:
+        raise ValueError(
+            f"{path} has truncated or invalid BKHD chunk_size={chunk_size} (file_size={len(data)})"
+        )
     print(f"File:                {path}")
     print(f"BKHD Chunk Size:     {chunk_size} bytes")
     print(f"BankGeneratorVersion:{bank_gen_version} (0x{bank_gen_version:08X})")

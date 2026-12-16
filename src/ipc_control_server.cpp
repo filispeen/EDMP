@@ -500,6 +500,17 @@ TrackMetadata IpcControlServer::LatestMetadata() const {
     return latest_metadata_;
 }
 
+void IpcControlServer::CopyLatestMetadata(TrackMetadata& out) const {
+    std::lock_guard<std::mutex> lk(state_mutex_);
+    out.title.assign(latest_metadata_.title);
+    out.artist.assign(latest_metadata_.artist);
+    out.album.assign(latest_metadata_.album);
+    out.duration_ms = latest_metadata_.duration_ms;
+    out.position_ms = latest_metadata_.position_ms;
+    out.state = latest_metadata_.state;
+    out.volume = latest_metadata_.volume;
+}
+
 std::size_t IpcControlServer::PendingOutgoingCount() const {
     std::lock_guard<std::mutex> lk(state_mutex_);
     return outgoing_queue_.size();
