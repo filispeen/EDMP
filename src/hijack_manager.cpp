@@ -1473,7 +1473,10 @@ bool HijackManager::ShouldDuckSuitHelmet() const {
     std::shared_lock<std::shared_mutex> lk(mutex_);
     for (const auto& [orig_go, idx] : active_by_orig_) {
         (void)orig_go;
-        if (pool_[idx].state == SlotState::Active && pool_[idx].rule.duck_suit_helmet) {
+        const auto& slot = pool_[idx];
+        if (slot.state == SlotState::Active && slot.rule.duck_suit_helmet &&
+            (!dispatch_.start_shadow_voice ||
+             slot.shadow_playing_id != wwise::AK_INVALID_PLAYING_ID)) {
             return true;
         }
     }

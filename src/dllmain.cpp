@@ -144,6 +144,11 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     }
 
     Config cfg = LoadConfig(GetConfigPath());
+    std::filesystem::path resolved_hijack_rules_path;
+    if (!cfg.hijack_rules_path.empty()) {
+        std::filesystem::path hp(cfg.hijack_rules_path);
+        resolved_hijack_rules_path = hp.is_relative() ? (GetModuleDirectory() / hp) : hp;
+    }
     Config recon_cfg = cfg;
     if (!recon_cfg.log_path.empty()) {
         std::filesystem::path lp(recon_cfg.log_path);
@@ -232,6 +237,9 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         LogMessage(oss.str());
     }
 
+    if (!resolved_hijack_rules_path.empty()) {
+        WwiseRecon::Hijack().SetRules(HijackRulesConfig::LoadFromFile(resolved_hijack_rules_path));
+    }
     const bool engine_ok = g_engine.Initialize(g_wwise_api, cfg);
     {
         std::ostringstream oss;

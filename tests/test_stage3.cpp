@@ -358,7 +358,8 @@ void TestEngineRoutingAndFailOpen() {
     EDMP_CHECK(engine.IsListenerBound());
     EDMP_CHECK(engine.BoundListenerId() == kListenerA);
     constexpr int kExpectedOwnedGos =
-        static_cast<int>(edmp::kRoutingModeCount + edmp::kTotalCockpitSpatialGameObjects);
+        static_cast<int>(edmp::kRoutingModeCount + edmp::kTotalCockpitSpatialGameObjects +
+                         edmp::kEdmpHijackShadowPoolSize);
     EDMP_CHECK(g_mock.set_listeners_calls == kExpectedOwnedGos);
     EDMP_CHECK(g_mock.last_bound_emitter == edmp::EdmpEngine::kEdmpGameObjectId);
     EDMP_CHECK(g_mock.last_bound_listener == kListenerA);

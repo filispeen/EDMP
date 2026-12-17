@@ -118,7 +118,8 @@ struct RtBroadcastCache {
 
 // Shared atomic runtime state read/written by EdmpSourcePlugin::Execute() without locks.
 struct AudioEngineSharedState {
-    static constexpr std::size_t kBusSlotCount = 7u;
+    static constexpr std::size_t kBusSlotCount = 8u;
+    static constexpr std::size_t kHijackBusSlot = 7u;
     static constexpr std::uint32_t kMaxVoiceSlots = 64u;
 
     std::atomic<float> volume{0.85f};
@@ -129,9 +130,9 @@ struct AudioEngineSharedState {
     std::atomic<float> target_lpf_cutoff_hz{20000.0f};
     std::atomic<std::uint32_t> disconnect_timeout_ms{250u};
     // Per-bus target gains (0=Music, 1=GalNet, 2=Cockpit, 3=RadioAtc, 4=AudioLogs,
-    // 5=StationPa, 6=SuitHelmet). Defaults to unity so standalone voices play at full scale.
+    // 5=StationPa, 6=SuitHelmet, 7=Hijack). Defaults to unity so standalone/hijack voices play at full scale.
     std::atomic<float> bus_target_gain[kBusSlotCount]{
-        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
     };
     // Incremented by EdmpEngine when all playback stops to trigger a clean RT cache reset.
     std::atomic<std::uint32_t> rt_reset_epoch{0u};

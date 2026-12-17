@@ -30,6 +30,7 @@ struct WwiseTrampolines {
     WwiseApi::FnSetObjectObstructionAndOcclusion SetObjectObstructionAndOcclusion = nullptr;
     WwiseApi::FnSetGameObjectAuxSendValues SetGameObjectAuxSendValues = nullptr;
     WwiseApi::FnSetListeners SetListeners = nullptr;
+    WwiseApi::FnLoadBankMemoryCopy LoadBankMemoryCopy = nullptr;
 };
 
 struct BkhdHeader {

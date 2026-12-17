@@ -373,9 +373,25 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     thread_local bool auditor_dump_done = false;
     thread_local bool auditor_bkhd_armed = false;
 
+    bool hijack_en = snap.hijack_enabled;
+    if (ui->checkbox("Auto-Hijack In-Game Players (Bar 0xa64a30a2)##edmp_hijack_en",
+                     &hijack_en)) {
+        engine.SetHijackEnabled(hijack_en);
+    }
+    if (snap.hijack_active_count > 0u) {
+        std::snprintf(line, sizeof(line), "Hijack Active: %u (0x%llx -> 0x%llx)",
+                      snap.hijack_active_count,
+                      static_cast<unsigned long long>(snap.hijack_first_orig_go),
+                      static_cast<unsigned long long>(snap.hijack_first_shadow_go));
+        ui->text(line);
+    } else {
+        ui->textDisabled("Hijack Active: 0");
+    }
+
+    ui->separator();
     if (ui->checkbox("Enable Live Source Auditor##edmp_auditor_en", &auditor_ui_enabled)) {
         if (!auditor_ui_enabled && WwiseRecon::Auditor().HasActiveOverrides()) {
-            engine.AuditorResetAll();
+            WwiseRecon::Auditor().ResetAll();
         }
     }
     if (!auditor_ui_enabled) {
@@ -444,11 +460,12 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
             char buf[160]{};
             char prefix[12]{};
             {
-                char flags[4]{};
+                char flags[5]{};
                 int fpos = 0;
                 if (it.is_solo) flags[fpos++] = 'S';
                 if (it.is_muted) flags[fpos++] = 'M';
                 if (it.is_brought) flags[fpos++] = 'B';
+                if (engine.IsEmitterHijacked(it.game_obj)) flags[fpos++] = 'H';
                 flags[fpos] = '\0';
                 if (fpos > 0) {
                     std::snprintf(prefix, sizeof(prefix), "[%s] ", flags);
@@ -593,6 +610,11 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         }
         if (!can_ping && has_disabled_scope) {
             ui->endDisabled();
+        }
+        const bool cur_hijacked = engine.IsEmitterHijacked(cur.game_obj);
+        if (ui->button(cur_hijacked ? "Release Hijack##edmp_aud_hijack"
+                                    : "Hijack with EDMP##edmp_aud_hijack")) {
+            engine.AuditorToggleHijack(cur.game_obj, cur.last_event_id);
         }
     } else {
         ui->textDisabled("No game emitters match current filter");

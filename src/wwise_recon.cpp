@@ -505,6 +505,9 @@ wwise::AkPlayingID Hook_PostEventById(wwise::AkUniqueID eventId, wwise::AkGameOb
     if (!IsEdmpOwnGameObject(gameObj)) {
         WwiseRecon::Auditor().Registry().OnPostEvent(gameObj, eventId, now_ms);
         WwiseRecon::Auditor().EnforceSoloOnEmitter(gameObj);
+        if (res != wwise::AK_INVALID_PLAYING_ID) {
+            (void)WwiseRecon::Hijack().OnPostEvent(gameObj, eventId, res, now_ms);
+        }
     }
     if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
@@ -686,6 +689,9 @@ wwise::AKRESULT Hook_SetGameObjectAuxSendValues(wwise::AkGameObjectID gameObj,
     WwiseRecon::RecordCapturedEnvAuxSends(gameObj, sends, count, now_ms);
     if (!IsEdmpOwnGameObject(gameObj)) {
         WwiseRecon::Auditor().Registry().OnSetAuxSendValues(gameObj, sends, count, now_ms);
+        if (res == wwise::AK_Success) {
+            WwiseRecon::Hijack().OnSetAuxSendValues(gameObj, sends, count);
+        }
     }
     if (!IsEdmpOwnGameObject(gameObj) && !g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
@@ -814,6 +820,7 @@ wwise::AKRESULT Hook_SetDefaultListeners(const wwise::AkGameObjectID* listenerId
     const auto res = g_orig_set_default_listeners(listenerIds, count);
     if (res == wwise::AK_Success) {
         WwiseRecon::Auditor().Registry().OnSetDefaultListeners(listenerIds, count);
+        WwiseRecon::Hijack().OnSetDefaultListeners(listenerIds, count);
         if (listenerIds && count > 0u) {
             WwiseRecon::RecordCapturedListener(listenerIds[0]);
         }
@@ -836,6 +843,7 @@ wwise::AKRESULT Hook_AddDefaultListener(wwise::AkGameObjectID listenerId) {
     if (res == wwise::AK_Success) {
         WwiseRecon::RecordCapturedListener(listenerId);
         WwiseRecon::Auditor().Registry().OnAddDefaultListener(listenerId);
+        WwiseRecon::Hijack().OnAddDefaultListener(listenerId);
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const auto d = g_dedup.Check({kAddDefaultListener, 0u, 0u, listenerId}, NowMs());
@@ -855,6 +863,7 @@ wwise::AKRESULT Hook_SetListeners(wwise::AkGameObjectID emitterId,
     if (res == wwise::AK_Success) {
         if (!IsEdmpOwnGameObject(emitterId)) {
             WwiseRecon::Auditor().Registry().OnSetListeners(emitterId, listenerIds, count);
+            WwiseRecon::Hijack().OnSetListeners(emitterId, listenerIds, count);
         }
         if (listenerIds && count > 0u) {
             WwiseRecon::RecordCapturedListener(listenerIds[0]);
@@ -883,6 +892,7 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
     if (res == wwise::AK_Success) {
         if (!IsEdmpOwnGameObject(emitterId)) {
             WwiseRecon::Auditor().Registry().OnAddListener(emitterId, listenerId);
+            WwiseRecon::Hijack().OnAddListener(emitterId, listenerId);
         }
         WwiseRecon::RecordCapturedListener(listenerId);
     }
@@ -918,6 +928,7 @@ wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
             WwiseRecon::RecordCapturedListenerTransform(gameObj, position, now_ms);
         } else {
             WwiseRecon::RecordCapturedEmitterTransform(gameObj, position, now_ms);
+            WwiseRecon::Hijack().OnSetPosition(gameObj, effective_tf);
         }
     }
     return res;
@@ -965,6 +976,13 @@ wwise::AKRESULT Hook_SetMultiplePositions(wwise::AkGameObjectID gameObj,
             }
         }
         WwiseRecon::RecordCapturedEmitterPosition(gameObj, best_pos, now_ms);
+        if (overridden) {
+            WwiseRecon::Hijack().OnSetMultiplePositions(gameObj, &brought_tf, 1u,
+                                                        wwise::MultiPositionType_SingleSource);
+        } else {
+            WwiseRecon::Hijack().OnSetMultiplePositions(gameObj, positions, numPositions,
+                                                        multiPosType);
+        }
     }
     return res;
 }
@@ -1065,6 +1083,7 @@ wwise::AKRESULT Hook_UnregisterGameObj(wwise::AkGameObjectID gameObj) {
     const auto res = g_orig_unregister_game_obj(gameObj);
     if (!IsEdmpOwnGameObject(gameObj)) {
         WwiseRecon::RecordGameObjUnregistered(gameObj);
+        WwiseRecon::Hijack().OnUnregisterGameObj(gameObj, NowMs());
     }
     if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
         return res;
@@ -1083,6 +1102,7 @@ wwise::AKRESULT Hook_UnregisterGameObj(wwise::AkGameObjectID gameObj) {
 wwise::AKRESULT Hook_UnregisterAllGameObj() {
     const auto res = g_orig_unregister_all_game_obj();
     WwiseRecon::RecordAllGameObjUnregistered();
+    WwiseRecon::Hijack().OnUnregisterAllGameObj(NowMs());
     if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
     }
@@ -1099,8 +1119,11 @@ wwise::AKRESULT Hook_UnregisterAllGameObj() {
 wwise::AKRESULT Hook_SetGameObjectOutputBusVolume(wwise::AkGameObjectID emitterObjId,
                                                   wwise::AkGameObjectID listenerObjId,
                                                   wwise::AkReal32 controlValue) {
-    const float effective_vol = WwiseRecon::Auditor().InterceptOutputBusVolume(
+    float effective_vol = WwiseRecon::Auditor().InterceptOutputBusVolume(
         emitterObjId, listenerObjId, controlValue, NowMs());
+    if (WwiseRecon::Hijack().OnSetOutputBusVolume(emitterObjId, listenerObjId, controlValue)) {
+        effective_vol = 0.0f;
+    }
     return g_orig_set_game_obj_output_bus_vol(emitterObjId, listenerObjId, effective_vol);
 }
 
@@ -1111,6 +1134,8 @@ wwise::AKRESULT Hook_SetObjectObstructionAndOcclusion(wwise::AkGameObjectID emit
     if (!IsEdmpOwnGameObject(emitterObjId)) {
         WwiseRecon::Auditor().Registry().OnSetObstructionOcclusion(
             emitterObjId, listenerObjId, obstructionLevel, occlusionLevel, NowMs());
+        WwiseRecon::Hijack().OnSetObstructionOcclusion(emitterObjId, listenerObjId,
+                                                       obstructionLevel, occlusionLevel);
     }
     return g_orig_set_obj_obstruction_occlusion(emitterObjId, listenerObjId, obstructionLevel,
                                                 occlusionLevel);
@@ -1124,6 +1149,9 @@ wwise::AKRESULT Hook_ExecuteActionOnEventById(wwise::AkUniqueID eventId,
                                               wwise::AkPlayingID playingId) {
     const auto res = g_orig_execute_action_on_event_id(eventId, actionType, gameObj,
                                                        transitionDuration, fadeCurve, playingId);
+    if (res == wwise::AK_Success && !IsEdmpOwnGameObject(gameObj)) {
+        WwiseRecon::Hijack().OnExecuteActionOnEvent(gameObj, eventId, actionType, NowMs());
+    }
     if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
         return res;
     }
@@ -1332,6 +1360,8 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         published.SetGameObjectAuxSendValues =
             g_orig_set_aux_sends ? g_orig_set_aux_sends : api.SetGameObjectAuxSendValues;
         published.SetListeners = g_orig_set_listeners ? g_orig_set_listeners : api.SetListeners;
+        published.LoadBankMemoryCopy =
+            g_orig_load_bank_copy ? g_orig_load_bank_copy : api.LoadBankMemoryCopy;
 #else
         published.PostEventById = api.PostEventById;
         published.StopPlayingID = api.StopPlayingID;
@@ -1343,6 +1373,7 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         published.SetObjectObstructionAndOcclusion = api.SetObjectObstructionAndOcclusion;
         published.SetGameObjectAuxSendValues = api.SetGameObjectAuxSendValues;
         published.SetListeners = api.SetListeners;
+        published.LoadBankMemoryCopy = api.LoadBankMemoryCopy;
 #endif
         {
             std::lock_guard<std::mutex> lk(g_trampoline_mutex);
@@ -1401,6 +1432,17 @@ void WwiseRecon::Uninstall() {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+#if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
+    // Disable hooks first so no new game-thread hook calls enter Hijack/Auditor during teardown,
+    // while keeping g_orig_* trampolines valid for DisableAll/ResetAll below.
+    for (void* target : g_hooked_targets) {
+        MH_DisableHook(target);
+    }
+#endif
+    const std::uint64_t teardown_ms = NowMs();
+    WwiseRecon::Hijack().SetEnabled(false, teardown_ms);
+    WwiseRecon::Hijack().DisableAll(/*immediate=*/true, teardown_ms);
+    WwiseRecon::Hijack().SetDispatch(HijackOrigDispatch{});
     WwiseRecon::Auditor().ResetAll();
     WwiseRecon::Auditor().SetOps(AuditorWwiseOps{});
     {
@@ -1409,9 +1451,6 @@ void WwiseRecon::Uninstall() {
     }
 
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
-    for (void* target : g_hooked_targets) {
-        MH_DisableHook(target);
-    }
     for (void* target : g_hooked_targets) {
         MH_RemoveHook(target);
     }

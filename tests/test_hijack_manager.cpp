@@ -1,3 +1,5 @@
+#include "config.h"
+#include "edmp_engine.h"
 #include "hijack_manager.h"
 #include "test_check.h"
 
@@ -6,6 +8,7 @@
 #include <iostream>
 #include <map>
 #include <utility>
+#include <set>
 #include <vector>
 
 namespace {
@@ -414,6 +417,209 @@ void TestFadingOutImmediateDisableAndAbaGuard() {
     EDMP_CHECK(mgr.ActiveCount() == 1u);
 }
 
+
+struct EngineMockWwise {
+    std::set<edmp::wwise::AkGameObjectID> registered_gos;
+    std::set<edmp::wwise::AkBankID> loaded_banks;
+    std::map<std::pair<edmp::wwise::AkGameObjectID, edmp::wwise::AkGameObjectID>, float> last_vol;
+    std::vector<StopCall> stop_calls;
+    std::vector<edmp::wwise::AkGameObjectID> post_event_gos;
+    edmp::wwise::AkBankID next_bank_id = 0x5000u;
+    edmp::wwise::AkPlayingID next_pid = 3000u;
+    bool fail_bank_loads = false;
+
+    void Reset() { *this = EngineMockWwise{}; }
+};
+
+EngineMockWwise g_eng_mock;
+
+edmp::wwise::AKRESULT EngRegisterPlugin(edmp::wwise::AkPluginType, edmp::wwise::AkUInt32,
+                                        edmp::wwise::AkUInt32, edmp::wwise::AkCreatePluginCallback,
+                                        edmp::wwise::AkCreateParamCallback, edmp::wwise::AKRESULT (*)(edmp::wwise::AkUInt32&, edmp::wwise::AkDeviceDescription*)) {
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngRegisterGameObjAnsi(edmp::wwise::AkGameObjectID go, const char*) {
+    g_eng_mock.registered_gos.insert(go);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngUnregisterGameObj(edmp::wwise::AkGameObjectID go) {
+    g_eng_mock.registered_gos.erase(go);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngLoadBankMemoryCopy(const void*, edmp::wwise::AkUInt32,
+                                            edmp::wwise::AkBankID& out_id) {
+    if (g_eng_mock.fail_bank_loads) {
+        return edmp::wwise::AK_Fail;
+    }
+    out_id = g_eng_mock.next_bank_id++;
+    g_eng_mock.loaded_banks.insert(out_id);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngUnloadBankById(edmp::wwise::AkBankID bank_id, const void*) {
+    g_eng_mock.loaded_banks.erase(bank_id);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AkPlayingID EngPostEventById(edmp::wwise::AkUniqueID, edmp::wwise::AkGameObjectID go,
+                                          edmp::wwise::AkUInt32, edmp::wwise::AkCallbackFunc, void*,
+                                          edmp::wwise::AkUInt32, edmp::wwise::AkExternalSourceInfo*,
+                                          edmp::wwise::AkPlayingID) {
+    g_eng_mock.post_event_gos.push_back(go);
+    return g_eng_mock.next_pid++;
+}
+
+void EngStopPlayingID(edmp::wwise::AkPlayingID pid, edmp::wwise::AkTimeMs fade_ms,
+                      edmp::wwise::AkCurveInterpolation curve) {
+    g_eng_mock.stop_calls.push_back({pid, fade_ms, curve});
+}
+
+edmp::wwise::AKRESULT EngSetPosition(edmp::wwise::AkGameObjectID,
+                                     const edmp::wwise::AkTransform&) {
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngSetAux(edmp::wwise::AkGameObjectID, edmp::wwise::AkAuxSendValue*,
+                                edmp::wwise::AkUInt32) {
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngSetListeners(edmp::wwise::AkGameObjectID,
+                                      const edmp::wwise::AkGameObjectID*, edmp::wwise::AkUInt32) {
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT EngSetOutputBusVol(edmp::wwise::AkGameObjectID emitter,
+                                         edmp::wwise::AkGameObjectID listener, float vol) {
+    g_eng_mock.last_vol[{emitter, listener}] = vol;
+    return edmp::wwise::AK_Success;
+}
+
+edmp::WwiseApi MakeEngineMockApi() {
+    edmp::WwiseApi api{};
+    api.RegisterPlugin = &EngRegisterPlugin;
+    api.RegisterGameObjAnsi = &EngRegisterGameObjAnsi;
+    api.UnregisterGameObj = &EngUnregisterGameObj;
+    api.LoadBankMemoryCopy = &EngLoadBankMemoryCopy;
+    api.UnloadBankById = &EngUnloadBankById;
+    api.PostEventById = &EngPostEventById;
+    api.StopPlayingID = &EngStopPlayingID;
+    api.SetPosition = &EngSetPosition;
+    api.SetGameObjectAuxSendValues = &EngSetAux;
+    api.SetListeners = &EngSetListeners;
+    api.SetGameObjectOutputBusVolume = &EngSetOutputBusVol;
+    return api;
+}
+
+void TestEdmpEngineHijackEndToEndAndSuitHelmetCrossfade() {
+    g_eng_mock.Reset();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.bank_generator_version = 135u;
+    cfg.music_bus_id = edmp::EdmpEngine::kDefaultMusicBusId;
+    cfg.cockpit_bus_id = edmp::EdmpEngine::kDefaultCockpitBusId;
+    cfg.auto_context_transitions = true;
+    cfg.hijack_enabled = true;
+    cfg.hijack_rules_path.clear();  // use built-in Default() rule (0xa64a30a2)
+    cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] = false;
+    cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = true;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(engine.Initialize(MakeEngineMockApi(), cfg));
+    // All 32 permanent shadowGo slots must be registered at Initialize()
+    for (std::size_t i = 0u; i < edmp::kEdmpHijackShadowPoolSize; ++i) {
+        EDMP_CHECK(g_eng_mock.registered_gos.count(edmp::HijackShadowGoForSlot(i)) == 1u);
+    }
+
+    engine.SyncPlayerContext(edmp::PlayerContext::OnFoot);
+    const std::size_t suit_idx = edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet);
+    EDMP_CHECK(edmp::GetGlobalAudioState().bus_target_gain[suit_idx].load() > 0.5f);
+
+    const edmp::wwise::AkGameObjectID lis = 0x1ULL;
+    const edmp::wwise::AkGameObjectID bar_go = 0x20f9d6cccc0ULL;
+    edmp::WwiseRecon::Hijack().OnSetDefaultListeners(&lis, 1u);
+    EDMP_CHECK(!edmp::WwiseRecon::Hijack().OnSetOutputBusVolume(bar_go, lis, 0.90f));
+    const std::size_t banks_before = g_eng_mock.loaded_banks.size();
+
+    // Post bar jukebox event -> loads 3D bank on shadowGo, mutes bar_go, ducks SuitHelmet to 0.0f
+    EDMP_CHECK(edmp::WwiseRecon::Hijack().OnPostEvent(
+        bar_go, edmp::kDefaultBarJukeboxEventId, 111u, 1000u));
+    EDMP_CHECK(g_eng_mock.loaded_banks.size() == banks_before + 1u);
+    EDMP_CHECK(Approx(g_eng_mock.last_vol[{bar_go, lis}], 0.0f));
+    EDMP_CHECK(Approx(edmp::GetGlobalAudioState().bus_target_gain[suit_idx].load(), 0.0f));
+    EDMP_CHECK(engine.IsEmitterHijacked(bar_go));
+
+    const auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.hijack_enabled);
+    EDMP_CHECK(snap.hijack_active_count == 1u);
+    EDMP_CHECK(snap.hijack_first_orig_go == bar_go);
+    EDMP_CHECK(snap.hijack_first_shadow_go == edmp::HijackShadowGoForSlot(0u));
+
+    // Unregister bar_go -> 150 ms fade-out, SuitHelmet immediately restores, bank unloads at +150ms
+    edmp::WwiseRecon::Hijack().OnUnregisterGameObj(bar_go, 2000u);
+    EDMP_CHECK(!engine.IsEmitterHijacked(bar_go));
+    EDMP_CHECK(edmp::GetGlobalAudioState().bus_target_gain[suit_idx].load() > 0.5f);
+    EDMP_CHECK(g_eng_mock.stop_calls.size() == 1u);
+    EDMP_CHECK(g_eng_mock.stop_calls[0].fade_ms == edmp::kHijackFadeOutMs);
+    edmp::WwiseRecon::Hijack().Tick(2100u);
+    EDMP_CHECK(g_eng_mock.loaded_banks.size() == banks_before + 1u);
+    edmp::WwiseRecon::Hijack().Tick(2150u);
+    EDMP_CHECK(g_eng_mock.loaded_banks.size() == banks_before);
+
+    // Shutdown must leave 0 leaked banks and 0 leaked GameObjects
+    engine.Shutdown();
+    EDMP_CHECK(g_eng_mock.loaded_banks.empty());
+    EDMP_CHECK(g_eng_mock.registered_gos.empty());
+}
+
+void TestEdmpEngineHijackFailOpenOnBankLoadFailure() {
+    g_eng_mock.Reset();
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.bank_generator_version = 135u;
+    cfg.music_bus_id = edmp::EdmpEngine::kDefaultMusicBusId;
+    cfg.auto_context_transitions = true;
+    cfg.hijack_enabled = true;
+    cfg.hijack_rules_path.clear();
+    cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] = false;
+    cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = true;
+
+    edmp::EdmpEngine engine;
+    EDMP_CHECK(engine.Initialize(MakeEngineMockApi(), cfg));
+    engine.SyncPlayerContext(edmp::PlayerContext::OnFoot);
+    const std::size_t suit_idx = edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet);
+
+    g_eng_mock.fail_bank_loads = true;
+    const edmp::wwise::AkGameObjectID lis = 0x1ULL;
+    const edmp::wwise::AkGameObjectID bar_go = 0x20fa2641d00ULL;
+    edmp::WwiseRecon::Hijack().OnSetDefaultListeners(&lis, 1u);
+    EDMP_CHECK(!edmp::WwiseRecon::Hijack().OnSetOutputBusVolume(bar_go, lis, 0.77f));
+
+    // Must fail open: return false, restore origGo vol to 0.77f, do NOT duck SuitHelmet
+    EDMP_CHECK(!edmp::WwiseRecon::Hijack().OnPostEvent(
+        bar_go, edmp::kDefaultBarJukeboxEventId, 222u, 1000u));
+    EDMP_CHECK(!engine.IsEmitterHijacked(bar_go));
+    EDMP_CHECK(Approx(g_eng_mock.last_vol[{bar_go, lis}], 0.77f));
+    EDMP_CHECK(edmp::GetGlobalAudioState().bus_target_gain[suit_idx].load() > 0.5f);
+    EDMP_CHECK(engine.GetTelemetrySnapshot(false).hijack_active_count == 0u);
+
+    engine.Shutdown();
+    EDMP_CHECK(g_eng_mock.loaded_banks.empty());
+    EDMP_CHECK(g_eng_mock.registered_gos.empty());
+}
+
+void TestConfigHijackEnabledRoundTrip() {
+    edmp::Config cfg{};
+    cfg.hijack_enabled = false;
+    cfg.hijack_rules_path = "custom_hijack.json";
+    const auto parsed = edmp::ParseConfigString(edmp::SerializeConfig(cfg));
+    EDMP_CHECK(!parsed.hijack_enabled);
+    EDMP_CHECK(parsed.hijack_rules_path == "custom_hijack.json");
+}
+
 }  // namespace
 
 int main() {
@@ -423,6 +629,9 @@ int main() {
     TestPoolExhaustion32SlotsAndFailOpen();
     TestHijackRulesJsonParsing();
     TestFadingOutImmediateDisableAndAbaGuard();
+    TestEdmpEngineHijackEndToEndAndSuitHelmetCrossfade();
+    TestEdmpEngineHijackFailOpenOnBankLoadFailure();
+    TestConfigHijackEnabledRoundTrip();
     std::cout << "[PASS] stage12_hijack_manager\n";
     return 0;
 }

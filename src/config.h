@@ -79,6 +79,8 @@ struct Config {
     float emitter_offset_z = 0.80f;
     CockpitSpatialMode cockpit_spatial_mode = CockpitSpatialMode::Off;
     ShipClassSetting cockpit_ship_class = ShipClassSetting::Auto;
+    bool hijack_enabled = true;
+    std::string hijack_rules_path = "hijack_rules.json";
 
     // [BusMixer]
     // Multi-bus routing with per-bus volume, per-bus reverberation wet send, and automatic

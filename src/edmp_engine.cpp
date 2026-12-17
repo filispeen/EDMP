@@ -292,6 +292,9 @@ void EdmpEngine::UpdateBusGainsLocked() noexcept {
                 targets[kStationPa] = 0.0f;
                 break;
         }
+        if (WwiseRecon::Hijack().ShouldDuckSuitHelmet()) {
+            targets[kSuit] = 0.0f;
+        }
     }
 
     UpdateGameMusicMuteLocked(eff_ctx);
@@ -353,6 +356,10 @@ void EdmpEngine::SyncSummaryAtomicsLocked() noexcept {
 }
 
 bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
+    WwiseApi api_copy{};
+    bool hijack_enabled = true;
+    std::string hijack_rules_path;
+    {
     std::lock_guard<std::mutex> lk(mutex_);
     if (initialized_) {
         return true;
@@ -381,6 +388,10 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
 
     for (std::size_t i = 0u; i < kTotalCockpitSpatialGameObjects; ++i) {
         spatial_game_obj_registered_[i] = false;
+    }
+    for (std::size_t i = 0u; i < kEdmpHijackShadowPoolSize; ++i) {
+        hijack_game_obj_registered_[i] = false;
+        hijack_slot_banks_[i] = wwise::AK_INVALID_BANK_ID;
     }
     for (auto& sv : spatial_voices_) {
         sv = SpatialVoiceSlot{};
@@ -484,6 +495,19 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
                 WwiseRecon::LogLine(oss.str());
             }
         }
+        for (std::size_t i = 0u; i < kEdmpHijackShadowPoolSize; ++i) {
+            const wwise::AkGameObjectID go_id = HijackShadowGoForSlot(i);
+            char name_buf[32]{};
+            std::snprintf(name_buf, sizeof(name_buf), "EDMP_Hijack_%02zu", i);
+            const wwise::AKRESULT go_res = api_.RegisterGameObjAnsi(go_id, name_buf);
+            hijack_game_obj_registered_[i] = (go_res == wwise::AK_Success);
+            if (go_res != wwise::AK_Success) {
+                std::ostringstream oss;
+                oss << "EdmpEngine: RegisterGameObj(0x" << std::hex << go_id << ", " << name_buf
+                    << ") -> AKRESULT=" << std::dec << static_cast<int>(go_res);
+                WwiseRecon::LogLine(oss.str());
+            }
+        }
     }
 
     initialized_ = true;
@@ -537,6 +561,12 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     active_duck_gain_atomic_.store(1.0f, std::memory_order_release);
     active_lpf_cutoff_hz_atomic_.store(20000.0f, std::memory_order_release);
     helmet_on_atomic_.store(false, std::memory_order_release);
+    hijack_enabled_atomic_.store(cfg_.hijack_enabled, std::memory_order_release);
+    hijack_active_count_atomic_.store(0u, std::memory_order_release);
+    hijack_first_orig_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    hijack_first_shadow_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    shared.bus_target_gain[AudioEngineSharedState::kHijackBusSlot].store(
+        1.0f, std::memory_order_relaxed);
     shared.target_duck_gain.store(1.0f, std::memory_order_relaxed);
     shared.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
     {
@@ -580,6 +610,56 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
             << ", gain=" << std::dec << send.fControlValue
             << ") -> AKRESULT=" << static_cast<int>(aux_res);
         WwiseRecon::LogLine(oss.str());
+    }
+
+    api_copy = api_;
+    hijack_enabled = cfg_.hijack_enabled;
+    hijack_rules_path = cfg_.hijack_rules_path;
+    }
+
+    // Configure Phase D HijackManager outside mutex_ to prevent any lock-order inversion.
+    {
+        const WwiseTrampolines tr = WwiseRecon::GetOriginalTrampolines();
+        HijackOrigDispatch dispatch{};
+        dispatch.set_position = tr.SetPosition ? tr.SetPosition : api_copy.SetPosition;
+        dispatch.set_multiple_positions =
+            tr.SetMultiplePositions ? tr.SetMultiplePositions : api_copy.SetMultiplePositions;
+        dispatch.set_obstruction_occlusion = tr.SetObjectObstructionAndOcclusion
+                                                 ? tr.SetObjectObstructionAndOcclusion
+                                                 : api_copy.SetObjectObstructionAndOcclusion;
+        dispatch.set_aux_send_values = tr.SetGameObjectAuxSendValues
+                                           ? tr.SetGameObjectAuxSendValues
+                                           : api_copy.SetGameObjectAuxSendValues;
+        dispatch.set_output_bus_volume = tr.SetGameObjectOutputBusVolume
+                                             ? tr.SetGameObjectOutputBusVolume
+                                             : api_copy.SetGameObjectOutputBusVolume;
+        dispatch.set_listeners = tr.SetListeners ? tr.SetListeners : api_copy.SetListeners;
+        dispatch.post_event_by_id = tr.PostEventById ? tr.PostEventById : api_copy.PostEventById;
+        dispatch.stop_playing_id = tr.StopPlayingID ? tr.StopPlayingID : api_copy.StopPlayingID;
+        dispatch.start_shadow_voice = [this](wwise::AkGameObjectID shadow_go,
+                                             std::size_t slot_index,
+                                             const HijackRule& rule) -> wwise::AkPlayingID {
+            return StartHijackShadowVoice(shadow_go, slot_index, rule);
+        };
+        dispatch.on_shadow_stopped = [this](wwise::AkGameObjectID shadow_go, std::size_t slot_index,
+                                            bool immediate) {
+            OnHijackShadowStopped(shadow_go, slot_index, immediate);
+        };
+        dispatch.on_active_hijacks_changed = [this]() { OnHijackActiveChanged(); };
+        dispatch.log_line = &WwiseRecon::LogLine;
+
+        WwiseRecon::Hijack().SetDispatch(std::move(dispatch));
+        if (!hijack_rules_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(hijack_rules_path, ec)) {
+                WwiseRecon::Hijack().SetRules(HijackRulesConfig::LoadFromFile(hijack_rules_path));
+            } else if (WwiseRecon::Hijack().GetRules().rules.empty()) {
+                WwiseRecon::Hijack().SetRules(HijackRulesConfig::Default());
+            }
+        } else {
+            WwiseRecon::Hijack().SetRules(HijackRulesConfig::Default());
+        }
+        WwiseRecon::Hijack().SetEnabled(hijack_enabled, WwiseRecon::NowMonotonicMs());
     }
 
     return true;
@@ -658,6 +738,11 @@ bool EdmpEngine::BindListenerLocked(wwise::AkGameObjectID listener_id, bool forc
                                                 1u);
                     }
                 }
+                for (std::size_t idx = 0u; idx < kEdmpHijackShadowPoolSize; ++idx) {
+                    if (hijack_game_obj_registered_[idx]) {
+                        (void)api_.SetListeners(HijackShadowGoForSlot(idx), &listener_id, 1u);
+                    }
+                }
                 for (std::size_t idx = kRoutingModeCount; idx-- > 0u;) {
                     const wwise::AKRESULT r =
                         api_.SetListeners(GameObjectIdForSlot(idx), &listener_id, 1u);
@@ -687,6 +772,11 @@ bool EdmpEngine::BindListenerLocked(wwise::AkGameObjectID listener_id, bool forc
             for (std::size_t idx = 0u; idx < kTotalCockpitSpatialGameObjects; ++idx) {
                 if (spatial_game_obj_registered_[idx]) {
                     (void)api_.ResetListenersToDefault(kAllCockpitSpatialGameObjects[idx]);
+                }
+            }
+            for (std::size_t idx = 0u; idx < kEdmpHijackShadowPoolSize; ++idx) {
+                if (hijack_game_obj_registered_[idx]) {
+                    (void)api_.ResetListenersToDefault(HijackShadowGoForSlot(idx));
                 }
             }
             for (std::size_t idx = kRoutingModeCount; idx-- > 0u;) {
@@ -2300,6 +2390,10 @@ bool EdmpEngine::ConsumePendingConfigSave(std::uint64_t now_ms, std::uint64_t de
 }
 
 void EdmpEngine::Shutdown() {
+    const std::uint64_t shutdown_ms = WwiseRecon::NowMonotonicMs();
+    WwiseRecon::Hijack().SetEnabled(false, shutdown_ms);
+    WwiseRecon::Hijack().DisableAll(/*immediate=*/true, shutdown_ms);
+    WwiseRecon::Hijack().SetDispatch(HijackOrigDispatch{});
     if (WwiseRecon::Auditor().HasActiveOverrides()) {
         WwiseRecon::Auditor().ResetAll();
     }
@@ -2310,6 +2404,12 @@ void EdmpEngine::Shutdown() {
         return;
     }
     StopCurrentPlaybackLocked();
+    for (std::size_t i = 0u; i < kEdmpHijackShadowPoolSize; ++i) {
+        if (hijack_slot_banks_[i] != wwise::AK_INVALID_BANK_ID) {
+            (void)UnloadRoutingBankLocked(hijack_slot_banks_[i]);
+            hijack_slot_banks_[i] = wwise::AK_INVALID_BANK_ID;
+        }
+    }
     if (api_.UnloadBankById) {
         for (auto it = extra_loaded_banks_.rbegin(); it != extra_loaded_banks_.rend(); ++it) {
             if (*it != wwise::AK_INVALID_BANK_ID) {
@@ -2318,8 +2418,13 @@ void EdmpEngine::Shutdown() {
         }
     }
     extra_loaded_banks_.clear();
-
     if (api_.UnregisterGameObj) {
+        for (std::size_t i = 0u; i < kEdmpHijackShadowPoolSize; ++i) {
+            if (hijack_game_obj_registered_[i]) {
+                api_.UnregisterGameObj(HijackShadowGoForSlot(i));
+                hijack_game_obj_registered_[i] = false;
+            }
+        }
         for (std::size_t i = 0u; i < kTotalCockpitSpatialGameObjects; ++i) {
             if (spatial_game_obj_registered_[i]) {
                 api_.UnregisterGameObj(kAllCockpitSpatialGameObjects[i]);
@@ -2385,6 +2490,12 @@ void EdmpEngine::Shutdown() {
                                       std::memory_order_release);
     cockpit_anchor_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
     spatial_voice_count_atomic_.store(0u, std::memory_order_release);
+    hijack_enabled_atomic_.store(false, std::memory_order_release);
+    hijack_active_count_atomic_.store(0u, std::memory_order_release);
+    hijack_first_orig_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    hijack_first_shadow_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    shared.bus_target_gain[AudioEngineSharedState::kHijackBusSlot].store(
+        1.0f, std::memory_order_relaxed);
     shared.target_duck_gain.store(1.0f, std::memory_order_relaxed);
     shared.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
@@ -2463,6 +2574,7 @@ void EdmpEngine::UpdateClockTick(std::uint64_t now_ms) noexcept {
         (last_vis > 0u) && (monotonic_ms >= last_vis) && ((monotonic_ms - last_vis) <= 1000u);
     try {
         WwiseRecon::Auditor().TickWatchdog(monotonic_ms, overlay_visible);
+        WwiseRecon::Hijack().Tick(monotonic_ms);
         if (recon_enabled_atomic_.load(std::memory_order_acquire) &&
             static_cast<PlayerContext>(player_context_atomic_.load(std::memory_order_acquire)) ==
                 PlayerContext::InShip) {
@@ -2505,7 +2617,182 @@ bool EdmpEngine::AuditorPing(wwise::AkGameObjectID target_go, wwise::AkUniqueID 
     return WwiseRecon::Auditor().Ping(target_go, event_id, WwiseRecon::NowMonotonicMs());
 }
 
-void EdmpEngine::AuditorResetAll() { WwiseRecon::Auditor().ResetAll(); }
+wwise::AkPlayingID EdmpEngine::StartHijackShadowVoice(wwise::AkGameObjectID shadow_go,
+                                                      std::size_t slot_index,
+                                                      const HijackRule& rule) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_ || slot_index >= kEdmpHijackShadowPoolSize) {
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+    const std::uint32_t bank_ver = EffectiveBankVersionLocked();
+    if (bank_ver == 0u) {
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+    if (api_.RegisterGameObjAnsi && !hijack_game_obj_registered_[slot_index]) {
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+
+    std::uint32_t bus_id = ResolveBusIdForMode(RoutingMode::StationPa);
+    if (bus_id == 0u) {
+        bus_id = ResolveBusIdForMode(RoutingMode::Cockpit);
+    }
+    if (bus_id == 0u) {
+        bus_id = ResolveBusIdForMode(RoutingMode::Music);
+    }
+    if (bus_id == 0u) {
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+
+    if (hijack_slot_banks_[slot_index] != wwise::AK_INVALID_BANK_ID) {
+        (void)UnloadRoutingBankLocked(hijack_slot_banks_[slot_index]);
+        hijack_slot_banks_[slot_index] = wwise::AK_INVALID_BANK_ID;
+    }
+
+    const float max_dist = std::isfinite(rule.max_distance_m)
+                               ? std::clamp(rule.max_distance_m, 2.0f, 500.0f)
+                               : 32.0f;
+    const float knee_dist = std::min(1.5f, max_dist * 0.25f);
+    AttenuationParams atten{};
+    atten.volume_dry.scaling = 2u;
+    atten.volume_dry.points = {
+        {0.0f, 0.0f, wwise::AkCurveInterpolation_Linear},
+        {knee_dist, 0.0f, wwise::AkCurveInterpolation_Log1},
+        {max_dist, -1.0f, wwise::AkCurveInterpolation_Linear},
+    };
+    atten.lpf.scaling = 0u;
+    atten.lpf.points = {
+        {0.0f, 0.0f, wwise::AkCurveInterpolation_Linear},
+        {max_dist * 0.4f, 0.0f, wwise::AkCurveInterpolation_Linear},
+        {max_dist, 45.0f, wwise::AkCurveInterpolation_Linear},
+    };
+    atten.spread.scaling = 0u;
+    atten.spread.points = {
+        {0.0f, 50.0f, wwise::AkCurveInterpolation_Linear},
+        {std::min(4.0f, max_dist * 0.25f), 15.0f, wwise::AkCurveInterpolation_Linear},
+        {max_dist, 0.0f, wwise::AkCurveInterpolation_Linear},
+    };
+
+    BankBuildParams params{};
+    params.bank_generator_version = bank_ver;
+    params.override_bus_id = bus_id;
+    params.enable_game_aux_sends = true;
+    params.param_bus_slot = static_cast<std::uint32_t>(AudioEngineSharedState::kHijackBusSlot);
+    params.channel_mode = VoiceChannelMode::MonoSum;
+    params.spatial_3d = true;
+    params.spatial_orientation = true;
+    params.enable_attenuation = true;
+    params.attenuation_id = WwiseFnv1_32("EDMP_Hijack_Atten");
+    params.attenuation = std::move(atten);
+
+    const std::uint32_t gen = ++bank_generation_;
+    const std::uint32_t salt = gen * 0x9E3779B1u;
+    params.bank_id ^= salt;
+    params.fx_custom_id ^= salt;
+    params.sound_id ^= salt;
+    params.play_action_id ^= salt;
+    params.stop_action_id ^= salt;
+    params.play_event_id ^= salt;
+    params.stop_event_id ^= salt;
+    params.attenuation_id ^= salt;
+
+    const WwiseTrampolines tr = WwiseRecon::GetOriginalTrampolines();
+    const WwiseApi::FnLoadBankMemoryCopy load_fn =
+        tr.LoadBankMemoryCopy ? tr.LoadBankMemoryCopy : api_.LoadBankMemoryCopy;
+    const WwiseApi::FnPostEventById post_fn =
+        tr.PostEventById ? tr.PostEventById : api_.PostEventById;
+    if (!load_fn || !post_fn) {
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+
+    const std::vector<std::uint8_t> bank_3d = BuildRoutingSoundBank(params);
+    if (bank_3d.empty()) {
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+
+    wwise::AkBankID out_bank_id = wwise::AK_INVALID_BANK_ID;
+    const wwise::AKRESULT res_3d =
+        load_fn(bank_3d.data(), static_cast<wwise::AkUInt32>(bank_3d.size()), out_bank_id);
+    if (res_3d != wwise::AK_Success) {
+        std::ostringstream oss;
+        oss << "EdmpEngine: hijack 3D bank load failed (bankId=0x" << std::hex << params.bank_id
+            << " res=" << std::dec << static_cast<int>(res_3d) << ") -> fail-open";
+        WwiseRecon::LogLine(oss.str());
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+    const wwise::AkBankID loaded_bank_id =
+        (out_bank_id != wwise::AK_INVALID_BANK_ID) ? out_bank_id : params.bank_id;
+    if (loaded_bank_id != wwise::AK_INVALID_BANK_ID) {
+        extra_loaded_banks_.push_back(loaded_bank_id);
+    }
+
+    const wwise::AkPlayingID pid =
+        post_fn(params.play_event_id, shadow_go, 0u, nullptr, nullptr, 0u, nullptr,
+                wwise::AK_INVALID_PLAYING_ID);
+    if (pid == wwise::AK_INVALID_PLAYING_ID) {
+        (void)UnloadRoutingBankLocked(loaded_bank_id);
+        return wwise::AK_INVALID_PLAYING_ID;
+    }
+
+    hijack_slot_banks_[slot_index] = loaded_bank_id;
+    return pid;
+}
+
+void EdmpEngine::OnHijackShadowStopped(wwise::AkGameObjectID, std::size_t slot_index, bool) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (slot_index < kEdmpHijackShadowPoolSize &&
+        hijack_slot_banks_[slot_index] != wwise::AK_INVALID_BANK_ID) {
+        (void)UnloadRoutingBankLocked(hijack_slot_banks_[slot_index]);
+        hijack_slot_banks_[slot_index] = wwise::AK_INVALID_BANK_ID;
+    }
+}
+
+void EdmpEngine::OnHijackActiveChanged() {
+    const auto active = WwiseRecon::Hijack().SnapshotActive();
+    hijack_active_count_atomic_.store(static_cast<std::uint32_t>(active.size()),
+                                      std::memory_order_release);
+    if (!active.empty()) {
+        hijack_first_orig_go_atomic_.store(active[0].orig_go, std::memory_order_release);
+        hijack_first_shadow_go_atomic_.store(active[0].shadow_go, std::memory_order_release);
+    } else {
+        hijack_first_orig_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT,
+                                           std::memory_order_release);
+        hijack_first_shadow_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT,
+                                             std::memory_order_release);
+    }
+
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (initialized_) {
+        UpdateBusGainsLocked();
+    }
+}
+
+void EdmpEngine::SetHijackEnabled(bool enabled) {
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        cfg_.hijack_enabled = enabled;
+        hijack_enabled_atomic_.store(enabled, std::memory_order_release);
+        MarkConfigDirtyLocked();
+    }
+    WwiseRecon::Hijack().SetEnabled(enabled, WwiseRecon::NowMonotonicMs());
+}
+
+bool EdmpEngine::AuditorToggleHijack(wwise::AkGameObjectID target_go,
+                                     wwise::AkUniqueID event_id) {
+    const std::uint64_t now_ms = WwiseRecon::NowMonotonicMs();
+    if (WwiseRecon::Hijack().IsHijacked(target_go)) {
+        return WwiseRecon::Hijack().ManualRelease(target_go, now_ms);
+    }
+    return WwiseRecon::Hijack().ManualHijack(target_go, event_id, now_ms);
+}
+
+bool EdmpEngine::IsEmitterHijacked(wwise::AkGameObjectID target_go) const {
+    return WwiseRecon::Hijack().IsHijacked(target_go);
+}
+
+void EdmpEngine::AuditorResetAll() {
+    WwiseRecon::Auditor().ResetAll();
+    WwiseRecon::Hijack().DisableAll(/*immediate=*/false, WwiseRecon::NowMonotonicMs());
+}
 
 std::size_t EdmpEngine::AuditorDumpSnapshot(const char* tag) {
     const std::uint64_t now_ms = WwiseRecon::NowMonotonicMs();
@@ -2578,6 +2865,10 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
         cockpit_anchor_kind_atomic_.load(std::memory_order_acquire));
     snap.cockpit_anchor_go = cockpit_anchor_go_atomic_.load(std::memory_order_acquire);
     snap.spatial_voice_count = spatial_voice_count_atomic_.load(std::memory_order_acquire);
+    snap.hijack_enabled = hijack_enabled_atomic_.load(std::memory_order_acquire);
+    snap.hijack_active_count = hijack_active_count_atomic_.load(std::memory_order_acquire);
+    snap.hijack_first_orig_go = hijack_first_orig_go_atomic_.load(std::memory_order_acquire);
+    snap.hijack_first_shadow_go = hijack_first_shadow_go_atomic_.load(std::memory_order_acquire);
     snap.active_vacuum_depth = active_vacuum_depth_atomic_.load(std::memory_order_acquire);
     snap.active_duck_gain = active_duck_gain_atomic_.load(std::memory_order_acquire);
     snap.active_lpf_cutoff_hz = active_lpf_cutoff_hz_atomic_.load(std::memory_order_acquire);

@@ -361,6 +361,12 @@ Config ParseConfigString(std::string_view ini_text) {
                 cfg.cockpit_spatial_mode = ParseCockpitSpatialMode(val);
             } else if (key == "cockpit_ship_class") {
                 cfg.cockpit_ship_class = ParseShipClassSetting(val);
+            } else if (key == "hijack_enabled") {
+                cfg.hijack_enabled = ParseBool(val, cfg.hijack_enabled);
+            } else if (key == "hijack_rules_path") {
+                if (!val.empty()) {
+                    cfg.hijack_rules_path = std::string(val);
+                }
             }
         } else if (current_section == "busmixer") {
             std::size_t bus_idx = 0u;
@@ -551,7 +557,19 @@ std::string SerializeConfig(const Config& cfg) {
     oss << "emitter_offset_y = " << safe_float(cfg.emitter_offset_y, -50.0f, 50.0f, 0.25f) << "\n";
     oss << "emitter_offset_z = " << safe_float(cfg.emitter_offset_z, -50.0f, 50.0f, 0.80f) << "\n";
     oss << "cockpit_spatial_mode = " << CockpitSpatialModeToString(cfg.cockpit_spatial_mode) << "\n";
-    oss << "cockpit_ship_class = " << ShipClassSettingToString(cfg.cockpit_ship_class) << "\n\n";
+    oss << "cockpit_ship_class = " << ShipClassSettingToString(cfg.cockpit_ship_class) << "\n";
+    oss << "hijack_enabled = " << (cfg.hijack_enabled ? "true" : "false") << "\n";
+    std::string safe_hijack_path;
+    safe_hijack_path.reserve(cfg.hijack_rules_path.size());
+    for (char ch : cfg.hijack_rules_path) {
+        if (ch != '\r' && ch != '\n' && static_cast<unsigned char>(ch) >= 0x20u) {
+            safe_hijack_path.push_back(ch);
+        }
+    }
+    if (safe_hijack_path.empty()) {
+        safe_hijack_path = "hijack_rules.json";
+    }
+    oss << "hijack_rules_path = " << safe_hijack_path << "\n\n";
 
     oss << "[BusMixer]\n";
     oss << "auto_context_transitions = " << (cfg.auto_context_transitions ? "true" : "false") << "\n";

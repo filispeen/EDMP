@@ -6,6 +6,7 @@
 #include "ipc_audio_receiver.h"
 #include "wwise_api.h"
 #include "wwise_bank_builder.h"
+#include "hijack_manager.h"
 #include "source_auditor.h"
 #include "wwise_recon.h"
 
@@ -62,6 +63,10 @@ struct TelemetrySnapshot {
     CockpitAnchorKind cockpit_anchor_kind = CockpitAnchorKind::None;
     wwise::AkGameObjectID cockpit_anchor_go = wwise::AK_INVALID_GAME_OBJECT;
     std::uint32_t spatial_voice_count = 0u;
+    bool hijack_enabled = true;
+    std::uint32_t hijack_active_count = 0u;
+    wwise::AkGameObjectID hijack_first_orig_go = wwise::AK_INVALID_GAME_OBJECT;
+    wwise::AkGameObjectID hijack_first_shadow_go = wwise::AK_INVALID_GAME_OBJECT;
     float active_vacuum_depth = 0.0f;
     float active_duck_gain = 1.0f;
     float active_lpf_cutoff_hz = 20000.0f;
@@ -221,6 +226,9 @@ public:
     bool AuditorToggleMute(wwise::AkGameObjectID target_go);
     bool AuditorBringToListener(wwise::AkGameObjectID target_go);
     bool AuditorPing(wwise::AkGameObjectID target_go, wwise::AkUniqueID event_id);
+    void SetHijackEnabled(bool enabled);
+    bool AuditorToggleHijack(wwise::AkGameObjectID target_go, wwise::AkUniqueID event_id);
+    [[nodiscard]] bool IsEmitterHijacked(wwise::AkGameObjectID target_go) const;
     void AuditorResetAll();
     std::size_t AuditorDumpSnapshot(const char* tag);
     void AuditorArmBkhd135Dump();
@@ -282,6 +290,11 @@ private:
     LoadedBankResult LoadRoutingBankWithFailOpenLocked(const BankBuildParams& params);
     bool StartBusVoiceLocked(RoutingMode mode);
     bool RestartActiveVoicesLocked();
+    wwise::AkPlayingID StartHijackShadowVoice(wwise::AkGameObjectID shadow_go,
+                                              std::size_t slot_index, const HijackRule& rule);
+    void OnHijackShadowStopped(wwise::AkGameObjectID shadow_go, std::size_t slot_index,
+                               bool immediate);
+    void OnHijackActiveChanged();
 
     mutable std::mutex mutex_;
     WwiseApi api_{};
@@ -303,6 +316,8 @@ private:
 
     bool bus_game_obj_registered_[kRoutingModeCount]{};
     bool spatial_game_obj_registered_[kTotalCockpitSpatialGameObjects]{};
+    bool hijack_game_obj_registered_[kEdmpHijackShadowPoolSize]{};
+    wwise::AkBankID hijack_slot_banks_[kEdmpHijackShadowPoolSize]{};
     SpatialVoiceSlot spatial_voices_[kMaxSpatialCockpitSpeakers]{};
     std::size_t spatial_voice_count_ = 0u;
     CockpitSpatialMode active_spatial_mode_ = CockpitSpatialMode::Off;
@@ -380,6 +395,10 @@ private:
         static_cast<std::uint8_t>(CockpitAnchorKind::None)};
     std::atomic<wwise::AkGameObjectID> cockpit_anchor_go_atomic_{wwise::AK_INVALID_GAME_OBJECT};
     std::atomic<std::uint32_t> spatial_voice_count_atomic_{0u};
+    std::atomic<bool> hijack_enabled_atomic_{true};
+    std::atomic<std::uint32_t> hijack_active_count_atomic_{0u};
+    std::atomic<wwise::AkGameObjectID> hijack_first_orig_go_atomic_{wwise::AK_INVALID_GAME_OBJECT};
+    std::atomic<wwise::AkGameObjectID> hijack_first_shadow_go_atomic_{wwise::AK_INVALID_GAME_OBJECT};
     std::atomic<float> active_vacuum_depth_atomic_{0.0f};
     std::atomic<float> active_duck_gain_atomic_{1.0f};
     std::atomic<float> active_lpf_cutoff_hz_atomic_{20000.0f};
