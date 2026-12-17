@@ -37,6 +37,7 @@ add_library(edmp_core STATIC
     src/cockpit_spatial.cpp
     src/hijack_manager.cpp
     src/edmp_engine.cpp
+    src/d3d11_overlay_host.cpp
     src/imgui_overlay.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
@@ -266,4 +267,5 @@ if(EDMP_BUILD_TESTS)
     edmp_add_test(test_cockpit_spatial stage11_cockpit_spatial tests/test_cockpit_spatial.cpp)
     edmp_add_test(test_hijack_manager stage12_hijack_manager tests/test_hijack_manager.cpp)
     edmp_add_test(test_provider_abi stage13_provider_abi tests/test_provider_abi.cpp)
+    edmp_add_test(test_overlay_host stage14_overlay_host_and_artwork tests/test_overlay_host.cpp)
 endif()

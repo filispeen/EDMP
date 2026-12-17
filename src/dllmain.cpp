@@ -2,6 +2,7 @@
 #include "config.h"
 #include "edmp/provider_abi.h"
 #include "edmp_engine.h"
+#include "d3d11_overlay_host.h"
 #include "imgui_overlay.h"
 #include "provider_registry.h"
 #include "wwise_api.h"
@@ -261,6 +262,7 @@ void RuntimeWorker() {
 #endif
         g_provider_registry.StartAsync(pcfg, cfg.active_provider);
     }
+    (void)D3D11OverlayHost::Install(g_engine, g_provider_registry);
 
 #ifdef _WIN32
     bool prev_f8 = false;
@@ -501,6 +503,7 @@ void StopRuntimeInternal(bool process_terminating) {
         // and other threads may already be terminated. Never join threads, acquire contended
         // locks, or call MinHook/Wwise APIs; detach std::thread handles to avoid std::terminate().
         g_stop_requested.store(true, std::memory_order_release);
+        D3D11OverlayHost::Shutdown(/*process_terminating=*/true);
         if (g_worker_thread.joinable()) {
             g_worker_thread.detach();
         }
@@ -523,6 +526,7 @@ void StopRuntimeInternal(bool process_terminating) {
             SaveConfig(GetConfigPath(), pending_cfg);
         }
     }
+    D3D11OverlayHost::Shutdown(/*process_terminating=*/false);
     g_provider_registry.ShutdownAll(/*process_terminating=*/false);
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
