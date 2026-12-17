@@ -112,3 +112,76 @@ public:
 - **Phase 4 implementation:** `IpcControlServer` (`\\.\pipe\EDMP_Control_v1`).
 - **Phase 5 implementation:** `EmbeddedYtmController` (dispatches commands directly into the headless Rust core's async command channel and receives metadata/queue/lyrics/auth state updates via C-ABI callbacks without JSON-line serialization).
 - **Clean Phase 5 cutover:** Once `EmbeddedYtmAudioSource` + `EmbeddedYtmController` reach parity, `ipc_audio_receiver.*`, `ipc_control_server.*`, and `ipc_protocol.h` can be deleted cleanly without touching `EdmpEngine`, `EdmpSourcePlugin`, `WwiseBankBuilder`, or `WwiseRecon`.
+
+---
+
+## 4. Spatial Audio Phase A — Live Runtime Verification & Closed Hypotheses (`355185c`)
+
+- **Live Run Scope:** Elite Dangerous: Odyssey `4.5.0.0` (build `337337`), Audiokinetic Wwise `2019.2–2021.1` (`BKHD` v135, `48000 Hz`, `1024 samples/frame`), Windows x64 (`edmp_recon.log.prev` — 46,742 lines + `edmp_recon.log` — 4,900 lines).
+- **Wwise ABI Fix Verified Live (`355185c`):** `AkTransform` (`36 bytes`) field order in Wwise v135 is `orientationFront` (offset `0`), `orientationTop` (offset `12`), `position` (offset `24`) — enforced via `static_assert(offsetof(...))` in `include/edmp/wwise_abi.h`.
+
+### 4.1 Hypothesis Closure Summary
+
+| Hypothesis | Status | Verified Runtime Result | Unblocked Phase |
+| :--- | :--- | :--- | :--- |
+| **H1:** `BKHD` v135 3D Schema | **Closed (100%)** | Exact byte layouts decoded for `CAkSound3D (0x02)` (`17 B` / `33 B` tails) and `CAkAttenuation (0x0E)` (`159 B` / `108 B`, 0 trailing bytes). | **Phase B:** 3D `CAkSound` + `CAkAttenuation` in `wwise_bank_builder`. |
+| **H2:** Bar Jukebox & PA IDs | **Bar Closed / PA Pending** | Bar music confirmed via `Solo`: **`EventID 0xa64a30a2`**, single `SetPosition` (`MultiPos=0`), Aux `0x78be7a6b@1.00`, `Listeners=1 (0x1)`. PA announcements did not fire in this run. | **Phase D:** `HijackManager` keyed strictly by `EventID 0xa64a30a2`. |
+| **H3:** Native Wwise Ship-Frame `GameObj` | **Confirmed** | Multiple cockpit emitters stay locked to ship orientation (`emitYawSpan = 0.0°`) during `98.5°` / `32.8°` head turns (`0x20f9d6ce940` @ `0.00m`, `0x20fa1a40080` @ `0.21m`, symmetric pair @ `1.13m`). | **Phase C:** `Cockpit L/R` & `Virtual 6-Speaker Surround` without external EDPE matrix bridge. |
+| **H4:** Concourse Coordinate Frame (`M_c2w`) | **Closed** | Wwise concourse runs in a **station-local (co-rotating)** frame (`dPos = 12.53m`, `dTop = 5.58°` over `139.2s`). Hangar transition jumps `~735m` with AuxBus reverb switch (`0x78be7a6b` → `0x53e0172f + 0x870d3647`). | **Phase E:** Direct coordinate alignment with `station_opt` (`EDPE`) without spin compensation. |
+
+### 4.2 H1 — Verified `BKHD` v135 `CAkSound3D (0x02)` & `CAkAttenuation (0x0E)` Layouts
+
+Captured from `Hook_LoadBankMemoryView(Async)` (`BKHD135_DUMP`):
+
+- **`CAkSound3D (0x02)` tail from `PositioningParams` (`posOff`):**
+  - Sample without user aux (`17 B`, `bank=0x4fe15622`, `obj=0x19b96e08`, `overrideBus=0xe2b7bc37`, `posOff=32`):
+    `03 08 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00`
+  - Sample with user aux (`33 B`, `bank=0x86954ea`, `obj=0xc12189e`, `overrideBus=0x0`, `posOff=51`):
+    `03 0a 0a fa 1c 41 5f 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00`
+  - **Decoded fields:**
+    - `uBitsPos (u8)` = `0x03` (`bit0=1` `bPositioningInfoOverrideParent`, `bit1=1` `bHasListenerRelativeRouting` = 3D).
+    - `uBits3D (u8)` = `0x08` (`e3DSpatializationMode=0`, `bEnableAttenuation=1`) or `0x0a` (`e3DSpatializationMode=2` Position+Orientation, `bEnableAttenuation=1`).
+    - `AuxParams::byBitVector (u8)` = `0x00` or `0x0a` (`bit3=1` emits `4 × u32 aAux[4]`, e.g. `0x5f411cfa, 0, 0, 0`), followed **always** by `u32 reflectionsAuxBus` (`0x00000000`).
+    - `AdvSettingsParams (6 B)` (`00 01 00 00 00 00`) → `StateChunk (2 B)` (`00 00`) → `InitialRTPC (u16 = 0)`.
+    - `ulAttenuationID` is stored in `CAkSound`'s `AkPropBundle`, not inside `PositioningParams`.
+
+- **`CAkAttenuation (0x0E)` (`bank=0xb43eca9e obj=0x01059a5a` `159 B`, `bank=0x86954ea obj=0x05e14ccf` `108 B`):**
+  ```text
+  u32 obj_id
+  u8  bIsConeEnabled          // 0 (if 1, followed by 5x f32 cone params)
+  i8  curveToUse[7]           // [VolumeDry, AuxGameDef, AuxUserDef, LPF, HPF, Spread, Focus]; -1 = unused
+  u8  numCurves               // 4 in 0x01059a5a; 3 in 0x05e14ccf
+  repeat numCurves:
+    u8  eScaling              // 2 = dB/log (Volume), 0 = linear (LPF/Spread)
+    u16 numPts
+    repeat numPts:
+      f32 x                   // distance (m)
+      f32 y                   // value (0.0..-1.0 Volume, 0..100 LPF/Spread)
+      u32 eInterp             // 0=Log3, 1=Sine, 2=Log1, 4=Linear, 9=Constant
+  u16 uNumRTPC                // 0
+  ```
+
+### 4.3 H2 — Bar Jukebox (`EventID 0xa64a30a2`)
+
+- **Audibly verified in `Solo` (`Nearby <25m`):** `EventID = 0xa64a30a2`, `Pos = (0.32, -10.63, -47.77)`, `MultiPos: No(0)` (`SetMultiplePositions` = 0 calls across full run), `Obs/Occ = 0.00/0.00`, `Listeners = 1 (0x1)`, `Aux = 0x78be7a6b@1.00`, dynamic RTPC `0x68fc93e6` (`~0.652`).
+- **Pool slot recycling confirmed:** Played on `0x20f9d6cccc0` (`playingId=124`, stopped via `ExecuteActionOnEvent(0xa64a30a2, action=0)` at `678280ms`, unregistered at `678565ms`), then re-posted on a different slot `0x20fa2641d00` (`playingId=10650` at `708363ms`, stopped at `724811ms`). `HijackManager` must match strictly on `EventID 0xa64a30a2`.
+
+### 4.4 H3 — Native Wwise Ship-Frame Anchors (`In Ship`)
+
+During cockpit freelook head turns (`lisYawSpan = 98.5°`, `27.0°`, `25.1°`, `32.8°`), cockpit emitters remain locked to ship orientation (`emitYawSpan = 0.0°`):
+
+- **`0x20f9d6ce940`:** `dist=0.00m`, `pos=(-1.09, -0.63, -9.15)`, `front=(0.00, 0.00, +1.00)`, `emitYawSpan=0.0°`, `ev=[0x7bc07f22]`, `aux=[0x78be7a6b@1.00]`.
+- **`0x20fa1a40080`:** `dist=0.21m`, `pos=(-1.27, -0.73, -9.09)`, `front=(0.00, 0.00, -1.00)`, `emitYawSpan=0.0°`, `ev=[0x270279df, 0x492f93f4, 0xe6a20b4f]`.
+- **Symmetric cockpit pair (`1.13m`):** `0x20fa1a40540` `(-0.80, +0.46, -9.09)` (`ev=[0xb8176753]`) and `0x20fa1a4d640` `(0.00, -0.92, -9.09)` (`ev=[0xf20d5c26]`), both `front=(0.00, 0.00, -1.00)`, `emitYawSpan=0.0°`.
+
+### 4.5 H4 — Concourse Coordinate Frame & Zone Transitions (`On Foot`)
+
+| Snapshot (`ms`) | `registered` | Listener `0x1` Position | `top` | Active Aux |
+| :--- | :--- | :--- | :--- | :--- |
+| Concourse 0 (`520179`) | `506` | `(3.610, -5.897, -27.964)` | `(0.860, -0.506, +0.060)` | `0x78be7a6b@0.93`, `0x73f25bb6@0.04` |
+| Concourse 1 (`567395`) | `487` | `(9.059, +3.541, -26.475)` | `(0.990, +0.093, +0.106)` | `0x78be7a6b@0.93` |
+| Concourse 2 (`659419`) | `479` | `(6.657, -0.654, -16.998)` | `(0.862, -0.506, -0.035)` | `0x78be7a6b@0.96` |
+| Hangar 3 (`690588`) | `318` | `(604.625, +95.197, +391.343)` | `(-0.827, -0.205, +0.524)` | `0x53e0172f@0.48`, `0x870d3647@0.47` |
+
+- Over `139.2s` in the concourse (`520179ms` → `659419ms`), displacement is `12.53m` and `dTop = 5.58°`, confirming a **station-local (co-rotating)** Wwise frame.
+- Transitioning to the hangar shifts coordinates by `~735m` and swaps dominant AuxBus reverb from `0x78be7a6b` to `0x53e0172f + 0x870d3647`.
