@@ -98,7 +98,7 @@ The `edpe::station_opt` module (`EDPE/src/station_opt_hooks.h`, `src/station_opt
   When a simultaneous pair `(C_cobra, R_cobra)` from `cb1` and `(P_wwise, R_wwise)` from `Hook_SetPosition(listener)` arrives, compute the orthogonal alignment matrix `Q = R_wwise * R_cobra^T` (expected to be diagonal with an `X` or `Z` axis flip, `det(Q) = -1`) and the floating-origin offset `Δ = P_wwise - Q * C_cobra`.
   If `‖Q * C_cobra + Δ - P_wwise‖ < 0.05 m` holds for 5 consecutive frames, the bridge enters `CALIBRATED`. On any violation (floating-origin shift or game patch drift), it re-calibrates or falls back to pure Wwise.
 
-```
+```mermaid
 flowchart LR
     A["Cobra Scene Node (localMat * parentMat)"] --> B["EDPE station_opt: WorldTransform (pos, Basis3)"]
     C["Cobra Camera (cb1[275] / R_view)"] --> D["Runtime Parity Calibrator (Q, Delta)"]
@@ -128,7 +128,7 @@ For 3D voices, `BankBuildParams` (`EDMP/src/wwise_bank_builder.h`) adds a `spati
 
 To prevent new emitters from colliding with `Solo`, `SourceRegistry`, and `AutoEnvReverb`, all EDMP-owned `GameObj` IDs share a single 64-bit prefix `0x45444D50________`. Runtime logs (`edmp_recon.log` and `edmp_recon.log.prev`, 453 observed game objects) confirm that Elite Dangerous assigns 64-bit heap pointers from a fixed-stride `0x4c0`-byte (1,216 B) object pool (`0x2167aea0080..0x2397cf_____`, with listener `0x1` as the only low ID), so the `0x45444D50________` prefix has zero collision risk:
 
-```
+```c++
 inline constexpr wwise::AkGameObjectID kEdmpGoPrefixMask = 0xFFFFFFFF00000000ULL;
 inline constexpr wwise::AkGameObjectID kEdmpGoPrefixVal  = 0x45444D5000000000ULL;
 
@@ -295,7 +295,7 @@ This uses Shadow GameObject Mirroring with a permanent `shadowGo` pool and unhoo
 
 3. Example `station_presets.json` (`local_pos` and `wwise_fallback_emitter_prefix` are `HYPOTHESIS [NEEDS RUNTIME VERIFICATION]`):
 
-   ```
+   ```json
    {
      "schema_version": 1,
      "archetypes": {
@@ -347,7 +347,7 @@ Noise filters: `Station / Long-Lived` (active for more than `3 s` or `multi_pos_
 
 ### 5.3. Listening mode state machine and guaranteed rollback
 
-```
+```mermaid
 stateDiagram-v2
     [*] --> Normal
     Normal --> SoloActive : "Solo(targetGo)"
