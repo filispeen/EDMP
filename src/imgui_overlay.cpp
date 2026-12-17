@@ -289,10 +289,59 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         engine.SetDynamicEffects(vac_enabled, duck_enabled, duck_gain);
     }
 
-    bool spatial_3d = snap.spatial_3d_enabled;
-    if (ui->checkbox("3D Cockpit Speaker##edmp_3d", &spatial_3d)) {
-        engine.SetSpatial3D(spatial_3d, snap.emitter_offset_x, snap.emitter_offset_y,
-                            snap.emitter_offset_z);
+    static const char* kSpatialModeLabels[3] = {
+        "Off (2D Stereo)",
+        "Cockpit Stereo L/R (3D)",
+        "Virtual 6-Speaker Surround (5.1)",
+    };
+    int spatial_mode_idx = static_cast<int>(snap.cockpit_spatial_mode);
+    if (spatial_mode_idx < 0 || spatial_mode_idx > 2) {
+        spatial_mode_idx = 0;
+    }
+    if (ui->combo("Cockpit Spatial##edmp_cockpit_spatial", &spatial_mode_idx,
+                  kSpatialModeLabels, 3)) {
+        engine.SetCockpitSpatialMode(static_cast<CockpitSpatialMode>(spatial_mode_idx));
+    }
+
+    static const char* kShipClassLabels[4] = {
+        "Auto (Journal)",
+        "Compact (Fighter)",
+        "Medium",
+        "Wide (Bridge)",
+    };
+    int ship_class_idx = static_cast<int>(snap.cockpit_ship_class_setting);
+    if (ship_class_idx < 0 || ship_class_idx > 3) {
+        ship_class_idx = 0;
+    }
+    if (ui->combo("Cockpit Size##edmp_ship_class", &ship_class_idx, kShipClassLabels, 4)) {
+        engine.SetCockpitShipClass(static_cast<ShipClassSetting>(ship_class_idx));
+    }
+
+    if (snap.active_cockpit_spatial_mode != CockpitSpatialMode::Off) {
+        if (snap.cockpit_anchor_kind == CockpitAnchorKind::ShipFrame &&
+            snap.cockpit_anchor_go != wwise::AK_INVALID_GAME_OBJECT) {
+            std::snprintf(
+                line, sizeof(line),
+                "Spatial Live: %s (%u voices) | Ship: %s | Anchor: ShipFrame (0x%llx)",
+                CockpitSpatialModeToString(snap.active_cockpit_spatial_mode),
+                snap.spatial_voice_count, ShipClassToString(snap.effective_ship_class),
+                static_cast<unsigned long long>(snap.cockpit_anchor_go));
+        } else {
+            std::snprintf(line, sizeof(line),
+                          "Spatial Live: %s (%u voices) | Ship: %s | Anchor: %s",
+                          CockpitSpatialModeToString(snap.active_cockpit_spatial_mode),
+                          snap.spatial_voice_count, ShipClassToString(snap.effective_ship_class),
+                          CockpitAnchorKindToString(snap.cockpit_anchor_kind));
+        }
+        ui->text(line);
+    } else if (snap.cockpit_spatial_mode != CockpitSpatialMode::Off) {
+        ui->textDisabled("Spatial Standby: enable Cockpit bus (disable Direct) to activate");
+    } else {
+        bool spatial_3d = snap.spatial_3d_enabled;
+        if (ui->checkbox("Legacy 3D Offset##edmp_3d", &spatial_3d)) {
+            engine.SetSpatial3D(spatial_3d, snap.emitter_offset_x, snap.emitter_offset_y,
+                                snap.emitter_offset_z);
+        }
     }
 
     std::snprintf(line, sizeof(line),
@@ -301,7 +350,10 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
                   static_cast<double>(snap.active_lpf_cutoff_hz),
                   static_cast<double>(snap.active_duck_gain),
                   snap.helmet_on ? "On" : "Off",
-                  snap.spatial_3d_enabled ? "On" : "Off");
+                  (snap.active_cockpit_spatial_mode != CockpitSpatialMode::Off ||
+                   snap.spatial_3d_enabled)
+                      ? "On"
+                      : "Off");
     ui->text(line);
 
     ui->separator();
