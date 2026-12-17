@@ -26,6 +26,25 @@ inline constexpr std::size_t kRoutingModeCount = 8u;
     return (idx < kRoutingModeCount) ? idx : 0u;
 }
 
+enum class CockpitSpatialMode : std::uint8_t {
+    Off = 0,               // Legacy 2D stereo voice on Cockpit bus (slot 3)
+    CockpitStereoLR = 1,   // 2 physical 3D Mono cockpit speakers (Left / Right)
+    VirtualSurround6 = 2,  // 5 discrete 3D Mono satellites (FL/FR/C/RL/RR) + 1 2D Mono LFE
+};
+
+enum class ShipClass : std::uint8_t {
+    Compact = 0,  // Sidewinder, Eagle, Vulture, SLF
+    Medium = 1,   // Cobra Mk III/V, Krait Mk II, Python, FDL
+    Wide = 2,     // Anaconda, Cutter, Corvette, Type-9, Panther
+};
+
+enum class ShipClassSetting : std::uint8_t {
+    Auto = 0,
+    Compact = 1,
+    Medium = 2,
+    Wide = 3,
+};
+
 struct Config {
     // [General]
     bool recon_enabled = false;
@@ -57,6 +76,8 @@ struct Config {
     float emitter_offset_x = 0.0f;
     float emitter_offset_y = 0.25f;
     float emitter_offset_z = 0.80f;
+    CockpitSpatialMode cockpit_spatial_mode = CockpitSpatialMode::Off;
+    ShipClassSetting cockpit_ship_class = ShipClassSetting::Auto;
 
     // [BusMixer]
     // Allows simultaneous multi-bus routing when Direct is disabled, with per-bus volume,
@@ -93,6 +114,11 @@ struct Config {
 
 [[nodiscard]] RoutingMode ParseRoutingMode(std::string_view value) noexcept;
 [[nodiscard]] const char* RoutingModeToString(RoutingMode mode) noexcept;
+[[nodiscard]] CockpitSpatialMode ParseCockpitSpatialMode(std::string_view value) noexcept;
+[[nodiscard]] const char* CockpitSpatialModeToString(CockpitSpatialMode mode) noexcept;
+[[nodiscard]] ShipClassSetting ParseShipClassSetting(std::string_view value) noexcept;
+[[nodiscard]] const char* ShipClassSettingToString(ShipClassSetting setting) noexcept;
+[[nodiscard]] const char* ShipClassToString(ShipClass ship_class) noexcept;
 
 // Parses edmp.ini text into Config (missing/malformed keys keep defaults).
 [[nodiscard]] Config ParseConfigString(std::string_view ini_text);

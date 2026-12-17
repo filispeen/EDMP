@@ -28,6 +28,7 @@ add_library(edmp_core STATIC
     src/ipc_audio_receiver.cpp
     src/audio_source_plugin.cpp
     src/wwise_bank_builder.cpp
+    src/cockpit_spatial.cpp
     src/edmp_engine.cpp
     src/ipc_control_server.cpp
     src/imgui_overlay.cpp
@@ -168,4 +169,5 @@ if(EDMP_BUILD_TESTS)
     edmp_add_test(test_source_auditor stage8_source_auditor tests/test_source_auditor.cpp)
     edmp_add_test(test_audio_plugin_v2 stage9_audio_plugin_v2 tests/test_audio_plugin_v2.cpp)
     edmp_add_test(test_bank_builder_3d stage10_bank_builder_3d tests/test_bank_builder_3d.cpp)
+    edmp_add_test(test_cockpit_spatial stage11_cockpit_spatial tests/test_cockpit_spatial.cpp)
 endif()

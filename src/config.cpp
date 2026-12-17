@@ -159,6 +159,70 @@ const char* RoutingModeToString(RoutingMode mode) noexcept {
     }
 }
 
+CockpitSpatialMode ParseCockpitSpatialMode(std::string_view value) noexcept {
+    const std::string v = ToLower(Trim(value));
+    if (v == "stereo_lr" || v == "cockpit_stereo_lr" || v == "lr" || v == "stereo" || v == "1") {
+        return CockpitSpatialMode::CockpitStereoLR;
+    }
+    if (v == "surround_6" || v == "virtual_surround_6" || v == "surround" || v == "5.1" ||
+        v == "6" || v == "2") {
+        return CockpitSpatialMode::VirtualSurround6;
+    }
+    return CockpitSpatialMode::Off;
+}
+
+const char* CockpitSpatialModeToString(CockpitSpatialMode mode) noexcept {
+    switch (mode) {
+        case CockpitSpatialMode::CockpitStereoLR:
+            return "stereo_lr";
+        case CockpitSpatialMode::VirtualSurround6:
+            return "surround_6";
+        case CockpitSpatialMode::Off:
+        default:
+            return "off";
+    }
+}
+
+ShipClassSetting ParseShipClassSetting(std::string_view value) noexcept {
+    const std::string v = ToLower(Trim(value));
+    if (v == "compact" || v == "small" || v == "fighter") {
+        return ShipClassSetting::Compact;
+    }
+    if (v == "medium" || v == "med") {
+        return ShipClassSetting::Medium;
+    }
+    if (v == "wide" || v == "large" || v == "bridge") {
+        return ShipClassSetting::Wide;
+    }
+    return ShipClassSetting::Auto;
+}
+
+const char* ShipClassSettingToString(ShipClassSetting setting) noexcept {
+    switch (setting) {
+        case ShipClassSetting::Compact:
+            return "compact";
+        case ShipClassSetting::Medium:
+            return "medium";
+        case ShipClassSetting::Wide:
+            return "wide";
+        case ShipClassSetting::Auto:
+        default:
+            return "auto";
+    }
+}
+
+const char* ShipClassToString(ShipClass ship_class) noexcept {
+    switch (ship_class) {
+        case ShipClass::Compact:
+            return "Compact";
+        case ShipClass::Wide:
+            return "Wide";
+        case ShipClass::Medium:
+        default:
+            return "Medium";
+    }
+}
+
 Config ParseConfigString(std::string_view ini_text) {
     if (ini_text.size() >= 3u && static_cast<unsigned char>(ini_text[0]) == 0xEFu &&
         static_cast<unsigned char>(ini_text[1]) == 0xBBu &&
@@ -281,6 +345,10 @@ Config ParseConfigString(std::string_view ini_text) {
                 if (std::isfinite(v)) {
                     cfg.emitter_offset_z = std::clamp(v, -50.0f, 50.0f);
                 }
+            } else if (key == "cockpit_spatial_mode") {
+                cfg.cockpit_spatial_mode = ParseCockpitSpatialMode(val);
+            } else if (key == "cockpit_ship_class") {
+                cfg.cockpit_ship_class = ParseShipClassSetting(val);
             }
         } else if (current_section == "busmixer") {
             std::size_t bus_idx = 0u;
@@ -464,7 +532,9 @@ std::string SerializeConfig(const Config& cfg) {
     oss << "spatial_3d_enabled = " << (cfg.spatial_3d_enabled ? "true" : "false") << "\n";
     oss << "emitter_offset_x = " << safe_float(cfg.emitter_offset_x, -50.0f, 50.0f, 0.0f) << "\n";
     oss << "emitter_offset_y = " << safe_float(cfg.emitter_offset_y, -50.0f, 50.0f, 0.25f) << "\n";
-    oss << "emitter_offset_z = " << safe_float(cfg.emitter_offset_z, -50.0f, 50.0f, 0.80f) << "\n\n";
+    oss << "emitter_offset_z = " << safe_float(cfg.emitter_offset_z, -50.0f, 50.0f, 0.80f) << "\n";
+    oss << "cockpit_spatial_mode = " << CockpitSpatialModeToString(cfg.cockpit_spatial_mode) << "\n";
+    oss << "cockpit_ship_class = " << ShipClassSettingToString(cfg.cockpit_ship_class) << "\n\n";
 
     oss << "[BusMixer]\n";
     oss << "auto_context_transitions = " << (cfg.auto_context_transitions ? "true" : "false") << "\n";
