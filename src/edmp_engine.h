@@ -4,6 +4,7 @@
 #include "config.h"
 #include "ipc_audio_receiver.h"
 #include "wwise_api.h"
+#include "source_auditor.h"
 #include "wwise_recon.h"
 
 #include <atomic>
@@ -186,6 +187,18 @@ public:
     void SetDebugTestTone(bool enabled);
     void UpdateClockTick(std::uint64_t now_ms) noexcept;
 
+    // Live Source Auditor controls & overlay visibility heartbeat (for F5 close / 60s watchdog).
+    void NotifyOverlayVisible(std::uint64_t monotonic_ms) noexcept;
+    [[nodiscard]] AuditorUiSnapshot GetAuditorSnapshot(AuditorFilterMode filter,
+                                                       std::size_t max_items = 32u) const;
+    bool AuditorToggleSolo(wwise::AkGameObjectID target_go);
+    bool AuditorToggleMute(wwise::AkGameObjectID target_go);
+    bool AuditorBringToListener(wwise::AkGameObjectID target_go);
+    bool AuditorPing(wwise::AkGameObjectID target_go, wwise::AkUniqueID event_id);
+    void AuditorResetAll();
+    std::size_t AuditorDumpSnapshot(const char* tag);
+    void AuditorArmBkhd135Dump();
+
     [[nodiscard]] TelemetrySnapshot GetTelemetrySnapshot(bool ipc_connected) const noexcept;
 
     [[nodiscard]] bool IsInitialized() const noexcept {
@@ -303,6 +316,9 @@ private:
     std::atomic<float> active_duck_gain_atomic_{1.0f};
     std::atomic<float> active_lpf_cutoff_hz_atomic_{20000.0f};
     std::atomic<bool> helmet_on_atomic_{false};
+    std::atomic<bool> recon_enabled_atomic_{false};
+    std::atomic<std::uint64_t> last_overlay_visible_ms_{0u};
+    std::atomic<std::uint64_t> last_ship_frame_dump_ms_{0u};
 
     mutable std::mutex volume_sync_mutex_;
     std::optional<float> last_remote_volume_;

@@ -15,6 +15,8 @@ namespace edmp {
 
 using wwise::IsEdmpOwnGameObject;
 
+class SourceAuditor;
+
 // Original (unhooked / MinHook trampoline) Wwise API pointers for reentrancy-safe calls.
 struct WwiseTrampolines {
     WwiseApi::FnPostEventById PostEventById = nullptr;
@@ -234,6 +236,9 @@ public:
     [[nodiscard]] static EmitterOrientationSummary GetEmitterOrientationSummary(
         wwise::AkGameObjectID game_obj);
     static std::size_t DumpShipFrameCandidates(std::uint64_t now_ms = 0u);
+
+    // Global Live Source Auditor (backed by original g_orig_* trampolines).
+    [[nodiscard]] static SourceAuditor& Auditor() noexcept;
 
     [[nodiscard]] static std::uint64_t NowMonotonicMs() noexcept;
 };

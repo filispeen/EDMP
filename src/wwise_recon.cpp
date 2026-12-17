@@ -1,4 +1,5 @@
 #include "wwise_recon.h"
+#include "source_auditor.h"
 #include "wwise_bank_builder.h"
 
 #include <algorithm>
@@ -496,7 +497,12 @@ wwise::AkPlayingID Hook_PostEventById(wwise::AkUniqueID eventId, wwise::AkGameOb
                                       wwise::AkPlayingID playingId) {
     const auto res =
         g_orig_post_event_id(eventId, gameObj, flags, cb, cookie, extCount, ext, playingId);
+    const std::uint64_t now_ms = NowMs();
     WwiseRecon::RecordObservedPostEvent(gameObj, res);
+    if (!IsEdmpOwnGameObject(gameObj)) {
+        WwiseRecon::Auditor().Registry().OnPostEvent(gameObj, eventId, now_ms);
+        WwiseRecon::Auditor().EnforceSoloOnEmitter(gameObj);
+    }
     if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
     }
@@ -673,7 +679,11 @@ wwise::AKRESULT Hook_SetGameObjectAuxSendValues(wwise::AkGameObjectID gameObj,
                                                 wwise::AkAuxSendValue* sends,
                                                 wwise::AkUInt32 count) {
     const auto res = g_orig_set_aux_sends(gameObj, sends, count);
-    WwiseRecon::RecordCapturedEnvAuxSends(gameObj, sends, count, NowMs());
+    const std::uint64_t now_ms = NowMs();
+    WwiseRecon::RecordCapturedEnvAuxSends(gameObj, sends, count, now_ms);
+    if (!IsEdmpOwnGameObject(gameObj)) {
+        WwiseRecon::Auditor().Registry().OnSetAuxSendValues(gameObj, sends, count, now_ms);
+    }
     if (!IsEdmpOwnGameObject(gameObj) && !g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
     }
@@ -799,8 +809,11 @@ wwise::AKRESULT Hook_LoadBankMemoryViewAsync(const void* data, wwise::AkUInt32 s
 wwise::AKRESULT Hook_SetDefaultListeners(const wwise::AkGameObjectID* listenerIds,
                                          wwise::AkUInt32 count) {
     const auto res = g_orig_set_default_listeners(listenerIds, count);
-    if (res == wwise::AK_Success && listenerIds && count > 0u) {
-        WwiseRecon::RecordCapturedListener(listenerIds[0]);
+    if (res == wwise::AK_Success) {
+        WwiseRecon::Auditor().Registry().OnSetDefaultListeners(listenerIds, count);
+        if (listenerIds && count > 0u) {
+            WwiseRecon::RecordCapturedListener(listenerIds[0]);
+        }
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const wwise::AkGameObjectID first =
@@ -819,6 +832,7 @@ wwise::AKRESULT Hook_AddDefaultListener(wwise::AkGameObjectID listenerId) {
     const auto res = g_orig_add_default_listener(listenerId);
     if (res == wwise::AK_Success) {
         WwiseRecon::RecordCapturedListener(listenerId);
+        WwiseRecon::Auditor().Registry().OnAddDefaultListener(listenerId);
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const auto d = g_dedup.Check({kAddDefaultListener, 0u, 0u, listenerId}, NowMs());
@@ -835,8 +849,13 @@ wwise::AKRESULT Hook_SetListeners(wwise::AkGameObjectID emitterId,
                                   const wwise::AkGameObjectID* listenerIds,
                                   wwise::AkUInt32 count) {
     const auto res = g_orig_set_listeners(emitterId, listenerIds, count);
-    if (res == wwise::AK_Success && listenerIds && count > 0u) {
-        WwiseRecon::RecordCapturedListener(listenerIds[0]);
+    if (res == wwise::AK_Success) {
+        if (!IsEdmpOwnGameObject(emitterId)) {
+            WwiseRecon::Auditor().Registry().OnSetListeners(emitterId, listenerIds, count);
+        }
+        if (listenerIds && count > 0u) {
+            WwiseRecon::RecordCapturedListener(listenerIds[0]);
+        }
     }
     if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
@@ -859,6 +878,9 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
                                  wwise::AkGameObjectID listenerId) {
     const auto res = g_orig_add_listener(emitterId, listenerId);
     if (res == wwise::AK_Success) {
+        if (!IsEdmpOwnGameObject(emitterId)) {
+            WwiseRecon::Auditor().Registry().OnAddListener(emitterId, listenerId);
+        }
         WwiseRecon::RecordCapturedListener(listenerId);
     }
     if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
@@ -877,12 +899,19 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
 
 wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
                                  const wwise::AkTransform& position) {
-    const auto res = g_orig_set_position(gameObj, position);
-    if (res == wwise::AK_Success && !IsEdmpOwnGameObject(gameObj)) {
-        const std::uint64_t now_ms = NowMs();
-        const wwise::AkGameObjectID listener =
-            g_captured_listener_id.load(std::memory_order_acquire);
-        if (listener != wwise::AK_INVALID_GAME_OBJECT && gameObj == listener) {
+    wwise::AkTransform effective_tf = position;
+    const std::uint64_t now_ms = NowMs();
+    const bool is_game_obj = !IsEdmpOwnGameObject(gameObj);
+    const wwise::AkGameObjectID listener =
+        g_captured_listener_id.load(std::memory_order_acquire);
+    const bool is_listener =
+        is_game_obj && (listener != wwise::AK_INVALID_GAME_OBJECT && gameObj == listener);
+    if (is_game_obj && !is_listener) {
+        (void)WwiseRecon::Auditor().InterceptSetPosition(gameObj, position, now_ms, effective_tf);
+    }
+    const auto res = g_orig_set_position(gameObj, effective_tf);
+    if (res == wwise::AK_Success && is_game_obj) {
+        if (is_listener) {
             WwiseRecon::RecordCapturedListenerTransform(gameObj, position, now_ms);
         } else {
             WwiseRecon::RecordCapturedEmitterTransform(gameObj, position, now_ms);
@@ -895,8 +924,17 @@ wwise::AKRESULT Hook_SetMultiplePositions(wwise::AkGameObjectID gameObj,
                                           const wwise::AkTransform* positions,
                                           wwise::AkUInt16 numPositions,
                                           wwise::MultiPositionType multiPosType) {
+    wwise::AkTransform brought_tf{};
+    bool overridden = false;
+    if (positions && numPositions > 0u && !IsEdmpOwnGameObject(gameObj)) {
+        overridden = WwiseRecon::Auditor().InterceptSetMultiplePositions(
+            gameObj, positions, numPositions, multiPosType, NowMs(), brought_tf);
+    }
     const auto res =
-        g_orig_set_multiple_positions(gameObj, positions, numPositions, multiPosType);
+        overridden
+            ? g_orig_set_multiple_positions(gameObj, &brought_tf, 1u,
+                                            wwise::MultiPositionType_SingleSource)
+            : g_orig_set_multiple_positions(gameObj, positions, numPositions, multiPosType);
     if (res == wwise::AK_Success && positions && numPositions > 0u &&
         !IsEdmpOwnGameObject(gameObj)) {
         const std::uint64_t now_ms = NowMs();
@@ -1058,13 +1096,19 @@ wwise::AKRESULT Hook_UnregisterAllGameObj() {
 wwise::AKRESULT Hook_SetGameObjectOutputBusVolume(wwise::AkGameObjectID emitterObjId,
                                                   wwise::AkGameObjectID listenerObjId,
                                                   wwise::AkReal32 controlValue) {
-    return g_orig_set_game_obj_output_bus_vol(emitterObjId, listenerObjId, controlValue);
+    const float effective_vol = WwiseRecon::Auditor().InterceptOutputBusVolume(
+        emitterObjId, listenerObjId, controlValue, NowMs());
+    return g_orig_set_game_obj_output_bus_vol(emitterObjId, listenerObjId, effective_vol);
 }
 
 wwise::AKRESULT Hook_SetObjectObstructionAndOcclusion(wwise::AkGameObjectID emitterObjId,
                                                       wwise::AkGameObjectID listenerObjId,
                                                       wwise::AkReal32 obstructionLevel,
                                                       wwise::AkReal32 occlusionLevel) {
+    if (!IsEdmpOwnGameObject(emitterObjId)) {
+        WwiseRecon::Auditor().Registry().OnSetObstructionOcclusion(
+            emitterObjId, listenerObjId, obstructionLevel, occlusionLevel, NowMs());
+    }
     return g_orig_set_obj_obstruction_occlusion(emitterObjId, listenerObjId, obstructionLevel,
                                                 occlusionLevel);
 }
@@ -1292,8 +1336,21 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         published.SetGameObjectOutputBusVolume = api.SetGameObjectOutputBusVolume;
         published.SetObjectObstructionAndOcclusion = api.SetObjectObstructionAndOcclusion;
 #endif
-        std::lock_guard<std::mutex> lk(g_trampoline_mutex);
-        g_published_trampolines = published;
+        {
+            std::lock_guard<std::mutex> lk(g_trampoline_mutex);
+            g_published_trampolines = published;
+        }
+        AuditorWwiseOps ops{};
+        ops.post_event_by_id = published.PostEventById;
+        ops.stop_playing_id = published.StopPlayingID;
+        ops.execute_action_on_event_by_id = published.ExecuteActionOnEventById;
+        ops.stop_all = published.StopAll;
+        ops.set_position = published.SetPosition;
+        ops.set_multiple_positions = published.SetMultiplePositions;
+        ops.set_output_bus_volume = published.SetGameObjectOutputBusVolume;
+        ops.set_obstruction_occlusion = published.SetObjectObstructionAndOcclusion;
+        ops.log_line = &WwiseRecon::LogLine;
+        WwiseRecon::Auditor().SetOps(ops);
     }
     g_installed.store(true, std::memory_order_release);
     return true;
@@ -1336,6 +1393,8 @@ void WwiseRecon::Uninstall() {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    WwiseRecon::Auditor().ResetAll();
+    WwiseRecon::Auditor().SetOps(AuditorWwiseOps{});
     {
         std::lock_guard<std::mutex> lk(g_trampoline_mutex);
         g_published_trampolines = WwiseTrampolines{};
@@ -1872,6 +1931,7 @@ void WwiseRecon::RecordCapturedListenerTransform(wwise::AkGameObjectID game_obj,
         g_listener_tf.valid = true;
     }
     g_ship_frame_probe.OnListenerTransform(tf, now_ms);
+    WwiseRecon::Auditor().Registry().OnListenerTransform(game_obj, tf, now_ms);
 }
 
 edmp::CapturedListenerTransformState WwiseRecon::GetCapturedListenerTransform() {
@@ -1889,15 +1949,18 @@ WwiseTrampolines WwiseRecon::GetOriginalTrampolines() noexcept {
     return g_published_trampolines;
 }
 
-void WwiseRecon::RecordGameObjRegistered(wwise::AkGameObjectID game_obj, const char* /*name*/,
-                                         std::uint64_t /*now_ms*/) {
+void WwiseRecon::RecordGameObjRegistered(wwise::AkGameObjectID game_obj, const char* name,
+                                         std::uint64_t now_ms) {
     if (IsEdmpOwnGameObject(game_obj) || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
         return;
     }
-    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
-    if (g_tracked_game_objects.size() < kMaxTrackedGameObjects) {
-        g_tracked_game_objects.insert(game_obj);
+    {
+        std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+        if (g_tracked_game_objects.size() < kMaxTrackedGameObjects) {
+            g_tracked_game_objects.insert(game_obj);
+        }
     }
+    WwiseRecon::Auditor().Registry().OnRegisterGameObj(game_obj, name, now_ms);
 }
 
 void WwiseRecon::RecordGameObjUnregistered(wwise::AkGameObjectID game_obj) {
@@ -1914,6 +1977,7 @@ void WwiseRecon::RecordGameObjUnregistered(wwise::AkGameObjectID game_obj) {
         g_emitter_positions.erase(game_obj);
     }
     g_ship_frame_probe.OnUnregisterGameObj(game_obj);
+    WwiseRecon::Auditor().OnUnregisterGameObj(game_obj);
 }
 
 void WwiseRecon::RecordAllGameObjUnregistered() {
@@ -1927,6 +1991,7 @@ void WwiseRecon::RecordAllGameObjUnregistered() {
         g_emitter_positions.clear();
     }
     g_ship_frame_probe.OnUnregisterAllGameObj();
+    WwiseRecon::Auditor().OnUnregisterAllGameObj();
 }
 
 std::size_t WwiseRecon::TrackedGameObjectCount() {
@@ -1940,8 +2005,11 @@ bool WwiseRecon::IsGameObjectTracked(wwise::AkGameObjectID game_obj) {
 }
 
 void WwiseRecon::ResetTrackedGameObjects() {
-    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
-    g_tracked_game_objects.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+        g_tracked_game_objects.clear();
+    }
+    WwiseRecon::Auditor().OnUnregisterAllGameObj();
 }
 
 void WwiseRecon::ArmBkhd135SchemaCapture(std::uint32_t max_samples) {
@@ -2056,6 +2124,11 @@ std::size_t WwiseRecon::DumpShipFrameCandidates(std::uint64_t now_ms) {
         LogLine(oss.str());
     }
     return candidates.size();
+}
+
+SourceAuditor& WwiseRecon::Auditor() noexcept {
+    static SourceAuditor instance;
+    return instance;
 }
 
 std::uint64_t WwiseRecon::NowMonotonicMs() noexcept { return NowMs(); }

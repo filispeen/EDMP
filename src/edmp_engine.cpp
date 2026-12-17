@@ -316,6 +316,7 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
 
     api_ = api;
     cfg_ = cfg;
+    recon_enabled_atomic_.store(cfg.recon_enabled, std::memory_order_release);
 
     // Backward-compatible normalization when caller only set legacy cfg.routing_mode.
     bool any_non_direct = false;
@@ -1665,6 +1666,9 @@ bool EdmpEngine::ConsumePendingConfigSave(std::uint64_t now_ms, std::uint64_t de
 }
 
 void EdmpEngine::Shutdown() {
+    WwiseRecon::Auditor().ResetAll();
+    last_overlay_visible_ms_.store(0u, std::memory_order_release);
+    last_ship_frame_dump_ms_.store(0u, std::memory_order_release);
     std::lock_guard<std::mutex> lk(mutex_);
     if (!initialized_) {
         return;
@@ -1788,7 +1792,67 @@ void EdmpEngine::SetDebugTestTone(bool enabled) {
 
 void EdmpEngine::UpdateClockTick(std::uint64_t now_ms) noexcept {
     GetGlobalAudioState().current_time_ms.store(now_ms, std::memory_order_relaxed);
+    const std::uint64_t monotonic_ms = WwiseRecon::NowMonotonicMs();
+    const std::uint64_t last_vis = last_overlay_visible_ms_.load(std::memory_order_acquire);
+    const bool overlay_visible =
+        (last_vis > 0u) && (monotonic_ms >= last_vis) && ((monotonic_ms - last_vis) <= 1000u);
+    try {
+        WwiseRecon::Auditor().TickWatchdog(monotonic_ms, overlay_visible);
+        if (recon_enabled_atomic_.load(std::memory_order_acquire) &&
+            static_cast<PlayerContext>(player_context_atomic_.load(std::memory_order_acquire)) ==
+                PlayerContext::InShip) {
+            const std::uint64_t last_dump =
+                last_ship_frame_dump_ms_.load(std::memory_order_acquire);
+            if (last_dump == 0u ||
+                (monotonic_ms >= last_dump && (monotonic_ms - last_dump) >= 10000u)) {
+                if (!WwiseRecon::GetShipFrameCandidates(monotonic_ms, 1u).empty()) {
+                    last_ship_frame_dump_ms_.store(monotonic_ms, std::memory_order_release);
+                    (void)WwiseRecon::DumpShipFrameCandidates(monotonic_ms);
+                }
+            }
+        }
+    } catch (...) {
+    }
 }
+
+void EdmpEngine::NotifyOverlayVisible(std::uint64_t monotonic_ms) noexcept {
+    last_overlay_visible_ms_.store(monotonic_ms, std::memory_order_release);
+}
+
+AuditorUiSnapshot EdmpEngine::GetAuditorSnapshot(AuditorFilterMode filter,
+                                                 std::size_t max_items) const {
+    return WwiseRecon::Auditor().BuildUiSnapshot(WwiseRecon::NowMonotonicMs(), filter, max_items);
+}
+
+bool EdmpEngine::AuditorToggleSolo(wwise::AkGameObjectID target_go) {
+    return WwiseRecon::Auditor().ToggleSolo(target_go, WwiseRecon::NowMonotonicMs());
+}
+
+bool EdmpEngine::AuditorToggleMute(wwise::AkGameObjectID target_go) {
+    return WwiseRecon::Auditor().ToggleMute(target_go, WwiseRecon::NowMonotonicMs());
+}
+
+bool EdmpEngine::AuditorBringToListener(wwise::AkGameObjectID target_go) {
+    return WwiseRecon::Auditor().BringToListener(target_go, WwiseRecon::NowMonotonicMs());
+}
+
+bool EdmpEngine::AuditorPing(wwise::AkGameObjectID target_go, wwise::AkUniqueID event_id) {
+    return WwiseRecon::Auditor().Ping(target_go, event_id, WwiseRecon::NowMonotonicMs());
+}
+
+void EdmpEngine::AuditorResetAll() { WwiseRecon::Auditor().ResetAll(); }
+
+std::size_t EdmpEngine::AuditorDumpSnapshot(const char* tag) {
+    const std::uint64_t now_ms = WwiseRecon::NowMonotonicMs();
+    const auto ctx =
+        static_cast<PlayerContext>(player_context_atomic_.load(std::memory_order_acquire));
+    const std::size_t n =
+        WwiseRecon::Auditor().DumpSpatialSnapshotToLog(tag, PlayerContextToString(ctx), now_ms);
+    (void)WwiseRecon::DumpShipFrameCandidates(now_ms);
+    return n;
+}
+
+void EdmpEngine::AuditorArmBkhd135Dump() { WwiseRecon::ArmBkhd135SchemaCapture(1u); }
 
 TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noexcept {
     TelemetrySnapshot snap{};
