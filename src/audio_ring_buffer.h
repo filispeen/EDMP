@@ -1,6 +1,6 @@
 #pragma once
 
-#include "edmp/ipc_protocol.h"
+#include "edmp/audio_ring_abi.h"
 
 #include <algorithm>
 #include <atomic>

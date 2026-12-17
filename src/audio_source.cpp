@@ -73,21 +73,4 @@ bool InProcessAudioSource::IsProducerAlive(std::uint64_t now_ms,
     return CheckRingProducerAlive(View(), now_ms, timeout_ms);
 }
 
-bool IpcAudioSourceAdapter::Open(std::uint32_t default_sample_rate, std::uint32_t capacity_frames) {
-    return receiver_.Open(default_sample_rate, capacity_frames);
-}
-
-void IpcAudioSourceAdapter::Close() noexcept { receiver_.Close(); }
-
-bool IpcAudioSourceAdapter::IsOpen() const noexcept { return receiver_.IsOpen(); }
-
-SpscAudioRingView IpcAudioSourceAdapter::View() const noexcept { return receiver_.View(); }
-
-void IpcAudioSourceAdapter::SignalStreamReset() noexcept { ResetRingHeaderStream(receiver_.View()); }
-
-bool IpcAudioSourceAdapter::IsProducerAlive(std::uint64_t now_ms,
-                                            std::uint32_t timeout_ms) const noexcept {
-    return receiver_.IsProducerAlive(now_ms, timeout_ms);
-}
-
 }  // namespace edmp

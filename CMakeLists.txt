@@ -31,14 +31,11 @@ add_library(edmp_core STATIC
     src/audio_source.cpp
     src/c_abi_provider_adapter.cpp
     src/provider_registry.cpp
-    src/ipc_legacy_provider.cpp
-    src/ipc_audio_receiver.cpp
     src/audio_source_plugin.cpp
     src/wwise_bank_builder.cpp
     src/cockpit_spatial.cpp
     src/hijack_manager.cpp
     src/edmp_engine.cpp
-    src/ipc_control_server.cpp
     src/imgui_overlay.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
@@ -199,7 +196,7 @@ if(EDMP_BUILD_TESTS)
 
     edmp_add_test(test_stage2 stage2_ring_buffer_and_source_plugin tests/test_stage2.cpp)
     edmp_add_test(test_stage3 stage3_bank_builder_and_routing tests/test_stage3.cpp)
-    edmp_add_test(test_stage4 stage4_ipc_control_server tests/test_stage4.cpp)
+    edmp_add_test(test_stage4 stage4_provider_ui_and_ring_abi tests/test_stage4.cpp)
     if(WIN32 AND EDMP_BUILD_VERSION_PROXY)
         edmp_add_test(test_stage5 stage5_edpe_plugin_abi
             tests/test_stage5.cpp src/dllmain.cpp src/version_proxy.cpp)

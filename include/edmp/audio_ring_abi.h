@@ -14,15 +14,7 @@ inline constexpr std::uint32_t kDefaultCapacityFrames = 16384u;  // power of two
 inline constexpr std::uint32_t kAudioFlagActive = (1u << 0);
 inline constexpr std::uint32_t kAudioFlagPaused = (1u << 1);
 
-inline constexpr const char* kAudioRingName = "Local\\EDMP_AudioRing_v1";
-inline constexpr const wchar_t* kAudioRingNameW = L"Local\\EDMP_AudioRing_v1";
-
-inline constexpr const char* kControlPipeName = "\\\\.\\pipe\\EDMP_Control_v1";
-inline constexpr const wchar_t* kControlPipeNameW = L"\\\\.\\pipe\\EDMP_Control_v1";
-
-inline constexpr std::size_t kMaxControlLineBytes = 4096u;
-
-// Binary-compatible shared memory header shared with Rust ytm-rs (`#[repr(C)]`).
+// Binary-compatible in-process SPSC ring header shared with embedded Rust providers (`#[repr(C)]`).
 // Cache-line separated producer (offset 64) and consumer (offset 128) atomics.
 struct alignas(64) AudioRingHeader {
     // Immutable / setup metadata (offset 0..63)

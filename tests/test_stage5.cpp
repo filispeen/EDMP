@@ -154,7 +154,7 @@ void TestPluginInfoAndAbiValidation() {
 
 void TestDiagnosticUiRendering() {
     edmp::EdmpEngine engine;
-    edmp::IpcControlServer control;
+    edmp::ProviderRegistry control;
 
     // Null / invalid UI API must be safe no-op
     edmp::RenderEdmpUi(nullptr, engine, control);
@@ -166,6 +166,7 @@ void TestDiagnosticUiRendering() {
     EdpeUiApi ui{
         EDPE_UI_API_VERSION, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
     EDMP_CHECK(edmp::ValidateUiApi(&ui));
 
@@ -201,6 +202,7 @@ void TestDiagnosticUiRendering() {
         EDPE_UI_API_VERSION_V2, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
         &MockBeginDisabled, &MockEndDisabled,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
     EDMP_CHECK(edmp::ValidateUiApi(&ui_v2));
     MockUiLog v2_log{};
@@ -392,25 +394,28 @@ void TestConfigParsingValidationAndAtomicSave() {
 
 void TestUiApiPartialNullAndVersionGuards() {
     EdpeUiApi bad_ver{
-        EDPE_UI_API_VERSION_V2 + 1u, &MockText, &MockText, &MockSep, &MockSameLine,
+        EDPE_UI_API_VERSION_V3 + 1u, &MockText, &MockText, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
     EDMP_CHECK(!edmp::ValidateUiApi(&bad_ver));
 
     EdpeUiApi bad_v2_null{
         EDPE_UI_API_VERSION_V2, &MockText, &MockText, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
     EDMP_CHECK(!edmp::ValidateUiApi(&bad_v2_null));
 
     EdpeUiApi null_combo{
         EDPE_UI_API_VERSION, &MockText, &MockText, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
     EDMP_CHECK(!edmp::ValidateUiApi(&null_combo));
 
     edmp::EdmpEngine engine;
-    edmp::IpcControlServer control;
+    edmp::ProviderRegistry control;
     edmp::RenderEdmpUi(&bad_ver, engine, control);
     edmp::RenderEdmpUi(&null_combo, engine, control);
 }
@@ -485,7 +490,7 @@ void TestVersionProxyForwardingAndPeExports() {
 
 void TestLiveSourceAuditorUiRendering() {
     edmp::EdmpEngine engine;
-    edmp::IpcControlServer control;
+    edmp::ProviderRegistry control;
 
     auto& aud = edmp::WwiseRecon::Auditor();
     aud.OnUnregisterAllGameObj();
@@ -513,6 +518,7 @@ void TestLiveSourceAuditorUiRendering() {
         EDPE_UI_API_VERSION_V2, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
         &MockBeginDisabled, &MockEndDisabled,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
     };
 
     // Frame 1: enable Live Source Auditor checkbox and click Solo

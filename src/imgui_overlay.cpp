@@ -5,131 +5,63 @@
 #include <imgui.h>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace edmp {
 
-void SetImGuiContext(void* imgui_ctx) noexcept {
-#ifdef EDMP_HAS_IMGUI
-    if (imgui_ctx) {
-        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(imgui_ctx));
-    }
-#else
-    (void)imgui_ctx;
-#endif
-}
+namespace {
 
-void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& control) {
-    if (!ValidateUiApi(ui)) {
-        return;
-    }
+struct UiProviderCache {
+    const IMediaProvider* last_provider = nullptr;
+    std::uint64_t pb_gen = 0u;
+    std::uint64_t meta_gen = 0u;
+    std::uint64_t auth_gen = 0u;
+    std::uint64_t queue_gen = 0u;
+    std::uint64_t search_gen = 0u;
+    std::uint64_t browse_gen = 0u;
+    std::uint64_t lyrics_gen = 0u;
+    std::uint64_t settings_gen = 0u;
 
-    engine.NotifyOverlayVisible(WwiseRecon::NowMonotonicMs());
+    PlaybackStateSnapshot pb{};
+    TrackMetadataSnapshot meta{};
+    AuthStateSnapshot auth{};
+    QueueSnapshot queue{};
+    CatalogListSnapshot search{};
+    CatalogListSnapshot browse{};
+    LyricsSnapshot lyrics{};
+    std::vector<ProviderSettingDesc> settings{};
 
-    thread_local TrackMetadata meta{};
-    control.CopyLatestMetadata(meta);
-    const bool connected = control.IsClientConnected();
-    const TelemetrySnapshot snap = engine.GetTelemetrySnapshot(connected);
+    char search_buf[256]{};
+    char token_buf[512]{};
+    int search_filter_idx = 0;
+    std::uint64_t next_request_gen = 1u;
 
-    char line[256]{};
-
-    if (snap.active_bus_count > 1u) {
-        std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Buses: %u active | PlayingID: %u",
-                      connected ? "Connected (ytm-rs)" : "Disconnected",
-                      snap.initialized ? "Ready" : "Waiting for Wwise",
-                      snap.active_bus_count, snap.playing_id);
-    } else if (snap.active_bus_count == 0u) {
-        std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Bus: none | PlayingID: %u",
-                      connected ? "Connected (ytm-rs)" : "Disconnected",
-                      snap.initialized ? "Ready" : "Waiting for Wwise",
-                      snap.playing_id);
-    } else {
-        std::snprintf(line, sizeof(line), "IPC: %s | Engine: %s | Bus: %s | PlayingID: %u",
-                      connected ? "Connected (ytm-rs)" : "Disconnected",
-                      snap.initialized ? "Ready" : "Waiting for Wwise",
-                      RoutingModeToString(snap.routing_mode), snap.playing_id);
-    }
-    ui->text(line);
-
-    if (snap.listener_bound) {
-        std::snprintf(line, sizeof(line), "Listener: Bound (0x%llx) | Render: %s | OutRate: %u Hz",
-                      static_cast<unsigned long long>(snap.bound_listener_id),
-                      AudioRenderStateToString(snap.render_state), snap.output_sample_rate);
-    } else {
-        std::snprintf(line, sizeof(line), "Listener: Default/Unbound | Render: %s | OutRate: %u Hz",
-                      AudioRenderStateToString(snap.render_state), snap.output_sample_rate);
-    }
-    ui->text(line);
-
-    std::snprintf(line, sizeof(line),
-                  "Wwise Plugin: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu",
-                  static_cast<unsigned long long>(snap.create_plugin_calls),
-                  static_cast<unsigned long long>(snap.create_param_calls),
-                  static_cast<unsigned long long>(snap.param_init_calls),
-                  static_cast<unsigned long long>(snap.get_plugin_info_calls),
-                  static_cast<unsigned long long>(snap.term_calls));
-    ui->text(line);
-
-    std::snprintf(line, sizeof(line),
-                  "Wwise RT: init=%llu exec=%llu frames=%llu underruns=%llu peak=%.3f",
-                  static_cast<unsigned long long>(snap.init_calls),
-                  static_cast<unsigned long long>(snap.execute_calls),
-                  static_cast<unsigned long long>(snap.frames_read),
-                  static_cast<unsigned long long>(snap.underruns),
-                  static_cast<double>(snap.last_peak_abs));
-    ui->text(line);
-
-    if (snap.ring_valid) {
-        std::snprintf(line, sizeof(line),
-                      "SHM Ring: avail=%u write=%llu read=%llu flags=0x%x srcRate=%u Hz",
-                      snap.ring_available_frames,
-                      static_cast<unsigned long long>(snap.ring_write_idx),
-                      static_cast<unsigned long long>(snap.ring_read_idx), snap.ring_flags,
-                      snap.ring_producer_sample_rate);
-        ui->text(line);
-    } else {
-        ui->textDisabled("SHM Ring: not mapped");
-    }
-
-    ui->separator();
-
-    if (!meta.title.empty()) {
-        std::snprintf(line, sizeof(line), "Track: %s", meta.title.c_str());
-        ui->text(line);
-        if (!meta.artist.empty()) {
-            std::snprintf(line, sizeof(line), "Artist: %s", meta.artist.c_str());
-            ui->text(line);
+    void ResetForProvider(const IMediaProvider* p) {
+        if (last_provider == p) {
+            return;
         }
-        const unsigned long long pos_s = meta.position_ms / 1000ULL;
-        const unsigned long long dur_s = meta.duration_ms / 1000ULL;
-        std::snprintf(line, sizeof(line), "State: %s (%llu:%02llu / %llu:%02llu)",
-                      PlaybackStateToString(meta.state), pos_s / 60ULL, pos_s % 60ULL,
-                      dur_s / 60ULL, dur_s % 60ULL);
-        ui->text(line);
-    } else {
-        ui->textDisabled("No active track metadata from ytm-rs");
+        last_provider = p;
+        pb_gen = meta_gen = auth_gen = queue_gen = 0u;
+        search_gen = browse_gen = lyrics_gen = settings_gen = 0u;
+        pb = {};
+        meta = {};
+        auth = {};
+        queue = {};
+        search = {};
+        browse = {};
+        lyrics = {};
+        settings.clear();
     }
+};
 
-    if (ui->button("Prev##edmp_prev")) {
-        control.EnqueueCommand({ControlCommandType::Prev, 0, 0.0f, {}});
-    }
-    ui->sameLine();
-    if (ui->button(meta.state == PlaybackState::Playing ? "Pause##edmp_pp" : "Play##edmp_pp")) {
-        control.EnqueueCommand({ControlCommandType::PlayPause, 0, 0.0f, {}});
-    }
-    ui->sameLine();
-    if (ui->button("Next##edmp_next")) {
-        control.EnqueueCommand({ControlCommandType::Next, 0, 0.0f, {}});
-    }
-
-    float vol = GetGlobalAudioState().volume.load(std::memory_order_relaxed);
-    if (ui->sliderFloat("Master Volume##edmp_vol", &vol, 0.0f, 1.0f, "%.2f")) {
-        engine.SetVolumeLocal(vol, GetGlobalAudioState().current_time_ms.load(std::memory_order_relaxed));
-        control.EnqueueCommand({ControlCommandType::SetVolume, 0, vol, {}});
-    }
-
+void RenderAudioAndSpatialSection(const EdpeUiApi* ui, EdmpEngine& engine,
+                                  const TelemetrySnapshot& snap) {
+    char line[256]{};
     bool tone = snap.debug_tone_enabled;
     if (ui->checkbox("440 Hz Debug Tone##edmp_tone", &tone)) {
         engine.SetDebugTestTone(tone);
@@ -176,8 +108,6 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         std::snprintf(cb_label, sizeof(cb_label), "Enable##edmp_bus_en_%zu", i);
         if (ui->checkbox(cb_label, &bus_en)) {
             engine.SetBusEnabled(mode, bus_en);
-            control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
-                                    RoutingModeToString(engine.ActiveRoutingMode())});
         }
         ui->sameLine();
         float bus_vol = snap.bus_volume[i];
@@ -645,12 +575,435 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
                       auditor_bkhd_armed ? "BKHD v135 dump armed (next LoadBankMemoryView)" : "");
         ui->textDisabled(line);
     }
+
 }
 
-void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {
+void RenderProviderStatusAndSelector(const EdpeUiApi* ui, EdmpEngine& engine,
+                                     ProviderRegistry& registry, IMediaProvider* active,
+                                     const TelemetrySnapshot& snap, bool connected) {
+    char line[256]{};
+    const std::string_view provider_name =
+        active ? active->DisplayName() : std::string_view("None");
+
+    if (snap.active_bus_count > 1u) {
+        std::snprintf(line, sizeof(line),
+                      "Provider: %.*s (%s) | Engine: %s | Buses: %u active | PlayingID: %u",
+                      static_cast<int>(provider_name.size()), provider_name.data(),
+                      connected ? "Connected" : "Offline",
+                      snap.initialized ? "Ready" : "Waiting for Wwise",
+                      snap.active_bus_count, snap.playing_id);
+    } else if (snap.active_bus_count == 0u) {
+        std::snprintf(line, sizeof(line),
+                      "Provider: %.*s (%s) | Engine: %s | Bus: none | PlayingID: %u",
+                      static_cast<int>(provider_name.size()), provider_name.data(),
+                      connected ? "Connected" : "Offline",
+                      snap.initialized ? "Ready" : "Waiting for Wwise",
+                      snap.playing_id);
+    } else {
+        std::snprintf(line, sizeof(line),
+                      "Provider: %.*s (%s) | Engine: %s | Bus: %s | PlayingID: %u",
+                      static_cast<int>(provider_name.size()), provider_name.data(),
+                      connected ? "Connected" : "Offline",
+                      snap.initialized ? "Ready" : "Waiting for Wwise",
+                      RoutingModeToString(snap.routing_mode), snap.playing_id);
+    }
+    ui->text(line);
+
+    if (registry.ProviderCount() > 1u) {
+        const auto providers = registry.ListProviders();
+        std::array<const char*, ProviderRegistry::kMaxProviders> labels{};
+        int cur_idx = 0;
+        int n = 0;
+        for (const auto& ps : providers) {
+            if (static_cast<std::size_t>(n) >= ProviderRegistry::kMaxProviders) {
+                break;
+            }
+            labels[static_cast<std::size_t>(n)] = ps.display_name.c_str();
+            if (ps.is_active) {
+                cur_idx = n;
+            }
+            ++n;
+        }
+        if (n > 1 && ui->combo("Active Provider##edmp_provider", &cur_idx, labels.data(), n)) {
+            if (cur_idx >= 0 && static_cast<std::size_t>(cur_idx) < providers.size()) {
+                registry.RequestSwitchProvider(providers[static_cast<std::size_t>(cur_idx)].id);
+            }
+        }
+    }
+
+    if (snap.listener_bound) {
+        std::snprintf(line, sizeof(line), "Listener: Bound (0x%llx) | Render: %s | OutRate: %u Hz",
+                      static_cast<unsigned long long>(snap.bound_listener_id),
+                      AudioRenderStateToString(snap.render_state), snap.output_sample_rate);
+    } else {
+        std::snprintf(line, sizeof(line), "Listener: Default/Unbound | Render: %s | OutRate: %u Hz",
+                      AudioRenderStateToString(snap.render_state), snap.output_sample_rate);
+    }
+    ui->text(line);
+
+    std::snprintf(line, sizeof(line),
+                  "Wwise Plugin: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu",
+                  static_cast<unsigned long long>(snap.create_plugin_calls),
+                  static_cast<unsigned long long>(snap.create_param_calls),
+                  static_cast<unsigned long long>(snap.param_init_calls),
+                  static_cast<unsigned long long>(snap.get_plugin_info_calls),
+                  static_cast<unsigned long long>(snap.term_calls));
+    ui->text(line);
+
+    std::snprintf(line, sizeof(line),
+                  "Wwise RT: init=%llu exec=%llu frames=%llu underruns=%llu peak=%.3f",
+                  static_cast<unsigned long long>(snap.init_calls),
+                  static_cast<unsigned long long>(snap.execute_calls),
+                  static_cast<unsigned long long>(snap.frames_read),
+                  static_cast<unsigned long long>(snap.underruns),
+                  static_cast<double>(snap.last_peak_abs));
+    ui->text(line);
+
+    if (snap.ring_valid) {
+        std::snprintf(line, sizeof(line),
+                      "Audio Ring: avail=%u write=%llu read=%llu flags=0x%x srcRate=%u Hz",
+                      snap.ring_available_frames,
+                      static_cast<unsigned long long>(snap.ring_write_idx),
+                      static_cast<unsigned long long>(snap.ring_read_idx), snap.ring_flags,
+                      snap.ring_producer_sample_rate);
+        ui->text(line);
+    } else {
+        ui->textDisabled("Audio Ring: inactive");
+    }
+    (void)engine;
+}
+
+void RenderNowPlayingControls(const EdpeUiApi* ui, EdmpEngine& engine, IMediaProvider* active,
+                              UiProviderCache& cache, bool show_queue_and_lyrics) {
+    char line[256]{};
+    const std::uint64_t caps = active ? active->Capabilities() : 0u;
+
+    // Auth prompt banner if unauthenticated or pending auth
+    if (active) {
+        switch (cache.auth.status) {
+            case AuthStatus::Unauthenticated:
+            case AuthStatus::Expired:
+                if (ui->button("Sign In##edmp_auth_begin")) {
+                    auto cmd = MakeEdmpCommand(EDMP_CMD_BEGIN_AUTH);
+                    cmd.arg_u32_a = EDMP_AUTH_METHOD_AUTO;
+                    active->SendCommand(cmd);
+                }
+                break;
+            case AuthStatus::PendingDeviceCode:
+                std::snprintf(line, sizeof(line), "Sign in at %s | Code: %s",
+                              cache.auth.verification_uri.c_str(), cache.auth.user_code.c_str());
+                ui->text(line);
+                if (ui->button("Cancel Sign-In##edmp_auth_cancel")) {
+                    active->SendCommand(MakeEdmpCommand(EDMP_CMD_CANCEL_AUTH));
+                }
+                break;
+            case AuthStatus::PendingTokenInput:
+                ui->text("Enter provider token / cookie header:");
+                if (HasUiV3InputText(ui)) {
+                    ui->inputText("Token##edmp_auth_token", cache.token_buf,
+                                  sizeof(cache.token_buf));
+                    ui->sameLine();
+                    if (ui->button("Submit##edmp_auth_submit")) {
+                        auto cmd = MakeEdmpCommand(EDMP_CMD_SUBMIT_TOKEN);
+                        cmd.str_arg_a = cache.token_buf;
+                        active->SendCommand(cmd);
+                        std::memset(cache.token_buf, 0, sizeof(cache.token_buf));
+                    }
+                }
+                break;
+            case AuthStatus::Error:
+                std::snprintf(line, sizeof(line), "Auth Error: %s",
+                              cache.auth.error_message.c_str());
+                ui->textDisabled(line);
+                break;
+            case AuthStatus::Authenticated:
+            case AuthStatus::PendingLoopback:
+                break;
+        }
+    }
+
+    if (!cache.meta.title.empty()) {
+        std::snprintf(line, sizeof(line), "Track: %s", cache.meta.title.c_str());
+        ui->text(line);
+        if (!cache.meta.artist.empty()) {
+            std::snprintf(line, sizeof(line), "Artist: %s", cache.meta.artist.c_str());
+            ui->text(line);
+        }
+        const unsigned long long pos_s = cache.pb.position_ms / 1000ULL;
+        const unsigned long long dur_s = cache.pb.duration_ms / 1000ULL;
+        std::snprintf(line, sizeof(line), "State: %s (%llu:%02llu / %llu:%02llu)",
+                      cache.pb.is_playing ? "Playing" : "Paused", pos_s / 60ULL, pos_s % 60ULL,
+                      dur_s / 60ULL, dur_s % 60ULL);
+        ui->text(line);
+    } else {
+        ui->textDisabled("No active track metadata");
+    }
+
+    if (ui->button("Prev##edmp_prev") && active) {
+        active->SendCommand(MakeEdmpCommand(EDMP_CMD_PREV));
+    }
+    ui->sameLine();
+    if (ui->button(cache.pb.is_playing ? "Pause##edmp_pp" : "Play##edmp_pp") && active) {
+        active->SendCommand(MakeEdmpCommand(EDMP_CMD_PLAY_PAUSE));
+    }
+    ui->sameLine();
+    if (ui->button("Next##edmp_next") && active) {
+        active->SendCommand(MakeEdmpCommand(EDMP_CMD_NEXT));
+    }
+
+    if (active && (caps & EDMP_CAP_SUPPORTS_LIKES) != 0u) {
+        ui->sameLine();
+        const bool is_liked = (cache.pb.like_status == LikeStatus::Liked);
+        if (ui->button(is_liked ? "Liked##edmp_like" : "Like##edmp_like")) {
+            auto cmd = MakeEdmpCommand(EDMP_CMD_SET_LIKE);
+            cmd.arg_u32_a = is_liked ? EDMP_LIKE_NONE : EDMP_LIKE_LIKED;
+            active->SendCommand(cmd);
+        }
+    }
+
+    if (active && (caps & EDMP_CAP_SUPPORTS_SEEK) != 0u && cache.pb.duration_ms > 0u) {
+        float pos_sec = static_cast<float>(cache.pb.position_ms) / 1000.0f;
+        const float dur_sec = static_cast<float>(cache.pb.duration_ms) / 1000.0f;
+        if (ui->sliderFloat("Seek (s)##edmp_seek", &pos_sec, 0.0f, dur_sec, "%.0f s")) {
+            auto cmd = MakeEdmpCommand(EDMP_CMD_SEEK_MS);
+            cmd.arg_u64 = static_cast<std::uint64_t>(pos_sec * 1000.0f);
+            active->SendCommand(cmd);
+        }
+    }
+
+    float vol = GetGlobalAudioState().volume.load(std::memory_order_relaxed);
+    if (ui->sliderFloat("Master Volume##edmp_vol", &vol, 0.0f, 1.0f, "%.2f")) {
+        engine.SetVolumeLocal(vol,
+                              GetGlobalAudioState().current_time_ms.load(std::memory_order_relaxed));
+    }
+
+    if (show_queue_and_lyrics && active) {
+        if ((caps & EDMP_CAP_SUPPORTS_QUEUE_EDIT) != 0u && !cache.queue.items.empty()) {
+            ui->separator();
+            ui->text("Queue:");
+            const std::size_t show_n = std::min<std::size_t>(cache.queue.items.size(), 12u);
+            for (std::size_t i = 0u; i < show_n; ++i) {
+                const auto& qi = cache.queue.items[i];
+                std::snprintf(line, sizeof(line), "%s%zu. %s - %s##edmp_q_%zu",
+                              qi.is_current ? "> " : "  ", i + 1u, qi.title.c_str(),
+                              qi.artist.c_str(), i);
+                if (ui->button(line)) {
+                    auto cmd = MakeEdmpCommand(EDMP_CMD_PLAY_QUEUE_INDEX);
+                    cmd.arg_u32_a = qi.index;
+                    active->SendCommand(cmd);
+                }
+            }
+        }
+        if ((caps & EDMP_CAP_SUPPORTS_LYRICS) != 0u && !cache.lyrics.lines.empty()) {
+            ui->separator();
+            std::snprintf(line, sizeof(line), "Lyrics (%s):",
+                          cache.lyrics.source_attribution.c_str());
+            ui->textDisabled(line);
+            const std::size_t show_n = std::min<std::size_t>(cache.lyrics.lines.size(), 8u);
+            for (std::size_t i = 0u; i < show_n; ++i) {
+                ui->text(cache.lyrics.lines[i].text_utf8.c_str());
+            }
+        }
+    }
+}
+
+void RenderSearchTab(const EdpeUiApi* ui, IMediaProvider* active, UiProviderCache& cache) {
+    if (!active || !HasUiV3InputText(ui)) {
+        return;
+    }
+    static const char* kFilterLabels[5] = {"All", "Tracks", "Albums", "Artists", "Playlists"};
+    ui->inputText("Search##edmp_search_in", cache.search_buf, sizeof(cache.search_buf));
+    ui->sameLine();
+    if (ui->button("Go##edmp_search_go") && cache.search_buf[0] != '\0') {
+        auto cmd = MakeEdmpCommand(EDMP_CMD_SEARCH);
+        cmd.arg_u32_a = static_cast<std::uint32_t>(cache.search_filter_idx);
+        cmd.request_generation = cache.next_request_gen++;
+        cmd.str_arg_a = cache.search_buf;
+        active->SendCommand(cmd);
+    }
+    ui->combo("Filter##edmp_search_flt", &cache.search_filter_idx, kFilterLabels, 5);
+    ui->separator();
+
+    char line[256]{};
+    const std::size_t show_n = std::min<std::size_t>(cache.search.items.size(), 20u);
+    for (std::size_t i = 0u; i < show_n; ++i) {
+        const auto& item = cache.search.items[i];
+        std::snprintf(line, sizeof(line), "Play: %s - %s##edmp_sr_%zu", item.title.c_str(),
+                      item.subtitle.c_str(), i);
+        if (ui->button(line)) {
+            auto cmd = MakeEdmpCommand(EDMP_CMD_PLAY_CATALOG_ITEM);
+            cmd.str_arg_a = item.item_id.c_str();
+            active->SendCommand(cmd);
+        }
+    }
+}
+
+void RenderLibraryTab(const EdpeUiApi* ui, IMediaProvider* active, UiProviderCache& cache) {
+    if (!active) {
+        return;
+    }
+    auto trigger_browse = [&](std::uint32_t section) {
+        auto cmd = MakeEdmpCommand(EDMP_CMD_BROWSE);
+        cmd.arg_u32_a = section;
+        cmd.request_generation = cache.next_request_gen++;
+        active->SendCommand(cmd);
+    };
+    if (ui->button("Home##edmp_br_home")) trigger_browse(EDMP_BROWSE_SECTION_HOME);
+    ui->sameLine();
+    if (ui->button("Library##edmp_br_lib")) trigger_browse(EDMP_BROWSE_SECTION_LIBRARY);
+    ui->sameLine();
+    if (ui->button("Playlists##edmp_br_pl")) trigger_browse(EDMP_BROWSE_SECTION_PLAYLISTS);
+    ui->sameLine();
+    if (ui->button("Liked##edmp_br_liked")) trigger_browse(EDMP_BROWSE_SECTION_LIKED);
+    ui->separator();
+
+    char line[256]{};
+    const std::size_t show_n = std::min<std::size_t>(cache.browse.items.size(), 20u);
+    for (std::size_t i = 0u; i < show_n; ++i) {
+        const auto& item = cache.browse.items[i];
+        std::snprintf(line, sizeof(line), "%s (%s)##edmp_br_item_%zu", item.title.c_str(),
+                      item.subtitle.c_str(), i);
+        if (ui->button(line)) {
+            auto cmd = MakeEdmpCommand(EDMP_CMD_PLAY_CATALOG_ITEM);
+            cmd.str_arg_a = item.item_id.c_str();
+            active->SendCommand(cmd);
+        }
+    }
+}
+
+void RenderProviderSettingsTab(const EdpeUiApi* ui, IMediaProvider* active,
+                               UiProviderCache& cache) {
+    if (!active) {
+        return;
+    }
+    for (std::size_t i = 0u; i < cache.settings.size(); ++i) {
+        auto& s = cache.settings[i];
+        char lbl[128]{};
+        std::snprintf(lbl, sizeof(lbl), "%s##edmp_ps_%zu", s.label.c_str(), i);
+        if (s.type == SettingType::Bool) {
+            bool val = (s.current_value_utf8 == "true" || s.current_value_utf8 == "1");
+            if (ui->checkbox(lbl, &val)) {
+                s.current_value_utf8 = val ? "true" : "false";
+                auto cmd = MakeEdmpCommand(EDMP_CMD_APPLY_SETTING);
+                cmd.str_arg_a = s.key.c_str();
+                cmd.str_arg_b = s.current_value_utf8.c_str();
+                active->SendCommand(cmd);
+            }
+        } else if (s.type == SettingType::Int || s.type == SettingType::Float) {
+            float val = std::strtof(s.current_value_utf8.c_str(), nullptr);
+            const char* fmt = (s.type == SettingType::Int) ? "%.0f" : "%.2f";
+            if (ui->sliderFloat(lbl, &val, s.min_value, s.max_value, fmt)) {
+                char buf[32]{};
+                std::snprintf(buf, sizeof(buf), fmt, static_cast<double>(val));
+                s.current_value_utf8 = buf;
+                auto cmd = MakeEdmpCommand(EDMP_CMD_APPLY_SETTING);
+                cmd.str_arg_a = s.key.c_str();
+                cmd.str_arg_b = s.current_value_utf8.c_str();
+                active->SendCommand(cmd);
+            }
+        } else if (s.type == SettingType::Enum && !s.enum_labels.empty()) {
+            std::vector<const char*> ptrs;
+            ptrs.reserve(s.enum_labels.size());
+            int cur = 0;
+            for (std::size_t k = 0u; k < s.enum_labels.size(); ++k) {
+                ptrs.push_back(s.enum_labels[k].c_str());
+                if (s.enum_labels[k] == s.current_value_utf8) {
+                    cur = static_cast<int>(k);
+                }
+            }
+            if (ui->combo(lbl, &cur, ptrs.data(), static_cast<int>(ptrs.size()))) {
+                if (cur >= 0 && static_cast<std::size_t>(cur) < s.enum_labels.size()) {
+                    s.current_value_utf8 = s.enum_labels[static_cast<std::size_t>(cur)];
+                    auto cmd = MakeEdmpCommand(EDMP_CMD_APPLY_SETTING);
+                    cmd.str_arg_a = s.key.c_str();
+                    cmd.str_arg_b = s.current_value_utf8.c_str();
+                    active->SendCommand(cmd);
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void SetImGuiContext(void* imgui_ctx) noexcept {
+#ifdef EDMP_HAS_IMGUI
+    if (imgui_ctx) {
+        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(imgui_ctx));
+    }
+#else
+    (void)imgui_ctx;
+#endif
+}
+
+void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, ProviderRegistry& registry) {
+    if (!ValidateUiApi(ui)) {
+        return;
+    }
+
+    engine.NotifyOverlayVisible(WwiseRecon::NowMonotonicMs());
+
+    IMediaProvider* active = registry.ActiveProvider();
+    thread_local UiProviderCache cache{};
+    cache.ResetForProvider(active);
+
+    if (active) {
+        (void)active->CopyPlaybackState(cache.pb, cache.pb_gen);
+        (void)active->CopyMetadata(cache.meta, cache.meta_gen);
+        (void)active->CopyAuthState(cache.auth, cache.auth_gen);
+        (void)active->CopyQueue(cache.queue, cache.queue_gen);
+        (void)active->CopySearchResults(cache.search, cache.search_gen);
+        (void)active->CopyBrowseResults(cache.browse, cache.browse_gen);
+        (void)active->CopyLyrics(cache.lyrics, cache.lyrics_gen);
+        (void)active->CopySettingsSchema(cache.settings, cache.settings_gen);
+    }
+
+    const bool connected = active ? active->IsConnected() : false;
+    const TelemetrySnapshot snap = engine.GetTelemetrySnapshot(connected);
+
+    RenderProviderStatusAndSelector(ui, engine, registry, active, snap, connected);
+    ui->separator();
+
+    if (HasUiV3Tabs(ui) && ui->beginTabBar("##edmp_main_tabs")) {
+        const std::uint64_t caps = active ? active->Capabilities() : 0u;
+        if (ui->beginTabItem("Now Playing##edmp_tab_np")) {
+            RenderNowPlayingControls(ui, engine, active, cache, /*show_queue_and_lyrics=*/true);
+            ui->endTabItem();
+        }
+        if (active && (caps & EDMP_CAP_SUPPORTS_SEARCH) != 0u && HasUiV3InputText(ui)) {
+            if (ui->beginTabItem("Search##edmp_tab_search")) {
+                RenderSearchTab(ui, active, cache);
+                ui->endTabItem();
+            }
+        }
+        if (active && (caps & EDMP_CAP_SUPPORTS_LIBRARY) != 0u) {
+            if (ui->beginTabItem("Library##edmp_tab_lib")) {
+                RenderLibraryTab(ui, active, cache);
+                ui->endTabItem();
+            }
+        }
+        if (ui->beginTabItem("Audio & Spatial##edmp_tab_audio")) {
+            RenderAudioAndSpatialSection(ui, engine, snap);
+            ui->endTabItem();
+        }
+        if (active && !cache.settings.empty()) {
+            if (ui->beginTabItem("Provider Settings##edmp_tab_cfg")) {
+                RenderProviderSettingsTab(ui, active, cache);
+                ui->endTabItem();
+            }
+        }
+        ui->endTabBar();
+    } else {
+        // Fail-open EdpeUiApi v1/v2 flat layout
+        RenderNowPlayingControls(ui, engine, active, cache, /*show_queue_and_lyrics=*/false);
+        RenderAudioAndSpatialSection(ui, engine, snap);
+    }
+}
+
+void RenderEdmpImGuiTab(EdmpEngine& engine, ProviderRegistry& registry) {
 #ifdef EDMP_HAS_IMGUI
     static const EdpeUiApi kDirectImGuiApi{
-        EDPE_UI_API_VERSION_V2,
+        EDPE_UI_API_VERSION_V3,
         [](const char* text) {
             if (text) ImGui::TextUnformatted(text);
         },
@@ -675,11 +1028,25 @@ void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {
         },
         [](bool disabled) { ImGui::BeginDisabled(disabled); },
         []() { ImGui::EndDisabled(); },
+        [](const char* label, char* buf, std::size_t bufSize) {
+            return (label && buf && bufSize > 0u) ? ImGui::InputText(label, buf, bufSize) : false;
+        },
+        [](const char* id) { return id ? ImGui::BeginTabBar(id) : false; },
+        []() { ImGui::EndTabBar(); },
+        [](const char* label) { return label ? ImGui::BeginTabItem(label) : false; },
+        []() { ImGui::EndTabItem(); },
+        [](const char* id, float w, float h, bool border) {
+            return id ? ImGui::BeginChild(id, ImVec2(w, h), border) : false;
+        },
+        []() { ImGui::EndChild(); },
+        nullptr,
+        nullptr,
+        nullptr,
     };
-    RenderEdmpUi(&kDirectImGuiApi, engine, control);
+    RenderEdmpUi(&kDirectImGuiApi, engine, registry);
 #else
     (void)engine;
-    (void)control;
+    (void)registry;
 #endif
 }
 

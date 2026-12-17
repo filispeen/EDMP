@@ -22,3 +22,4 @@ wwise_exports_current.txt
 
 providers/target/
 build-ytm/
+providers/Cargo.lock

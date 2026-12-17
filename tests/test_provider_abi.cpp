@@ -2,7 +2,7 @@
 #include "audio_source.h"
 #include "audio_source_plugin.h"
 #include "c_abi_provider_adapter.h"
-#include "edmp/ipc_protocol.h"
+#include "edmp/audio_ring_abi.h"
 #include "edmp/provider_abi.h"
 #include "media_provider.h"
 #include "provider_registry.h"

@@ -4,7 +4,7 @@
 #include "audio_source_plugin.h"
 #include "cockpit_spatial.h"
 #include "config.h"
-#include "ipc_audio_receiver.h"
+#include "audio_source.h"
 #include "wwise_api.h"
 #include "wwise_bank_builder.h"
 #include "hijack_manager.h"
@@ -262,7 +262,6 @@ public:
     [[nodiscard]] wwise::AkBankID LoadedBankId() const noexcept {
         return loaded_bank_id_atomic_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] const IpcAudioReceiver& AudioReceiver() const noexcept { return audio_receiver_; }
 
 private:
     wwise::AkGameObjectID TargetGameObjectLocked() const noexcept;
@@ -302,7 +301,6 @@ private:
     mutable std::mutex mutex_;
     WwiseApi api_{};
     Config cfg_{};
-    IpcAudioReceiver audio_receiver_{};
 
     bool initialized_ = false;
     bool plugin_registered_ = false;

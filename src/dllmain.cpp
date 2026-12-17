@@ -2,8 +2,6 @@
 #include "edmp_engine.h"
 #include "edpe_plugin_abi.h"
 #include "imgui_overlay.h"
-#include "ipc_control_server.h"
-#include "ipc_legacy_provider.h"
 #include "c_abi_provider_adapter.h"
 #include "edmp/provider_abi.h"
 #include "provider_registry.h"
@@ -50,7 +48,6 @@ std::thread g_worker_thread;
 
 WwiseApi g_wwise_api{};
 EdmpEngine g_engine{};
-IpcControlServer g_control_server{};
 ProviderRegistry g_provider_registry{};
 using HostLogFn = void (*)(const char*, const char*);
 std::atomic<HostLogFn> g_host_log_fn{nullptr};
@@ -279,13 +276,6 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             g_provider_registry.RegisterProvider(std::move(ytm));
         }
 #endif
-        if (cfg.ipc_enabled && g_provider_registry.ProviderCount() == 0u) {
-            auto legacy = std::make_unique<IpcLegacyProvider>(
-                g_control_server, [](float remote_vol) {
-                    g_engine.SyncRemoteVolume(remote_vol, EpochMs());
-                });
-            g_provider_registry.RegisterProvider(std::move(legacy));
-        }
         ProviderInitConfig pcfg{};
         pcfg.data_dir_utf8 = GetProvidersBaseDir().string();
 #ifdef _WIN32
@@ -326,12 +316,11 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         const std::uint64_t now_ms = EpochMs();
         g_engine.UpdateClockTick(now_ms);
         IMediaProvider* active_provider = g_provider_registry.ActiveProvider();
-        const bool ipc_connected = active_provider ? active_provider->IsConnected()
-                                                   : g_control_server.IsClientConnected();
+        const bool ipc_connected = active_provider ? active_provider->IsConnected() : false;
         const bool ipc_vol_ctrl = active_provider
                                       ? (active_provider->IsIpcVolumeControlled() &&
                                          active_provider->IsConnected())
-                                      : g_control_server.IsClientConnected();
+                                      : false;
         g_engine.SetIpcVolumeControlled(ipc_vol_ctrl);
         if (prev_ipc_connected && !ipc_connected) {
             g_engine.ResetRemoteVolumeSync();
@@ -345,10 +334,8 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 g_engine.BindListener(captured, /*force=*/false);
             }
         }
-        if (engine_ok && g_engine.PollDeferredRouting()) {
-            g_control_server.EnqueueCommand(
-                {ControlCommandType::StatusUpdate, 0, 0.0f,
-                 RoutingModeToString(g_engine.ActiveRoutingMode())});
+        if (engine_ok) {
+            (void)g_engine.PollDeferredRouting();
         }
         const std::uint64_t monotonic_ms = WwiseRecon::NowMonotonicMs();
         g_engine.SyncAutoEnvReverb(WwiseRecon::CapturedEnvAuxState(), monotonic_ms);
@@ -453,7 +440,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             (monotonic_ms - last_telemetry_log_ms) >= 2500u) {
             last_telemetry_log_ms = monotonic_ms;
             const TelemetrySnapshot snap =
-                g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
+                g_engine.GetTelemetrySnapshot(ipc_connected);
             const bool state_changed =
                 !has_logged_telemetry ||
                 snap.create_plugin_calls != prev_logged.create_plugin_calls ||
@@ -548,7 +535,6 @@ void StopRuntimeInternal(bool process_terminating) {
             g_worker_thread.detach();
         }
         g_provider_registry.ShutdownAll(/*process_terminating=*/true);
-        g_control_server.Stop(/*process_terminating=*/true);
         g_runtime_started.store(false, std::memory_order_release);
         return;
     }
@@ -568,7 +554,6 @@ void StopRuntimeInternal(bool process_terminating) {
         }
     }
     g_provider_registry.ShutdownAll(/*process_terminating=*/false);
-    g_control_server.Stop(/*process_terminating=*/false);
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
     g_host_log_fn.store(nullptr, std::memory_order_release);
@@ -612,11 +597,11 @@ EDMP_EXPORT bool EdpePlugin_Init(const EdpeHostApi* hostApi) {
 }
 
 EDMP_EXPORT void EdpePlugin_OnImGuiTab() {
-    edmp::RenderEdmpImGuiTab(edmp::g_engine, edmp::g_control_server);
+    edmp::RenderEdmpImGuiTab(edmp::g_engine, edmp::g_provider_registry);
 }
 
 EDMP_EXPORT void EdpePlugin_OnImGuiTabEx(const EdpeUiApi* ui) {
-    edmp::RenderEdmpUi(ui, edmp::g_engine, edmp::g_control_server);
+    edmp::RenderEdmpUi(ui, edmp::g_engine, edmp::g_provider_registry);
 }
 
 EDMP_EXPORT void EdpePlugin_Shutdown() {

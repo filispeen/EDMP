@@ -439,19 +439,6 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     shared.last_render_state.store(static_cast<std::uint32_t>(AudioRenderState::Idle),
                                    std::memory_order_relaxed);
 
-    if (cfg.ipc_enabled) {
-        if (audio_receiver_.Open(48000u, ipc::kDefaultCapacityFrames)) {
-            auto view = audio_receiver_.View();
-            shared.ring_header.store(view.Header(), std::memory_order_release);
-            shared.ring_samples.store(
-                reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(view.Header()) +
-                                         sizeof(ipc::AudioRingHeader)),
-                std::memory_order_release);
-            WwiseRecon::LogLine("EdmpEngine: opened Shared Memory Local\\EDMP_AudioRing_v1");
-        } else {
-            WwiseRecon::LogLine("EdmpEngine: Shared Memory unavailable; running without IPC ring");
-        }
-    }
 
     const wwise::AKRESULT reg_res = api_.RegisterPlugin(
         wwise::AkPluginTypeSource, wwise::EDMP_WWISE_COMPANY_ID, wwise::EDMP_WWISE_PLUGIN_ID,
@@ -464,7 +451,6 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
         WwiseRecon::LogLine(oss.str());
     }
     if (reg_res != wwise::AK_Success && reg_res != wwise::AK_DuplicateUniqueID) {
-        audio_receiver_.Close();
         shared.ring_header.store(nullptr, std::memory_order_release);
         shared.ring_samples.store(nullptr, std::memory_order_release);
         return false;
@@ -2459,7 +2445,6 @@ void EdmpEngine::Shutdown() {
            std::chrono::steady_clock::now() < drain_deadline) {
         std::this_thread::yield();
     }
-    audio_receiver_.Close();
 
     if (game_music_muted_ && api_.MuteBackgroundMusic) {
         api_.MuteBackgroundMusic(false);

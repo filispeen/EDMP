@@ -1,261 +1,232 @@
-#include "ipc_audio_receiver.h"
-#include "ipc_control_server.h"
-
+#include "audio_source.h"
+#include "config.h"
+#include "edmp/audio_ring_abi.h"
+#include "edmp_engine.h"
+#include "edpe_plugin_abi.h"
+#include "imgui_overlay.h"
+#include "provider_registry.h"
 #include "test_check.h"
-#include <atomic>
-#include <chrono>
-#include <cmath>
-#include <iostream>
-#include <limits>
-#include <string>
-#include <thread>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <Windows.h>
-#endif
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
 
 namespace {
 
-void TestValidNowPlayingAndStateChanged() {
-    edmp::IpcControlServer server;
-    int cb_calls = 0;
-    server.Start([&](const edmp::TrackMetadata& meta) {
-        ++cb_calls;
-        if (cb_calls == 1) {
-            EDMP_CHECK(meta.title == "Blue Danube");
-            EDMP_CHECK(meta.artist == "Johann Strauss II");
-            EDMP_CHECK(meta.album == "Frontier Classics");
-            EDMP_CHECK(meta.duration_ms == 594000u);
-            EDMP_CHECK(meta.position_ms == 12345u);
-            EDMP_CHECK(meta.state == edmp::PlaybackState::Playing);
-        } else if (cb_calls == 2) {
-            EDMP_CHECK(meta.title == "Blue Danube");  // preserved across state_changed
-            EDMP_CHECK(meta.state == edmp::PlaybackState::Paused);
-            EDMP_CHECK(meta.position_ms == 45000u);
-        }
-    });
+class MockUiProvider final : public edmp::IMediaProvider {
+public:
+    MockUiProvider(std::string id, std::string name, std::uint64_t caps)
+        : id_(std::move(id)), name_(std::move(name)), caps_(caps) {}
 
-    // Extra unknown fields (e.g. accidental private fields) must be ignored cleanly
-    const char* msg1 =
-        R"({"type":"now_playing","title":"Blue Danube","artist":"Johann Strauss II","album":"Frontier Classics","duration_ms":594000,"position_ms":12345,"state":"playing","volume":0.625,"ignored_secret":"never_stored"})";
-    EDMP_CHECK(server.HandleIncomingLine(msg1));
-    EDMP_CHECK(server.LatestMetadata().volume.has_value());
-    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 0.625f) < 1e-4f);
+    std::string_view ProviderId() const noexcept override { return id_; }
+    std::string_view DisplayName() const noexcept override { return name_; }
+    std::uint64_t Capabilities() const noexcept override { return caps_; }
+    bool IsConnected() const noexcept override { return true; }
 
-    // Omitting volume preserves the previously synchronized volume
-    const char* msg2 = R"({"type":"state_changed","state":"paused","position_ms":45000})";
-    EDMP_CHECK(server.HandleIncomingLine(msg2));
-    EDMP_CHECK(server.LatestMetadata().volume.has_value());
-    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 0.625f) < 1e-4f);
+    bool Initialize(const edmp::ProviderInitConfig&) override { return true; }
+    std::uint32_t AttachAudioRing(const EdmpSpscRingDesc&) override { return EDMP_PROVIDER_OK; }
+    std::uint32_t DetachAudioRing() override { return EDMP_PROVIDER_OK; }
+    void Shutdown(bool) noexcept override {}
 
-    // state_changed with explicit integer or out-of-range volume updates & clamps to [0, 1]
-    const char* msg3 = R"({"type":"state_changed","state":"playing","position_ms":46000,"volume":1})";
-    EDMP_CHECK(server.HandleIncomingLine(msg3));
-    EDMP_CHECK(server.LatestMetadata().volume.has_value());
-    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 1.0f) < 1e-4f);
-
-    const char* msg4 = R"({"type":"state_changed","state":"paused","position_ms":45000,"volume":2.5})";
-    EDMP_CHECK(server.HandleIncomingLine(msg4));
-    EDMP_CHECK(server.LatestMetadata().volume.has_value());
-    EDMP_CHECK(std::fabs(*server.LatestMetadata().volume - 1.0f) < 1e-4f);
-
-    const char* msg5 = R"({"type":"state_changed","state":"paused","position_ms":45000,"volume":0.35})";
-    EDMP_CHECK(server.HandleIncomingLine(msg5));
-
-    const auto latest = server.LatestMetadata();
-    EDMP_CHECK(latest.title == "Blue Danube");
-    EDMP_CHECK(latest.state == edmp::PlaybackState::Paused);
-    EDMP_CHECK(latest.position_ms == 45000u);
-    EDMP_CHECK(latest.volume.has_value());
-    EDMP_CHECK(std::fabs(*latest.volume - 0.35f) < 1e-4f);
-    server.Stop();
-}
-
-void TestMalformedAndOversizedRejection() {
-    // Malformed JSON
-    EDMP_CHECK(!edmp::ParseControlMessageLine("").has_value());
-    EDMP_CHECK(!edmp::ParseControlMessageLine("not json").has_value());
-    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","title":"unterminated)").has_value());
-    // Unknown message type
-    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"unknown_msg"})").has_value());
-    // Nested objects rejected
-    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","nested":{"a":1}})").has_value());
-    // Malformed negative / non-numeric primitives in unknown fields must be rejected
-    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":-abc})").has_value());
-    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":-})").has_value());
-    EDMP_CHECK(!edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":--5})").has_value());
-    // Valid negative number in unknown field is skipped cleanly
-    EDMP_CHECK(edmp::ParseControlMessageLine(R"({"type":"now_playing","extra":-42.5,"title":"OK"})").has_value());
-    // Negative volume is safely ignored as a negative primitive without corrupting metadata
-    const auto neg_vol = edmp::ParseControlMessageLine(R"({"type":"state_changed","state":"playing","volume":-0.5})");
-    EDMP_CHECK(neg_vol.has_value());
-    EDMP_CHECK(!neg_vol->metadata.volume.has_value());
-
-    // Oversized line (> 4096 bytes) rejected
-    std::string huge = R"({"type":"now_playing","title":")";
-    huge.append(edmp::ipc::kMaxControlLineBytes + 64u, 'A');
-    huge += R"("})";
-    EDMP_CHECK(!edmp::ParseControlMessageLine(huge).has_value());
-}
-
-void TestCommandSerializationAndQueueCap() {
-    edmp::ControlCommand c1{edmp::ControlCommandType::PlayPause, 0, 0.0f, {}};
-    EDMP_CHECK(edmp::SerializeControlCommand(c1) == "{\"cmd\":\"play_pause\"}\n");
-
-    edmp::ControlCommand c2{edmp::ControlCommandType::SeekMs, 90500u, 0.0f, {}};
-    EDMP_CHECK(edmp::SerializeControlCommand(c2) == "{\"cmd\":\"seek_ms\",\"value\":90500}\n");
-
-    edmp::ControlCommand c3{edmp::ControlCommandType::SetVolume, 0, 0.75f, {}};
-    EDMP_CHECK(edmp::SerializeControlCommand(c3) == "{\"cmd\":\"set_volume\",\"value\":0.750}\n");
-
-    // Non-finite volume values must never emit "nan" or "inf" into JSON
-    edmp::ControlCommand c_nan{edmp::ControlCommandType::SetVolume, 0,
-                               std::numeric_limits<float>::quiet_NaN(), {}};
-    EDMP_CHECK(edmp::SerializeControlCommand(c_nan) == "{\"cmd\":\"set_volume\",\"value\":0.000}\n");
-
-    edmp::ControlCommand c_inf{edmp::ControlCommandType::SetVolume, 0,
-                               std::numeric_limits<float>::infinity(), {}};
-    EDMP_CHECK(edmp::SerializeControlCommand(c_inf) == "{\"cmd\":\"set_volume\",\"value\":0.000}\n");
-
-    edmp::ControlCommand c_hi{edmp::ControlCommandType::SetVolume, 0, 2.5f, {}};
-    EDMP_CHECK(edmp::SerializeControlCommand(c_hi) == "{\"cmd\":\"set_volume\",\"value\":1.000}\n");
-
-    edmp::ControlCommand c4{edmp::ControlCommandType::StatusUpdate, 0, 0.0f, "cockpit"};
-    EDMP_CHECK(edmp::SerializeControlCommand(c4) == "{\"type\":\"edmp_status\",\"bus\":\"cockpit\"}\n");
-
-    edmp::IpcControlServer server;
-    for (int i = 0; i < 100; ++i) {
-        server.EnqueueCommand(c1);
+    bool SendCommand(const EdmpCommand& cmd) noexcept override {
+        last_cmd_type = cmd.type;
+        ++cmd_count;
+        return true;
     }
-    EDMP_CHECK(server.PendingOutgoingCount() <= 64u);
+
+    bool CopyPlaybackState(edmp::PlaybackStateSnapshot& out,
+                           std::uint64_t& in_out_gen) const override {
+        if (in_out_gen == 1u) return false;
+        out.is_playing = true;
+        out.position_ms = 30000u;
+        out.duration_ms = 180000u;
+        out.generation = 1u;
+        in_out_gen = 1u;
+        return true;
+    }
+
+    bool CopyMetadata(edmp::TrackMetadataSnapshot& out, std::uint64_t& in_out_gen) const override {
+        if (in_out_gen == 1u) return false;
+        out.title = "Blue Danube";
+        out.artist = "Johann Strauss II";
+        out.duration_ms = 180000u;
+        out.generation = 1u;
+        in_out_gen = 1u;
+        return true;
+    }
+
+    bool CopyAuthState(edmp::AuthStateSnapshot& out, std::uint64_t& in_out_gen) const override {
+        if (in_out_gen == 1u) return false;
+        out.status = edmp::AuthStatus::Authenticated;
+        in_out_gen = 1u;
+        return true;
+    }
+
+    bool CopyQueue(edmp::QueueSnapshot&, std::uint64_t&) const override { return false; }
+    bool CopySearchResults(edmp::CatalogListSnapshot&, std::uint64_t&) const override {
+        return false;
+    }
+    bool CopyBrowseResults(edmp::CatalogListSnapshot&, std::uint64_t&) const override {
+        return false;
+    }
+    bool CopyLyrics(edmp::LyricsSnapshot&, std::uint64_t&) const override { return false; }
+    bool CopyArtwork(edmp::ArtworkSnapshot&, std::uint64_t&) const override { return false; }
+    bool CopySettingsSchema(std::vector<edmp::ProviderSettingDesc>& out,
+                            std::uint64_t& in_out_gen) const override {
+        if (in_out_gen == 1u) return false;
+        out.clear();
+        edmp::ProviderSettingDesc s{};
+        s.type = edmp::SettingType::Bool;
+        s.key = "mock.norm";
+        s.label = "Normalize";
+        s.current_value_utf8 = "true";
+        out.push_back(s);
+        in_out_gen = 1u;
+        return true;
+    }
+
+    std::uint32_t last_cmd_type = 0u;
+    int cmd_count = 0;
+
+private:
+    std::string id_;
+    std::string name_;
+    std::uint64_t caps_;
+};
+
+struct V3UiRecorder {
+    std::vector<std::string> tabs;
+    std::vector<std::string> texts;
+    int input_calls = 0;
+    int button_calls = 0;
+};
+
+V3UiRecorder* g_rec = nullptr;
+
+void RecText(const char* s) {
+    if (g_rec && s) g_rec->texts.emplace_back(s);
+}
+void RecTextDisabled(const char* s) {
+    if (g_rec && s) g_rec->texts.emplace_back(s);
+}
+void RecSep() {}
+void RecSameLine() {}
+bool RecButton(const char*) {
+    if (g_rec) ++g_rec->button_calls;
+    return false;
+}
+bool RecCheckbox(const char*, bool*) { return false; }
+bool RecSliderFloat(const char*, float*, float, float, const char*) { return false; }
+bool RecCombo(const char*, int*, const char* const*, int) { return false; }
+void RecBeginDisabled(bool) {}
+void RecEndDisabled() {}
+bool RecInputText(const char*, char*, std::size_t) {
+    if (g_rec) ++g_rec->input_calls;
+    return false;
+}
+bool RecBeginTabBar(const char*) { return true; }
+void RecEndTabBar() {}
+bool RecBeginTabItem(const char* lbl) {
+    if (g_rec && lbl) g_rec->tabs.emplace_back(lbl);
+    return true;
+}
+void RecEndTabItem() {}
+bool RecBeginChild(const char*, float, float, bool) { return true; }
+void RecEndChild() {}
+
+void TestAudioRingAbiAndLegacyIniFailOpen() {
+    static_assert(sizeof(edmp::ipc::AudioRingHeader) == 192u, "AudioRingHeader size");
+    edmp::InProcessAudioSource src;
+    EDMP_CHECK(src.Open(48000u, 256u));
+    EDMP_CHECK(src.IsOpen());
+    EDMP_CHECK(src.View().IsValid());
+    src.SignalStreamReset();
+    EDMP_CHECK(src.View().Header()->stream_generation.load(std::memory_order_acquire) == 1u);
+
+    // Legacy [IPC] keys in edmp.ini must parse fail-open without crashing
+    const edmp::Config cfg = edmp::ParseConfigString(
+        "[General]\n"
+        "active_provider=ytm\n"
+        "[IPC]\n"
+        "enabled=true\n"
+        "pipe_name=legacy_ignored\n");
+    EDMP_CHECK(cfg.active_provider == "ytm");
 }
 
-void TestAudioReceiverValidationAndLifecycle() {
-    edmp::IpcAudioReceiver rx;
-    // Reject non-power-of-two, zero, and oversized capacity
-    EDMP_CHECK(!rx.Open(48000u, 0u));
-    EDMP_CHECK(!rx.Open(48000u, 3000u));
-    EDMP_CHECK(!rx.Open(48000u, 1u << 22));
-    EDMP_CHECK(!rx.IsOpen());
+void TestCapabilityDrivenV3UiTabs() {
+    edmp::EdmpEngine engine;
+    edmp::ProviderRegistry reg;
 
-    // Reject invalid sample rates
-    EDMP_CHECK(!rx.Open(0u, 1024u));
-    EDMP_CHECK(!rx.Open(1000u, 1024u));
-    EDMP_CHECK(!rx.Open(1000000u, 1024u));
-    EDMP_CHECK(!rx.IsOpen());
+    auto rich = std::make_unique<MockUiProvider>(
+        "ytm", "YouTube Music",
+        EDMP_CAP_SUPPORTS_SEARCH | EDMP_CAP_SUPPORTS_LIBRARY | EDMP_CAP_SUPPORTS_SEEK |
+            EDMP_CAP_SUPPORTS_LIKES);
+    auto minimal = std::make_unique<MockUiProvider>("minimal", "Minimal", 0u);
+    EDMP_CHECK(reg.RegisterProvider(std::move(rich)));
+    EDMP_CHECK(reg.RegisterProvider(std::move(minimal)));
+    EDMP_CHECK(reg.InitializeAllSync({}, "ytm"));
 
-#ifdef _WIN32
-    // Valid parameters succeed on Windows Named SHM
-    EDMP_CHECK(rx.Open(48000u, 1024u));
-    EDMP_CHECK(rx.IsOpen());
-    EDMP_CHECK(rx.View().IsValid());
-    EDMP_CHECK(rx.View().CapacityFrames() == 1024u);
-    EDMP_CHECK(rx.View().Header()->sample_rate == 48000u);
-    rx.Close();
-    EDMP_CHECK(!rx.IsOpen());
-#endif
-}
+    EdpeUiApi ui_v3{};
+    ui_v3.uiAbiVersion = EDPE_UI_API_VERSION_V3;
+    ui_v3.text = &RecText;
+    ui_v3.textDisabled = &RecTextDisabled;
+    ui_v3.separator = &RecSep;
+    ui_v3.sameLine = &RecSameLine;
+    ui_v3.button = &RecButton;
+    ui_v3.checkbox = &RecCheckbox;
+    ui_v3.sliderFloat = &RecSliderFloat;
+    ui_v3.combo = &RecCombo;
+    ui_v3.beginDisabled = &RecBeginDisabled;
+    ui_v3.endDisabled = &RecEndDisabled;
+    ui_v3.inputText = &RecInputText;
+    ui_v3.beginTabBar = &RecBeginTabBar;
+    ui_v3.endTabBar = &RecEndTabBar;
+    ui_v3.beginTabItem = &RecBeginTabItem;
+    ui_v3.endTabItem = &RecEndTabItem;
+    ui_v3.beginChild = &RecBeginChild;
+    ui_v3.endChild = &RecEndChild;
+    EDMP_CHECK(edmp::ValidateUiApi(&ui_v3));
 
-void TestControlServerConcurrentEnqueueAndStop() {
-    edmp::IpcControlServer server;
-    std::atomic<int> cb_count{0};
-    EDMP_CHECK(server.Start([&](const edmp::TrackMetadata&) {
-        cb_count.fetch_add(1, std::memory_order_relaxed);
-    }));
-
-    std::atomic<bool> stop_flag{false};
-    std::thread producer([&]() {
-        for (int i = 0; i < 200 && !stop_flag.load(std::memory_order_acquire); ++i) {
-            server.EnqueueCommand({edmp::ControlCommandType::PlayPause, 0, 0.0f, {}});
-            std::this_thread::yield();
-        }
-    });
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    server.Stop(false);
-    stop_flag.store(true, std::memory_order_release);
-    producer.join();
-
-    // After Stop(), callback must be cleared so late lines do not invoke dangling closures
-    const int before = cb_count.load(std::memory_order_acquire);
-    EDMP_CHECK(server.HandleIncomingLine(R"({"type":"state_changed","state":"paused","position_ms":100})"));
-    EDMP_CHECK(cb_count.load(std::memory_order_acquire) == before);
-
-    // Calling Stop(true) when already stopped must be a safe no-op
-    server.Stop(true);
-}
-
-void TestNamedPipeLowLatencyRoundtrip() {
-#ifdef _WIN32
-    edmp::IpcControlServer server;
-    std::atomic<bool> got_metadata{false};
-    EDMP_CHECK(server.Start([&](const edmp::TrackMetadata& meta) {
-        if (meta.title == "Instant") {
-            got_metadata.store(true, std::memory_order_release);
-        }
-    }));
-
-    HANDLE client = INVALID_HANDLE_VALUE;
-    for (int i = 0; i < 40; ++i) {
-        ::WaitNamedPipeW(edmp::ipc::kControlPipeNameW, 25);
-        client = ::CreateFileW(edmp::ipc::kControlPipeNameW, GENERIC_READ | GENERIC_WRITE, 0,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
-        if (client != INVALID_HANDLE_VALUE) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    V3UiRecorder rec1{};
+    g_rec = &rec1;
+    edmp::RenderEdmpUi(&ui_v3, engine, reg);
+    bool has_search = false;
+    bool has_library = false;
+    bool has_settings = false;
+    for (const auto& t : rec1.tabs) {
+        if (t.find("Search") != std::string::npos) has_search = true;
+        if (t.find("Library") != std::string::npos) has_library = true;
+        if (t.find("Provider Settings") != std::string::npos) has_settings = true;
     }
-    EDMP_CHECK(client != INVALID_HANDLE_VALUE);
+    EDMP_CHECK(has_search);
+    EDMP_CHECK(has_library);
+    EDMP_CHECK(has_settings);
+    EDMP_CHECK(rec1.input_calls >= 1);
 
-    for (int i = 0; i < 40 && !server.IsClientConnected(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Switch to minimal provider (no Search / no Library capabilities) -> tabs must be hidden
+    EDMP_CHECK(reg.SwitchProviderSync("minimal"));
+    V3UiRecorder rec2{};
+    g_rec = &rec2;
+    edmp::RenderEdmpUi(&ui_v3, engine, reg);
+    bool min_has_search = false;
+    bool min_has_library = false;
+    for (const auto& t : rec2.tabs) {
+        if (t.find("Search") != std::string::npos) min_has_search = true;
+        if (t.find("Library") != std::string::npos) min_has_library = true;
     }
-    EDMP_CHECK(server.IsClientConnected());
+    EDMP_CHECK(!min_has_search);
+    EDMP_CHECK(!min_has_library);
 
-    // Measure outgoing command wakeup latency while ServerLoop is idle on read
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const auto t0 = std::chrono::steady_clock::now();
-    server.EnqueueCommand({edmp::ControlCommandType::PlayPause, 0, 0.0f, {}});
-
-    char buf[128]{};
-    DWORD bytes_read = 0;
-    EDMP_CHECK(::ReadFile(client, buf, sizeof(buf) - 1, &bytes_read, nullptr));
-    const auto elapsed_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
-            .count();
-    EDMP_CHECK(std::string(buf, bytes_read) == "{\"cmd\":\"play_pause\"}\n");
-    EDMP_CHECK(elapsed_ms < 250);
-
-    // Verify full-duplex incoming metadata while server waits on overlapped read
-    const char* incoming =
-        "{\"type\":\"now_playing\",\"title\":\"Instant\",\"artist\":\"Test\",\"album\":\"\","
-        "\"duration_ms\":1000,\"position_ms\":50,\"state\":\"playing\"}\n";
-    DWORD bytes_written = 0;
-    EDMP_CHECK(::WriteFile(client, incoming, static_cast<DWORD>(std::strlen(incoming)),
-                           &bytes_written, nullptr));
-    for (int i = 0; i < 40 && !got_metadata.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
-    EDMP_CHECK(got_metadata.load(std::memory_order_acquire));
-    EDMP_CHECK(server.LatestMetadata().title == "Instant");
-
-    ::CloseHandle(client);
-    server.Stop();
-#endif
+    g_rec = nullptr;
+    reg.ShutdownAll(false);
 }
 
 }  // namespace
 
 int main() {
-    TestValidNowPlayingAndStateChanged();
-    TestMalformedAndOversizedRejection();
-    TestCommandSerializationAndQueueCap();
-    TestAudioReceiverValidationAndLifecycle();
-    TestControlServerConcurrentEnqueueAndStop();
-    TestNamedPipeLowLatencyRoundtrip();
-    std::cout << "[PASS] Stage 4 EDMP tests (JSON-lines control parser, oversized/malformed rejection, queue cap, SHM bounds, concurrent stop, Named Pipe roundtrip)\n";
+    TestAudioRingAbiAndLegacyIniFailOpen();
+    TestCapabilityDrivenV3UiTabs();
+    std::cout << "[PASS] Stage 4 (Phase 5.3): AudioRing ABI, Legacy INI Fail-Open & Capability-Driven UI v3\n";
     return 0;
 }
