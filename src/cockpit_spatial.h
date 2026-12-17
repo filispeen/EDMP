@@ -93,6 +93,10 @@ enum class CockpitAnchorKind : std::uint8_t {
 struct CockpitFrameAnchorState {
     wwise::AkGameObjectID locked_anchor_go = wwise::AK_INVALID_GAME_OBJECT;
     float anchor_front_sign = 1.0f;
+    // Calibrated horizontal yaw rotation (cos/sin around listener up) from locked
+    // emitter's signed forward axis to the pilot's straight-ahead axis at lock time.
+    float anchor_yaw_cos = 1.0f;
+    float anchor_yaw_sin = 0.0f;
     bool valid = false;
     CockpitAnchorKind kind = CockpitAnchorKind::None;
     wwise::AkTransform basis{};
@@ -141,6 +145,10 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
 // Transforms a cockpit-local speaker specification into a world-space Wwise AkTransform.
 [[nodiscard]] wwise::AkTransform ComputeSpeakerWorldTransform(
     const wwise::AkTransform& anchor_basis, const CockpitSpeakerSpec& spec) noexcept;
+
+// Per-mode loudness compensation trim applied to the Cockpit bus so 2D Stereo, L/R,
+// 5.1, 7.1, and 9.1 produce matched perceived loudness at the same volume setting.
+[[nodiscard]] float CockpitSpatialLoudnessTrim(CockpitSpatialMode mode) noexcept;
 
 // Builds a cockpit-appropriate AttenuationParams (flat 0 dB within cockpit radius, smooth rolloff).
 [[nodiscard]] AttenuationParams BuildCockpitAttenuationParams() noexcept;

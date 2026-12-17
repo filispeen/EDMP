@@ -475,10 +475,18 @@ std::size_t FillCockpitSpatialLayout(
 void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
                               const wwise::AkTransform& listener,
                               const std::vector<ShipFrameCandidate>& candidates) noexcept {
+    constexpr float kMinAnchorAlignDot = 0.96f;  // ~16.2 deg max deviation from pilot forward
+    constexpr float kAlignTieEpsilon = 0.005f;
+
     const wwise::AkVector lis_front =
         NormalizeOrFallback(listener.orientationFront, {0.0f, 0.0f, 1.0f});
     const wwise::AkVector lis_top =
         NormalizeOrFallback(listener.orientationTop, {0.0f, 1.0f, 0.0f});
+
+    auto project_horiz = [](const wwise::AkVector& v, const wwise::AkVector& up) noexcept {
+        const float d = Dot(v, up);
+        return NormalizeOrFallback({v.X - up.X * d, v.Y - up.Y * d, v.Z - up.Z * d}, v);
+    };
 
     const ShipFrameCandidate* chosen = nullptr;
 
@@ -498,10 +506,11 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
         }
     }
 
-    // 2. Otherwise pick the closest valid candidate, preferring one aligned with the ship axis.
+    // 2. Otherwise pick the best forward-aligned valid candidate (never fall back to skewed
+    //    side-panel emitters, which would rotate L/R off-center and cause ear bias).
     if (chosen == nullptr) {
         const ShipFrameCandidate* best_aligned = nullptr;
-        const ShipFrameCandidate* best_any = nullptr;
+        float best_align_dot = -1.0f;
         for (const auto& c : candidates) {
             if (c.game_obj == wwise::AK_INVALID_GAME_OBJECT ||
                 wwise::IsEdmpOwnGameObject(c.game_obj)) {
@@ -517,24 +526,42 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
                 Dot(c.orientation_front, c.orientation_front) < 1e-8f) {
                 continue;
             }
-            if (best_any == nullptr || c.dist_to_listener < best_any->dist_to_listener) {
-                best_any = &c;
-            }
             const wwise::AkVector c_front =
                 NormalizeOrFallback(c.orientation_front, {0.0f, 0.0f, 1.0f});
-            if (std::fabs(Dot(c_front, lis_front)) >= 0.70f) {
-                if (best_aligned == nullptr ||
-                    c.dist_to_listener < best_aligned->dist_to_listener) {
+            const float abs_dot = std::fabs(Dot(c_front, lis_front));
+            if (abs_dot >= kMinAnchorAlignDot) {
+                const bool better_align =
+                    (best_aligned == nullptr) || (abs_dot > best_align_dot + kAlignTieEpsilon);
+                const bool tied_and_closer =
+                    (best_aligned != nullptr) &&
+                    (std::fabs(abs_dot - best_align_dot) <= kAlignTieEpsilon) &&
+                    (c.dist_to_listener < best_aligned->dist_to_listener);
+                if (better_align || tied_and_closer) {
                     best_aligned = &c;
+                    best_align_dot = abs_dot;
                 }
             }
         }
-        chosen = (best_aligned != nullptr) ? best_aligned : best_any;
+        chosen = best_aligned;
         if (chosen != nullptr) {
             state.locked_anchor_go = chosen->game_obj;
             const wwise::AkVector c_front =
                 NormalizeOrFallback(chosen->orientation_front, {0.0f, 0.0f, 1.0f});
             state.anchor_front_sign = (Dot(c_front, lis_front) >= 0.0f) ? 1.0f : -1.0f;
+            const wwise::AkVector signed_init{
+                c_front.X * state.anchor_front_sign,
+                c_front.Y * state.anchor_front_sign,
+                c_front.Z * state.anchor_front_sign,
+            };
+            const wwise::AkVector s_h = project_horiz(signed_init, lis_top);
+            const wwise::AkVector l_h = project_horiz(lis_front, lis_top);
+            const wwise::AkVector s_right =
+                NormalizeOrFallback(Cross(lis_top, s_h), {1.0f, 0.0f, 0.0f});
+            const float cos_off = std::clamp(Dot(s_h, l_h), -1.0f, 1.0f);
+            const float sin_off = std::clamp(Dot(s_right, l_h), -1.0f, 1.0f);
+            const float norm = std::hypot(cos_off, sin_off);
+            state.anchor_yaw_cos = (norm > 1e-6f) ? (cos_off / norm) : 1.0f;
+            state.anchor_yaw_sin = (norm > 1e-6f) ? (sin_off / norm) : 0.0f;
         }
     }
 
@@ -547,11 +574,21 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
             chosen->orientation_front.Y * state.anchor_front_sign,
             chosen->orientation_front.Z * state.anchor_front_sign,
         };
-        BuildOrthonormalBasis(signed_front, lis_top, right, top, front);
+        const wwise::AkVector s_h = project_horiz(signed_front, lis_top);
+        const wwise::AkVector s_right =
+            NormalizeOrFallback(Cross(lis_top, s_h), {1.0f, 0.0f, 0.0f});
+        const wwise::AkVector calibrated_front{
+            s_h.X * state.anchor_yaw_cos + s_right.X * state.anchor_yaw_sin,
+            s_h.Y * state.anchor_yaw_cos + s_right.Y * state.anchor_yaw_sin,
+            s_h.Z * state.anchor_yaw_cos + s_right.Z * state.anchor_yaw_sin,
+        };
+        BuildOrthonormalBasis(calibrated_front, lis_top, right, top, front);
         state.kind = CockpitAnchorKind::ShipFrame;
     } else {
         state.locked_anchor_go = wwise::AK_INVALID_GAME_OBJECT;
         state.anchor_front_sign = 1.0f;
+        state.anchor_yaw_cos = 1.0f;
+        state.anchor_yaw_sin = 0.0f;
         BuildOrthonormalBasis(lis_front, lis_top, right, top, front);
         state.kind = CockpitAnchorKind::ListenerFallback;
     }
@@ -590,6 +627,21 @@ wwise::AkTransform ComputeSpeakerWorldTransform(const wwise::AkTransform& anchor
         NormalizeOrFallback(world_dir, {-front.X, -front.Y, -front.Z});
     out.orientationTop = top;
     return out;
+}
+
+float CockpitSpatialLoudnessTrim(CockpitSpatialMode mode) noexcept {
+    switch (mode) {
+        case CockpitSpatialMode::VirtualSurround6:
+            return 0.80f;  // ~-1.9 dB (compensates coherent FL+FR+C+LFE summation)
+        case CockpitSpatialMode::VirtualSurround71:
+            return 0.70f;  // ~-3.1 dB (compensates additional SL/SR contribution)
+        case CockpitSpatialMode::VirtualSurround91:
+            return 0.60f;  // ~-4.4 dB (compensates additional FWL/FWR contribution)
+        case CockpitSpatialMode::CockpitStereoLR:
+        case CockpitSpatialMode::Off:
+        default:
+            return 1.0f;
+    }
 }
 
 AttenuationParams BuildCockpitAttenuationParams() noexcept {

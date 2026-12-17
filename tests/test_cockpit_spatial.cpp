@@ -721,6 +721,132 @@ void TestEngineVirtualSurround71AndLiveSwitchTo91() {
     EDMP_CHECK(g_mock.registered_gos.empty());
 }
 
+void TestShipFrameAnchorRejectsSkewedAndCalibratesOffset() {
+    edmp::wwise::AkTransform listener{};
+    listener.position = {0.0f, 0.0f, 0.0f};
+    listener.orientationFront = {0.0f, 0.0f, 1.0f};
+    listener.orientationTop = {0.0f, 1.0f, 0.0f};
+
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+
+    // 1. A nearby emitter skewed 35 deg left must be rejected -> ListenerFallback (exact L/R symmetry)
+    edmp::ShipFrameCandidate skewed_left{};
+    skewed_left.game_obj = 0x1111ULL;
+    skewed_left.dist_to_listener = 0.4f;
+    skewed_left.emitter_yaw_span_deg = 0.0f;
+    skewed_left.orientation_front = {-std::sin(35.0f * kDegToRad), 0.0f,
+                                     std::cos(35.0f * kDegToRad)};
+
+    edmp::CockpitFrameAnchorState state{};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {skewed_left});
+    EDMP_CHECK(state.valid);
+    EDMP_CHECK(state.kind == edmp::CockpitAnchorKind::ListenerFallback);
+    const auto lr = edmp::GetCockpitStereoLrLayout(edmp::ShipClass::Medium);
+    const auto l_fb = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
+    const auto r_fb = edmp::ComputeSpeakerWorldTransform(state.basis, lr[1]);
+    EDMP_CHECK(Approx(l_fb.position.X, -1.05f));
+    EDMP_CHECK(Approx(r_fb.position.X, 1.05f));
+    EDMP_CHECK(Approx(l_fb.position.Z, r_fb.position.Z));
+
+    // 2. Closer 35-deg skewed emitter vs farther 0-deg aligned emitter -> picks aligned emitter
+    edmp::ShipFrameCandidate aligned_far{};
+    aligned_far.game_obj = 0x2222ULL;
+    aligned_far.dist_to_listener = 2.0f;
+    aligned_far.emitter_yaw_span_deg = 0.0f;
+    aligned_far.orientation_front = {0.0f, 0.0f, 1.0f};
+
+    state = edmp::CockpitFrameAnchorState{};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {skewed_left, aligned_far});
+    EDMP_CHECK(state.kind == edmp::CockpitAnchorKind::ShipFrame);
+    EDMP_CHECK(state.locked_anchor_go == aligned_far.game_obj);
+
+    // 3. Slightly offset emitter (10 deg left, |Dot|=0.985 >= 0.96) is calibrated to 0 deg at lock
+    edmp::ShipFrameCandidate slight_left{};
+    slight_left.game_obj = 0x3333ULL;
+    slight_left.dist_to_listener = 1.0f;
+    slight_left.emitter_yaw_span_deg = 0.0f;
+    slight_left.orientation_front = {-std::sin(10.0f * kDegToRad), 0.0f,
+                                     std::cos(10.0f * kDegToRad)};
+
+    state = edmp::CockpitFrameAnchorState{};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {slight_left});
+    EDMP_CHECK(state.kind == edmp::CockpitAnchorKind::ShipFrame);
+    EDMP_CHECK(state.locked_anchor_go == slight_left.game_obj);
+    const auto l_cal = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
+    const auto r_cal = edmp::ComputeSpeakerWorldTransform(state.basis, lr[1]);
+    EDMP_CHECK(Approx(l_cal.position.X, -1.05f, 2e-3f));
+    EDMP_CHECK(Approx(r_cal.position.X, 1.05f, 2e-3f));
+    EDMP_CHECK(Approx(l_cal.position.Z, 1.15f, 2e-3f));
+    EDMP_CHECK(Approx(r_cal.position.Z, 1.15f, 2e-3f));
+
+    // Head turn 90 deg keeps calibrated speakers locked to ship frame
+    listener.orientationFront = {1.0f, 0.0f, 0.0f};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {slight_left});
+    const auto l_head90 = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
+    EDMP_CHECK(Approx(l_head90.position.X, l_cal.position.X, 2e-3f));
+    EDMP_CHECK(Approx(l_head90.position.Z, l_cal.position.Z, 2e-3f));
+
+    // Ship turns +90 deg right -> calibrated forward rotates +90 deg to (+1, 0, 0)
+    slight_left.orientation_front = {std::cos(10.0f * kDegToRad), 0.0f,
+                                     std::sin(10.0f * kDegToRad)};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {slight_left});
+    EDMP_CHECK(Approx(state.basis.orientationFront.X, 1.0f, 2e-3f));
+    EDMP_CHECK(Approx(state.basis.orientationFront.Z, 0.0f, 2e-3f));
+}
+
+void TestSpatialLoudnessNormalizationAcrossModes() {
+    EDMP_CHECK(Approx(edmp::CockpitSpatialLoudnessTrim(edmp::CockpitSpatialMode::Off), 1.0f));
+    EDMP_CHECK(
+        Approx(edmp::CockpitSpatialLoudnessTrim(edmp::CockpitSpatialMode::CockpitStereoLR), 1.0f));
+    EDMP_CHECK(
+        Approx(edmp::CockpitSpatialLoudnessTrim(edmp::CockpitSpatialMode::VirtualSurround6), 0.80f));
+    EDMP_CHECK(Approx(edmp::CockpitSpatialLoudnessTrim(edmp::CockpitSpatialMode::VirtualSurround71),
+                      0.70f));
+    EDMP_CHECK(Approx(edmp::CockpitSpatialLoudnessTrim(edmp::CockpitSpatialMode::VirtualSurround91),
+                      0.60f));
+
+    g_mock.Reset();
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::Off);
+    cfg.auto_context_transitions = false;
+    const std::size_t cockpit_slot = edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit);
+    cfg.bus_volume[cockpit_slot] = 1.0f;
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    const float g_off =
+        edmp::GetGlobalAudioState().bus_target_gain[cockpit_slot].load(std::memory_order_acquire);
+    EDMP_CHECK(Approx(g_off, 1.0f, 1e-4f));
+
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::CockpitStereoLR));
+    const float g_lr =
+        edmp::GetGlobalAudioState().bus_target_gain[cockpit_slot].load(std::memory_order_acquire);
+    EDMP_CHECK(Approx(g_lr, 1.0f, 1e-4f));
+
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::VirtualSurround6));
+    const float g_51 =
+        edmp::GetGlobalAudioState().bus_target_gain[cockpit_slot].load(std::memory_order_acquire);
+    EDMP_CHECK(Approx(g_51, 0.80f, 1e-4f));
+
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::VirtualSurround71));
+    const float g_71 =
+        edmp::GetGlobalAudioState().bus_target_gain[cockpit_slot].load(std::memory_order_acquire);
+    EDMP_CHECK(Approx(g_71, 0.70f, 1e-4f));
+
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::VirtualSurround91));
+    const float g_91 =
+        edmp::GetGlobalAudioState().bus_target_gain[cockpit_slot].load(std::memory_order_acquire);
+    EDMP_CHECK(Approx(g_91, 0.60f, 1e-4f));
+    EDMP_CHECK(g_91 < g_71 && g_71 < g_51 && g_51 < g_lr);
+
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::Off));
+    const float g_restored =
+        edmp::GetGlobalAudioState().bus_target_gain[cockpit_slot].load(std::memory_order_acquire);
+    EDMP_CHECK(Approx(g_restored, 1.0f, 1e-4f));
+
+    engine.Shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -736,6 +862,8 @@ int main() {
     TestEngineFailAll3DBanksFallsBackToSingle2DCockpit();
     TestVirtualSurround71And91ConfigAndLayouts();
     TestEngineVirtualSurround71AndLiveSwitchTo91();
+    TestShipFrameAnchorRejectsSkewedAndCalibratesOffset();
+    TestSpatialLoudnessNormalizationAcrossModes();
     std::cout << "[PASS] stage11_cockpit_spatial\n";
     return 0;
 }

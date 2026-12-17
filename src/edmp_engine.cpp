@@ -297,6 +297,11 @@ void EdmpEngine::UpdateBusGainsLocked() noexcept {
         }
     }
 
+    constexpr std::size_t kCockpitSlot = RoutingModeIndex(RoutingMode::Cockpit);
+    if (spatial_voice_count_ > 0u && active_spatial_mode_ != CockpitSpatialMode::Off) {
+        targets[kCockpitSlot] *= CockpitSpatialLoudnessTrim(active_spatial_mode_);
+    }
+
     UpdateGameMusicMuteLocked(eff_ctx);
 
     auto& shared = GetGlobalAudioState();
@@ -1102,9 +1107,13 @@ void EdmpEngine::StopSpatialCockpitVoicesLocked() {
     }
     spatial_voice_count_ = 0u;
     active_spatial_mode_ = CockpitSpatialMode::Off;
+    cockpit_anchor_ = CockpitFrameAnchorState{};
     active_cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(CockpitSpatialMode::Off),
                                               std::memory_order_release);
     spatial_voice_count_atomic_.store(0u, std::memory_order_release);
+    cockpit_anchor_kind_atomic_.store(static_cast<std::uint8_t>(CockpitAnchorKind::None),
+                                      std::memory_order_release);
+    cockpit_anchor_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
 }
 
 bool EdmpEngine::StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode) {
@@ -1250,6 +1259,7 @@ bool EdmpEngine::StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode) {
                                               std::memory_order_release);
     spatial_voice_count_atomic_.store(static_cast<std::uint32_t>(spatial_voice_count_),
                                       std::memory_order_release);
+    UpdateBusGainsLocked();
 
     std::ostringstream oss;
     oss << "EdmpEngine: started cockpit spatial mode=" << CockpitSpatialModeToString(mode)
