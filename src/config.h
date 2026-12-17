@@ -46,6 +46,14 @@ enum class ShipClassSetting : std::uint8_t {
     Wide = 3,
 };
 
+enum class UiTheme : std::uint8_t {
+    YtmDark = 0,     // Default YouTube Music dark theme (#0F0F0F + #FF0033 accent)
+    EliteAmber = 1,  // Elite Dangerous HUD amber (#FF7100 accent)
+    Midnight = 2,    // Deep slate blue (#38BDF8 accent)
+};
+
+inline constexpr std::uint32_t kDefaultOverlayHotkey = 0x75u;  // VK_F6
+
 struct Config {
     // [General]
     bool recon_enabled = false;
@@ -56,6 +64,10 @@ struct Config {
     bool debug_test_tone = false;
     float volume = 0.85f;
     std::string active_provider = "ytm";
+
+    // [Overlay]
+    std::uint32_t overlay_hotkey = kDefaultOverlayHotkey;
+    UiTheme ui_theme = UiTheme::YtmDark;
 
     // [Routing]
     RoutingMode routing_mode = RoutingMode::Music;
@@ -122,13 +134,22 @@ struct Config {
 [[nodiscard]] const char* ShipClassSettingToString(ShipClassSetting setting) noexcept;
 [[nodiscard]] const char* ShipClassToString(ShipClass ship_class) noexcept;
 
+[[nodiscard]] UiTheme ParseUiTheme(std::string_view value) noexcept;
+[[nodiscard]] const char* UiThemeToString(UiTheme theme) noexcept;
+[[nodiscard]] const char* UiThemeDisplayName(UiTheme theme) noexcept;
+
+[[nodiscard]] bool IsValidOverlayHotkey(std::uint32_t vk) noexcept;
+[[nodiscard]] std::uint32_t SanitizeOverlayHotkey(std::uint32_t vk) noexcept;
+[[nodiscard]] std::uint32_t ParseOverlayHotkey(std::string_view value) noexcept;
+[[nodiscard]] std::string OverlayHotkeyToString(std::uint32_t vk);
+
 // Parses edmp.ini text into Config (missing/malformed keys keep defaults).
 [[nodiscard]] Config ParseConfigString(std::string_view ini_text);
 
 // Loads edmp.ini from disk if present, then applies EDMP_RECON environment override.
 [[nodiscard]] Config LoadConfig(const std::filesystem::path& ini_path);
 
-// Serializes Config into clean [General]/[Routing]/[BusMixer]/[IPC] edmp.ini text.
+// Serializes Config into clean [General]/[Overlay]/[Routing]/[BusMixer]/[IPC] edmp.ini text.
 [[nodiscard]] std::string SerializeConfig(const Config& cfg);
 
 // Atomically writes serialized Config to disk via a temporary sibling file.

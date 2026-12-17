@@ -1,6 +1,6 @@
 #include "audio_source_plugin.h"
+#include "config.h"
 #include "edmp_engine.h"
-#include "edpe_plugin_abi.h"
 #include "imgui_overlay.h"
 
 #include "test_check.h"
@@ -26,193 +26,86 @@ extern "C" DWORD WINAPI EdmpProxy_GetFileVersionInfoSizeW(LPCWSTR lptstrFilename
                                                           LPDWORD lpdwHandle);
 #endif
 
-extern "C" {
-bool EdpePlugin_GetInfo(EdpePluginInfo* outInfo);
-bool EdpePlugin_Init(const EdpeHostApi* hostApi);
-void EdpePlugin_OnImGuiTabEx(const EdpeUiApi* ui);
-void EdpePlugin_Shutdown();
-}
+namespace edmp {
+void StartStandaloneRuntime();
+void StopStandaloneRuntime(bool process_terminating);
+}  // namespace edmp
 
 namespace {
 
-struct MockUiLog {
-    std::vector<std::string> lines;
-    std::vector<std::string> disabled_lines;
-    bool toggle_tone_on_render = false;
-    bool click_restart_on_render = false;
-    const char* toggle_checkbox_substr = nullptr;
-    const char* click_button_substr = nullptr;
-    std::vector<std::string> combo_items;
-    int button_count = 0;
-    int checkbox_count = 0;
-    int slider_count = 0;
-    int reverb_slider_count = 0;
-    int begin_disabled_calls = 0;
-    int end_disabled_calls = 0;
-};
+void TestOverlayConfigDefaultsHotkeyAndTheme() {
+    // Default config values
+    const edmp::Config def{};
+    EDMP_CHECK(def.overlay_hotkey == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(def.overlay_hotkey == 0x75u);  // VK_F6
+    EDMP_CHECK(def.ui_theme == edmp::UiTheme::YtmDark);
+    EDMP_CHECK(edmp::OverlayHotkeyToString(def.overlay_hotkey) == "F6");
+    EDMP_CHECK(std::string_view(edmp::UiThemeToString(def.ui_theme)) == "ytm_dark");
 
-MockUiLog* g_mock_ui = nullptr;
+    // Valid hotkey names, hex, and decimal codes
+    EDMP_CHECK(edmp::ParseOverlayHotkey("F6") == 0x75u);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("f7") == 0x76u);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("F12") == 0x7Bu);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("INSERT") == 0x2Du);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("HOME") == 0x24u);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("0x77") == 0x77u);  // VK_F8
+    EDMP_CHECK(edmp::ParseOverlayHotkey("117") == 0x75u);   // VK_F6
 
-void MockText(const char* text) {
-    if (g_mock_ui && text) {
-        g_mock_ui->lines.emplace_back(text);
-    }
-}
+    // Invalid / reserved VK codes must fall back to VK_F6 (0x75)
+    EDMP_CHECK(edmp::ParseOverlayHotkey("") == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("0") == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("0x01") == edmp::kDefaultOverlayHotkey);   // VK_LBUTTON
+    EDMP_CHECK(edmp::ParseOverlayHotkey("0x1B") == edmp::kDefaultOverlayHotkey);   // VK_ESCAPE
+    EDMP_CHECK(edmp::ParseOverlayHotkey("0x20") == edmp::kDefaultOverlayHotkey);   // VK_SPACE
+    EDMP_CHECK(edmp::ParseOverlayHotkey("0xFFFF") == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("F0") == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("F99") == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::ParseOverlayHotkey("not_a_key") == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::SanitizeOverlayHotkey(0x1Bu) == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(edmp::SanitizeOverlayHotkey(0x00u) == edmp::kDefaultOverlayHotkey);
 
-void MockTextDisabled(const char* text) {
-    if (g_mock_ui && text) {
-        g_mock_ui->lines.emplace_back(text);
-        g_mock_ui->disabled_lines.emplace_back(text);
-    }
-}
+    // Theme parsing + fallback
+    EDMP_CHECK(edmp::ParseUiTheme("ytm_dark") == edmp::UiTheme::YtmDark);
+    EDMP_CHECK(edmp::ParseUiTheme("elite_amber") == edmp::UiTheme::EliteAmber);
+    EDMP_CHECK(edmp::ParseUiTheme("midnight") == edmp::UiTheme::Midnight);
+    EDMP_CHECK(edmp::ParseUiTheme("unknown_theme") == edmp::UiTheme::YtmDark);
 
-void MockSep() {}
-void MockSameLine() {}
+    // INI parse + serialize roundtrip for [Overlay]
+    const edmp::Config parsed = edmp::ParseConfigString(
+        "[Overlay]\n"
+        "hotkey = F7\n"
+        "theme = elite_amber\n");
+    EDMP_CHECK(parsed.overlay_hotkey == 0x76u);
+    EDMP_CHECK(parsed.ui_theme == edmp::UiTheme::EliteAmber);
 
-bool MockButton(const char* label) {
-    if (g_mock_ui) {
-        ++g_mock_ui->button_count;
-        if (g_mock_ui->click_restart_on_render && label &&
-            std::strstr(label, "Restart Voice") != nullptr) {
-            return true;
-        }
-        if (g_mock_ui->click_button_substr && label &&
-            std::strstr(label, g_mock_ui->click_button_substr) != nullptr) {
-            return true;
-        }
-    }
-    return false;
-}
+    const std::string serialized = edmp::SerializeConfig(parsed);
+    EDMP_CHECK(serialized.find("[Overlay]") != std::string::npos);
+    EDMP_CHECK(serialized.find("hotkey = F7") != std::string::npos);
+    EDMP_CHECK(serialized.find("theme = elite_amber") != std::string::npos);
 
-bool MockCheckbox(const char* label, bool* value) {
-    if (g_mock_ui) {
-        ++g_mock_ui->checkbox_count;
-        if (g_mock_ui->toggle_tone_on_render && label && value &&
-            std::strstr(label, "440 Hz Debug Tone") != nullptr) {
-            *value = !(*value);
-            return true;
-        }
-        if (g_mock_ui->toggle_checkbox_substr && label && value &&
-            std::strstr(label, g_mock_ui->toggle_checkbox_substr) != nullptr) {
-            *value = !(*value);
-            return true;
-        }
-    }
-    return false;
-}
+    const edmp::Config reparsed = edmp::ParseConfigString(serialized);
+    EDMP_CHECK(reparsed.overlay_hotkey == 0x76u);
+    EDMP_CHECK(reparsed.ui_theme == edmp::UiTheme::EliteAmber);
 
-bool MockSliderFloat(const char* label, float*, float, float, const char*) {
-    if (g_mock_ui) {
-        ++g_mock_ui->slider_count;
-        if (label && std::strstr(label, "Reverberation##edmp_bus_rev_") != nullptr) {
-            ++g_mock_ui->reverb_slider_count;
-        }
-    }
-    return false;
-}
-bool MockCombo(const char* label, int*, const char* const* items, int count) {
-    if (g_mock_ui && label && std::strstr(label, "Emitter##edmp_aud_list") != nullptr &&
-        items && count > 0) {
-        for (int i = 0; i < count; ++i) {
-            if (items[i]) g_mock_ui->combo_items.emplace_back(items[i]);
-        }
-    }
-    return false;
-}
-void MockBeginDisabled(bool disabled) {
-    if (g_mock_ui && disabled) {
-        ++g_mock_ui->begin_disabled_calls;
-    }
-}
-void MockEndDisabled() {
-    if (g_mock_ui) {
-        ++g_mock_ui->end_disabled_calls;
-    }
-}
+    // Invalid hotkey in INI falls back cleanly to F6
+    const edmp::Config bad_hotkey = edmp::ParseConfigString(
+        "[Overlay]\n"
+        "hotkey = 0x1B\n"
+        "theme = midnight\n");
+    EDMP_CHECK(bad_hotkey.overlay_hotkey == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(bad_hotkey.ui_theme == edmp::UiTheme::Midnight);
 
-void TestPluginInfoAndAbiValidation() {
-    EdpePluginInfo info{};
-    EDMP_CHECK(EdpePlugin_GetInfo(&info));
-    EDMP_CHECK(edmp::ValidatePluginInfo(info));
-    EDMP_CHECK(info.abiVersion == EDPE_PLUGIN_ABI_VERSION);
-
-    // Reject null outInfo
-    EDMP_CHECK(!EdpePlugin_GetInfo(nullptr));
-
-    // Reject mismatched ABI version
-    EdpePluginInfo wrong_abi{999u, "EDMP", "0.1.0"};
-    EDMP_CHECK(!edmp::ValidatePluginInfo(wrong_abi));
-
-    EdpePluginInfo empty_name{EDPE_PLUGIN_ABI_VERSION, "", "0.1.0"};
-    EDMP_CHECK(!edmp::ValidatePluginInfo(empty_name));
-
-    // Reject incompatible hostApi on Init (fail-open)
-    EdpeHostApi bad_host{EDPE_PLUGIN_ABI_VERSION + 1u, nullptr, nullptr};
-    EDMP_CHECK(!EdpePlugin_Init(&bad_host));
-    EDMP_CHECK(!EdpePlugin_Init(nullptr));
-}
-
-void TestDiagnosticUiRendering() {
+    // Engine runtime setters persist into ExportRuntimeConfig
     edmp::EdmpEngine engine;
-    edmp::ProviderRegistry control;
-
-    // Null / invalid UI API must be safe no-op
-    edmp::RenderEdmpUi(nullptr, engine, control);
-    EdpePlugin_OnImGuiTabEx(nullptr);
-
-    MockUiLog log{};
-    g_mock_ui = &log;
-
-    EdpeUiApi ui{
-        EDPE_UI_API_VERSION, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    };
-    EDMP_CHECK(edmp::ValidateUiApi(&ui));
-
-    edmp::GetGlobalAudioState().debug_test_tone.store(false, std::memory_order_release);
-    log.toggle_tone_on_render = true;
-    log.click_restart_on_render = true;
-
-    edmp::RenderEdmpUi(&ui, engine, control);
-
-    EDMP_CHECK(log.lines.size() >= 4u);
-    EDMP_CHECK(log.button_count >= 4);
-    EDMP_CHECK(log.checkbox_count >= 1);
-    EDMP_CHECK(edmp::GetGlobalAudioState().debug_test_tone.load(std::memory_order_acquire));
-
-    bool saw_rt_line = false;
-    bool saw_dsp_line = false;
-    for (const auto& l : log.lines) {
-        if (l.find("Wwise RT:") != std::string::npos) {
-            saw_rt_line = true;
-        }
-        if (l.find("DSP Live:") != std::string::npos) {
-            saw_dsp_line = true;
-        }
-    }
-    EDMP_CHECK(saw_rt_line);
-    EDMP_CHECK(saw_dsp_line);
-    // Multi-bus mixer exposes Auto Context + 7 bus Enable checkboxes + 7 per-bus Reverberation sliders
-    EDMP_CHECK(log.checkbox_count >= 9);
-    EDMP_CHECK(log.reverb_slider_count == 7);
-
-    // With EdpeUiApi v2 (BeginDisabled/EndDisabled), all 7 bus checkboxes & reverb sliders render
-    EdpeUiApi ui_v2{
-        EDPE_UI_API_VERSION_V2, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
-        &MockBeginDisabled, &MockEndDisabled,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    };
-    EDMP_CHECK(edmp::ValidateUiApi(&ui_v2));
-    MockUiLog v2_log{};
-    g_mock_ui = &v2_log;
-    edmp::RenderEdmpUi(&ui_v2, engine, control);
-    EDMP_CHECK(v2_log.reverb_slider_count == 7);
-    EDMP_CHECK(v2_log.checkbox_count >= 9);
-
-    edmp::GetGlobalAudioState().debug_test_tone.store(false, std::memory_order_release);
-    g_mock_ui = nullptr;
+    engine.SetOverlayHotkey(0x74u);  // F5
+    EDMP_CHECK(engine.OverlayHotkey() == 0x74u);
+    engine.SetOverlayHotkey(0x1Bu);  // ESC -> sanitized to F6
+    EDMP_CHECK(engine.OverlayHotkey() == edmp::kDefaultOverlayHotkey);
+    engine.SetUiTheme(edmp::UiTheme::Midnight);
+    EDMP_CHECK(engine.ActiveUiTheme() == edmp::UiTheme::Midnight);
+    const edmp::Config exported = engine.ExportRuntimeConfig();
+    EDMP_CHECK(exported.overlay_hotkey == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(exported.ui_theme == edmp::UiTheme::Midnight);
 }
 
 void TestEngineNonFiniteGuardsAndRingDrain() {
@@ -281,7 +174,6 @@ void TestEngineNonFiniteGuardsAndRingDrain() {
     state.ring_header.store(nullptr, std::memory_order_release);
 }
 
-
 void TestConfigParsingValidationAndAtomicSave() {
     // UTF-8 BOM + corrupt / NaN / Inf / out-of-range values
     const std::string ini_with_bom =
@@ -340,6 +232,8 @@ void TestConfigParsingValidationAndAtomicSave() {
     const edmp::Config fallback = edmp::LoadConfig(missing_path);
     EDMP_CHECK(fallback.routing_mode == edmp::RoutingMode::Music);
     EDMP_CHECK(std::fabs(fallback.volume - 0.85f) < 1e-5f);
+    EDMP_CHECK(fallback.overlay_hotkey == edmp::kDefaultOverlayHotkey);
+    EDMP_CHECK(fallback.ui_theme == edmp::UiTheme::YtmDark);
 
     // Atomic SaveConfig + LoadConfig roundtrip
     const auto save_path = tmp_dir / "edmp_atomic_save_test.ini";
@@ -348,12 +242,16 @@ void TestConfigParsingValidationAndAtomicSave() {
     to_save.volume = 0.42f;
     to_save.spatial_3d_enabled = true;
     to_save.emitter_offset_z = 1.25f;
+    to_save.overlay_hotkey = 0x76u;  // F7
+    to_save.ui_theme = edmp::UiTheme::EliteAmber;
     EDMP_CHECK(edmp::SaveConfig(save_path, to_save));
     const edmp::Config loaded = edmp::LoadConfig(save_path);
     EDMP_CHECK(loaded.routing_mode == edmp::RoutingMode::GalNet);
     EDMP_CHECK(std::fabs(loaded.volume - 0.42f) < 1e-3f);
     EDMP_CHECK(loaded.spatial_3d_enabled);
     EDMP_CHECK(std::fabs(loaded.emitter_offset_z - 1.25f) < 1e-3f);
+    EDMP_CHECK(loaded.overlay_hotkey == 0x76u);
+    EDMP_CHECK(loaded.ui_theme == edmp::UiTheme::EliteAmber);
     std::filesystem::remove(save_path, ec);
 
     // [BusMixer] roundtrip with per-bus volume & reverberation
@@ -392,42 +290,13 @@ void TestConfigParsingValidationAndAtomicSave() {
     EDMP_CHECK(migrated_ser.find("mode = music") != std::string::npos);
 }
 
-void TestUiApiPartialNullAndVersionGuards() {
-    EdpeUiApi bad_ver{
-        EDPE_UI_API_VERSION_V3 + 1u, &MockText, &MockText, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    };
-    EDMP_CHECK(!edmp::ValidateUiApi(&bad_ver));
-
-    EdpeUiApi bad_v2_null{
-        EDPE_UI_API_VERSION_V2, &MockText, &MockText, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    };
-    EDMP_CHECK(!edmp::ValidateUiApi(&bad_v2_null));
-
-    EdpeUiApi null_combo{
-        EDPE_UI_API_VERSION, &MockText, &MockText, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, nullptr, nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    };
-    EDMP_CHECK(!edmp::ValidateUiApi(&null_combo));
-
-    edmp::EdmpEngine engine;
-    edmp::ProviderRegistry control;
-    edmp::RenderEdmpUi(&bad_ver, engine, control);
-    edmp::RenderEdmpUi(&null_combo, engine, control);
-}
-
-void TestEdpePluginLifecycleIdempotency() {
-    EdpeHostApi host{EDPE_PLUGIN_ABI_VERSION, nullptr, nullptr};
-    EDMP_CHECK(EdpePlugin_Init(&host));
-    // Second Init while active must be idempotent and return true
-    EDMP_CHECK(EdpePlugin_Init(&host));
-    EdpePlugin_Shutdown();
-    // Second Shutdown must be a safe no-op
-    EdpePlugin_Shutdown();
+void TestStandaloneRuntimeLifecycleIdempotency() {
+    edmp::StartStandaloneRuntime();
+    // Second Start while active must be idempotent
+    edmp::StartStandaloneRuntime();
+    edmp::StopStandaloneRuntime(/*process_terminating=*/false);
+    // Second Stop must be a safe no-op
+    edmp::StopStandaloneRuntime(/*process_terminating=*/false);
 }
 
 #ifdef _WIN32
@@ -487,88 +356,14 @@ void TestVersionProxyForwardingAndPeExports() {
 
 }  // namespace
 
-
-void TestLiveSourceAuditorUiRendering() {
-    edmp::EdmpEngine engine;
-    edmp::ProviderRegistry control;
-
-    auto& aud = edmp::WwiseRecon::Auditor();
-    aud.OnUnregisterAllGameObj();
-    edmp::AuditorWwiseOps ops{};
-    ops.set_output_bus_volume = [](edmp::wwise::AkGameObjectID, edmp::wwise::AkGameObjectID,
-                                   edmp::wwise::AkReal32) { return edmp::wwise::AK_Success; };
-    aud.SetOps(ops);
-
-    edmp::wwise::AkTransform ltf{};
-    ltf.position = {0.0f, 0.0f, 0.0f};
-    ltf.orientationFront = {0.0f, 0.0f, 1.0f};
-    ltf.orientationTop = {0.0f, 1.0f, 0.0f};
-    const edmp::wwise::AkGameObjectID lid = 0x1ULL;
-    aud.Registry().OnSetDefaultListeners(&lid, 1u);
-    aud.Registry().OnListenerTransform(lid, ltf, 1000u);
-
-    const edmp::wwise::AkGameObjectID bar_go = 0x7ff0000104c0ULL;
-    edmp::wwise::AkTransform btf{};
-    btf.position = {2.5f, 0.0f, 0.0f};
-    aud.Registry().OnRegisterGameObj(bar_go, "BarJukebox", 1000u);
-    aud.Registry().OnSetPosition(bar_go, btf, 1000u);
-    aud.Registry().OnPostEvent(bar_go, 0x11223344u, 1000u);
-
-    EdpeUiApi ui_v2{
-        EDPE_UI_API_VERSION_V2, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
-        &MockBeginDisabled, &MockEndDisabled,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    };
-
-    // Frame 1: enable Live Source Auditor checkbox and click Solo
-    MockUiLog log1{};
-    log1.toggle_checkbox_substr = "Enable Live Source Auditor";
-    log1.click_button_substr = "Solo##edmp_aud_solo";
-    g_mock_ui = &log1;
-    edmp::RenderEdmpUi(&ui_v2, engine, control);
-
-    EDMP_CHECK(log1.combo_items.size() == 1u);
-    EDMP_CHECK(log1.combo_items[0].find("BarJukebox") != std::string::npos);
-    EDMP_CHECK(aud.HasActiveOverrides());
-
-    bool saw_pos_line = false;
-    bool saw_ev_line = false;
-    for (const auto& l : log1.lines) {
-        if (l.find("Pos: (2.50, 0.00, 0.00)") != std::string::npos) saw_pos_line = true;
-        if (l.find("0x11223344") != std::string::npos) saw_ev_line = true;
-    }
-    EDMP_CHECK(saw_pos_line);
-    EDMP_CHECK(saw_ev_line);
-
-    // Frame 2: click Reset All and turn off the checkbox
-    MockUiLog log2{};
-    log2.click_button_substr = "Reset All##edmp_aud_reset";
-    g_mock_ui = &log2;
-    edmp::RenderEdmpUi(&ui_v2, engine, control);
-    EDMP_CHECK(!aud.HasActiveOverrides());
-
-    MockUiLog log3{};
-    log3.toggle_checkbox_substr = "Enable Live Source Auditor";
-    g_mock_ui = &log3;
-    edmp::RenderEdmpUi(&ui_v2, engine, control);
-
-    aud.OnUnregisterAllGameObj();
-    aud.SetOps(edmp::AuditorWwiseOps{});
-    g_mock_ui = nullptr;
-}
-
 int main() {
-    TestPluginInfoAndAbiValidation();
-    TestDiagnosticUiRendering();
-    TestLiveSourceAuditorUiRendering();
+    TestOverlayConfigDefaultsHotkeyAndTheme();
     TestEngineNonFiniteGuardsAndRingDrain();
     TestConfigParsingValidationAndAtomicSave();
-    TestUiApiPartialNullAndVersionGuards();
-    TestEdpePluginLifecycleIdempotency();
+    TestStandaloneRuntimeLifecycleIdempotency();
 #ifdef _WIN32
     TestVersionProxyForwardingAndPeExports();
 #endif
-    std::cout << "[PASS] Stage 5 EDMP tests (EDPE Plugin ABI, EdpeUiApi diagnostic panel, engine NaN guards, ring drain, lifecycle)\n";
+    std::cout << "[PASS] Stage 5 EDMP tests (standalone overlay config, hotkey/theme validation, engine NaN guards, ring drain, lifecycle)\n";
     return 0;
 }

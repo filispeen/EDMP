@@ -220,6 +220,14 @@ public:
     void UpdateClockTick(std::uint64_t now_ms) noexcept;
     void SwapAudioRing(IAudioSource* new_source) noexcept;
     void SetActiveProvider(std::string_view provider_id);
+    [[nodiscard]] std::uint32_t OverlayHotkey() const noexcept {
+        return overlay_hotkey_atomic_.load(std::memory_order_acquire);
+    }
+    void SetOverlayHotkey(std::uint32_t vk);
+    [[nodiscard]] UiTheme ActiveUiTheme() const noexcept {
+        return static_cast<UiTheme>(ui_theme_atomic_.load(std::memory_order_acquire));
+    }
+    void SetUiTheme(UiTheme theme);
 
     // Live Source Auditor controls & overlay visibility heartbeat (for F5 close / 60s watchdog).
     void NotifyOverlayVisible(std::uint64_t monotonic_ms) noexcept;
@@ -407,6 +415,8 @@ private:
     std::atomic<bool> recon_enabled_atomic_{false};
     std::atomic<std::uint64_t> last_overlay_visible_ms_{0u};
     std::atomic<std::uint64_t> last_ship_frame_dump_ms_{0u};
+    std::atomic<std::uint32_t> overlay_hotkey_atomic_{kDefaultOverlayHotkey};
+    std::atomic<std::uint8_t> ui_theme_atomic_{static_cast<std::uint8_t>(UiTheme::YtmDark)};
 
     mutable std::mutex volume_sync_mutex_;
     std::optional<float> last_remote_volume_;

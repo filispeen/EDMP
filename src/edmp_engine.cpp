@@ -378,6 +378,9 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     api_ = api;
     cfg_ = cfg;
     recon_enabled_atomic_.store(cfg.recon_enabled, std::memory_order_release);
+    cfg_.overlay_hotkey = SanitizeOverlayHotkey(cfg.overlay_hotkey);
+    overlay_hotkey_atomic_.store(cfg_.overlay_hotkey, std::memory_order_release);
+    ui_theme_atomic_.store(static_cast<std::uint8_t>(cfg_.ui_theme), std::memory_order_release);
 
     // Backward-compatible normalization when caller only set legacy cfg.routing_mode.
     bool any_non_music = false;
@@ -2610,6 +2613,25 @@ void EdmpEngine::SetActiveProvider(std::string_view provider_id) {
     std::lock_guard<std::mutex> lk(mutex_);
     if (cfg_.active_provider != provider_id) {
         cfg_.active_provider.assign(provider_id.data(), provider_id.size());
+        MarkConfigDirtyLocked();
+    }
+}
+
+void EdmpEngine::SetOverlayHotkey(std::uint32_t vk) {
+    const std::uint32_t sanitized = SanitizeOverlayHotkey(vk);
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (cfg_.overlay_hotkey != sanitized) {
+        cfg_.overlay_hotkey = sanitized;
+        overlay_hotkey_atomic_.store(sanitized, std::memory_order_release);
+        MarkConfigDirtyLocked();
+    }
+}
+
+void EdmpEngine::SetUiTheme(UiTheme theme) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (cfg_.ui_theme != theme) {
+        cfg_.ui_theme = theme;
+        ui_theme_atomic_.store(static_cast<std::uint8_t>(theme), std::memory_order_release);
         MarkConfigDirtyLocked();
     }
 }

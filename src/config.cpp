@@ -4,6 +4,7 @@
 #include <cctype>
 #include <charconv>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -234,6 +235,120 @@ const char* ShipClassToString(ShipClass ship_class) noexcept {
     }
 }
 
+UiTheme ParseUiTheme(std::string_view value) noexcept {
+    const std::string v = ToLower(Trim(value));
+    if (v == "elite_amber" || v == "elite" || v == "amber") {
+        return UiTheme::EliteAmber;
+    }
+    if (v == "midnight" || v == "midnight_blue" || v == "blue") {
+        return UiTheme::Midnight;
+    }
+    return UiTheme::YtmDark;
+}
+
+const char* UiThemeToString(UiTheme theme) noexcept {
+    switch (theme) {
+        case UiTheme::EliteAmber:
+            return "elite_amber";
+        case UiTheme::Midnight:
+            return "midnight";
+        case UiTheme::YtmDark:
+        default:
+            return "ytm_dark";
+    }
+}
+
+const char* UiThemeDisplayName(UiTheme theme) noexcept {
+    switch (theme) {
+        case UiTheme::EliteAmber:
+            return "Elite Amber";
+        case UiTheme::Midnight:
+            return "Midnight Blue";
+        case UiTheme::YtmDark:
+        default:
+            return "YouTube Music Dark";
+    }
+}
+
+bool IsValidOverlayHotkey(std::uint32_t vk) noexcept {
+    if (vk < 0x08u || vk > 0xFEu) {
+        return false;
+    }
+    // Reject reserved navigation/editing/modifier-only keys that conflict with game/ImGui input.
+    switch (vk) {
+        case 0x08u:  // VK_BACK
+        case 0x09u:  // VK_TAB
+        case 0x0Du:  // VK_RETURN
+        case 0x10u:  // VK_SHIFT
+        case 0x11u:  // VK_CONTROL
+        case 0x12u:  // VK_MENU (Alt)
+        case 0x1Bu:  // VK_ESCAPE (reserved to close overlay)
+        case 0x20u:  // VK_SPACE
+        case 0xA0u:  // VK_LSHIFT
+        case 0xA1u:  // VK_RSHIFT
+        case 0xA2u:  // VK_LCONTROL
+        case 0xA3u:  // VK_RCONTROL
+        case 0xA4u:  // VK_LMENU
+        case 0xA5u:  // VK_RMENU
+            return false;
+        default:
+            return true;
+    }
+}
+
+std::uint32_t SanitizeOverlayHotkey(std::uint32_t vk) noexcept {
+    return IsValidOverlayHotkey(vk) ? vk : kDefaultOverlayHotkey;
+}
+
+std::uint32_t ParseOverlayHotkey(std::string_view value) noexcept {
+    const std::string v = ToLower(Trim(value));
+    if (v.empty()) {
+        return kDefaultOverlayHotkey;
+    }
+    if (v.size() >= 2u && v[0] == 'f') {
+        std::uint32_t fn_num = 0u;
+        const auto [ptr, ec] = std::from_chars(v.data() + 1, v.data() + v.size(), fn_num, 10);
+        if (ec == std::errc{} && ptr == v.data() + v.size() && fn_num >= 1u && fn_num <= 24u) {
+            return 0x70u + (fn_num - 1u);
+        }
+    }
+    if (v == "insert" || v == "ins") return 0x2Du;
+    if (v == "home") return 0x24u;
+    if (v == "end") return 0x23u;
+    if (v == "pageup" || v == "pgup") return 0x21u;
+    if (v == "pagedown" || v == "pgdn") return 0x22u;
+    if (v == "pause") return 0x13u;
+    if (v == "scrolllock" || v == "scroll") return 0x91u;
+    if (v == "tilde" || v == "grave" || v == "`" || v == "~") return 0xC0u;
+
+    const std::uint32_t parsed = ParseUint<std::uint32_t>(v, 0u);
+    return SanitizeOverlayHotkey(parsed);
+}
+
+std::string OverlayHotkeyToString(std::uint32_t vk) {
+    vk = SanitizeOverlayHotkey(vk);
+    if (vk >= 0x70u && vk <= 0x87u) {
+        char buf[16]{};
+        std::snprintf(buf, sizeof(buf), "F%u", static_cast<unsigned>((vk - 0x70u) + 1u));
+        return std::string(buf);
+    }
+    switch (vk) {
+        case 0x2Du: return "INSERT";
+        case 0x24u: return "HOME";
+        case 0x23u: return "END";
+        case 0x21u: return "PAGEUP";
+        case 0x22u: return "PAGEDOWN";
+        case 0x13u: return "PAUSE";
+        case 0x91u: return "SCROLLLOCK";
+        case 0xC0u: return "TILDE";
+        default: {
+            std::ostringstream oss;
+            oss << "0x" << std::hex << std::uppercase << vk;
+            return oss.str();
+        }
+    }
+}
+
 Config ParseConfigString(std::string_view ini_text) {
     if (ini_text.size() >= 3u && static_cast<unsigned char>(ini_text[0]) == 0xEFu &&
         static_cast<unsigned char>(ini_text[1]) == 0xBBu &&
@@ -302,6 +417,16 @@ Config ParseConfigString(std::string_view ini_text) {
                 cfg.volume = std::clamp(ParseFloat(val, cfg.volume), 0.0f, 1.0f);
             } else if (key == "active_provider" && !val.empty()) {
                 cfg.active_provider = ToLower(val);
+            } else if (key == "overlay_hotkey") {
+                cfg.overlay_hotkey = ParseOverlayHotkey(val);
+            } else if (key == "ui_theme") {
+                cfg.ui_theme = ParseUiTheme(val);
+            }
+        } else if (current_section == "overlay") {
+            if (key == "hotkey" || key == "overlay_hotkey") {
+                cfg.overlay_hotkey = ParseOverlayHotkey(val);
+            } else if (key == "theme" || key == "ui_theme") {
+                cfg.ui_theme = ParseUiTheme(val);
             }
         } else if (current_section == "routing") {
             if (key == "mode") {
@@ -537,6 +662,10 @@ std::string SerializeConfig(const Config& cfg) {
         safe_provider = "ytm";
     }
     oss << "active_provider = " << safe_provider << "\n\n";
+
+    oss << "[Overlay]\n";
+    oss << "hotkey = " << OverlayHotkeyToString(cfg.overlay_hotkey) << "\n";
+    oss << "theme = " << UiThemeToString(cfg.ui_theme) << "\n\n";
 
     oss << "[Routing]\n";
     oss << "mode = " << RoutingModeToString(cfg.routing_mode) << "\n";

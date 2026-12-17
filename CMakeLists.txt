@@ -16,6 +16,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(EDMP_BUILD_TESTS "Build offline unit tests" ON)
 option(EDMP_FETCH_MINHOOK "Fetch MinHook via FetchContent on Windows" ON)
+option(EDMP_FETCH_IMGUI "Fetch Dear ImGui via FetchContent" ON)
 option(EDMP_BUILD_VERSION_PROXY "Build standalone version.dll proxy fallback on Windows" ON)
 option(EDMP_ENABLE_LTCG "Enable MSVC Whole Program Optimization (/GL + /LTCG) for release DLLs" OFF)
 option(EDMP_ENABLE_PROVIDER_YTM "Build and link embedded YouTube Music (ytm-rs) Rust staticlib provider" OFF)
@@ -45,6 +46,47 @@ if(MSVC)
     target_compile_options(edmp_core PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
 else()
     target_compile_options(edmp_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(EDMP_FETCH_IMGUI)
+    include(FetchContent)
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG v1.91.9
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(imgui)
+
+    set(EDMP_IMGUI_SOURCES
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    )
+    if(WIN32)
+        list(APPEND EDMP_IMGUI_SOURCES
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
+        )
+    endif()
+
+    add_library(edmp_imgui STATIC ${EDMP_IMGUI_SOURCES})
+    target_include_directories(edmp_imgui SYSTEM PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    if(MSVC)
+        target_compile_options(edmp_imgui PRIVATE /w /utf-8)
+    else()
+        target_compile_options(edmp_imgui PRIVATE -w)
+    endif()
+    if(WIN32)
+        target_link_libraries(edmp_imgui PUBLIC d3d11 dxgi)
+    endif()
+
+    target_link_libraries(edmp_core PUBLIC edmp_imgui)
+    target_compile_definitions(edmp_core PUBLIC EDMP_HAS_IMGUI=1)
 endif()
 
 if(EDMP_ENABLE_PROVIDER_YTM)
@@ -92,6 +134,8 @@ if(EDMP_ENABLE_PROVIDER_YTM)
 endif()
 
 if(WIN32)
+    target_link_libraries(edmp_core PUBLIC d3d11 dxgi windowscodecs)
+
     if(EDMP_FETCH_MINHOOK)
         include(FetchContent)
         FetchContent_Declare(
@@ -205,13 +249,14 @@ if(EDMP_BUILD_TESTS)
     edmp_add_test(test_stage3 stage3_bank_builder_and_routing tests/test_stage3.cpp)
     edmp_add_test(test_stage4 stage4_provider_ui_and_ring_abi tests/test_stage4.cpp)
     if(WIN32 AND EDMP_BUILD_VERSION_PROXY)
-        edmp_add_test(test_stage5 stage5_edpe_plugin_abi
+        edmp_add_test(test_stage5 stage5_standalone_overlay_and_config
             tests/test_stage5.cpp src/dllmain.cpp src/version_proxy.cpp)
         target_compile_definitions(test_stage5 PRIVATE
             EDMP_VERSION_PROXY_PATH="$<TARGET_FILE:edmp_version_proxy>"
         )
     else()
-        edmp_add_test(test_stage5 stage5_edpe_plugin_abi tests/test_stage5.cpp src/dllmain.cpp)
+        edmp_add_test(test_stage5 stage5_standalone_overlay_and_config
+            tests/test_stage5.cpp src/dllmain.cpp)
     endif()
     edmp_add_test(test_stage6_recon stage6_recon_abi_and_hooks tests/test_stage6_recon.cpp)
     edmp_add_test(test_hirc_inspector stage7_hirc_inspector_and_ship_frame tests/test_hirc_inspector.cpp)

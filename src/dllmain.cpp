@@ -1,9 +1,8 @@
-#include "config.h"
-#include "edmp_engine.h"
-#include "edpe_plugin_abi.h"
-#include "imgui_overlay.h"
 #include "c_abi_provider_adapter.h"
+#include "config.h"
 #include "edmp/provider_abi.h"
+#include "edmp_engine.h"
+#include "imgui_overlay.h"
 #include "provider_registry.h"
 #include "wwise_api.h"
 #include "wwise_recon.h"
@@ -29,12 +28,7 @@
 #include <ShlObj.h>
 #ifdef EDMP_STANDALONE_PROXY
 #include "version_proxy.h"
-#define EDMP_EXPORT
-#else
-#define EDMP_EXPORT __declspec(dllexport)
 #endif
-#else
-#define EDMP_EXPORT
 #endif
 
 namespace edmp {
@@ -42,15 +36,12 @@ namespace {
 
 std::mutex g_lifecycle_mutex;
 std::atomic<bool> g_stop_requested{false};
-std::atomic<bool> g_managed_by_edpe{false};
 std::atomic<bool> g_runtime_started{false};
 std::thread g_worker_thread;
 
 WwiseApi g_wwise_api{};
 EdmpEngine g_engine{};
 ProviderRegistry g_provider_registry{};
-using HostLogFn = void (*)(const char*, const char*);
-std::atomic<HostLogFn> g_host_log_fn{nullptr};
 #ifdef _WIN32
 HANDLE g_instance_event = nullptr;
 #endif
@@ -63,9 +54,6 @@ std::uint64_t EpochMs() noexcept {
 
 void LogMessage(const std::string& msg) {
     WwiseRecon::LogLine(msg);
-    if (const HostLogFn log_fn = g_host_log_fn.load(std::memory_order_acquire)) {
-        log_fn("EDMP", msg.c_str());
-    }
 }
 
 std::filesystem::path GetModuleDirectory() {
@@ -142,19 +130,7 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
     WwiseRecon::LogLine(buf);
 }
 
-void RuntimeWorker(bool wait_for_edpe_handshake) {
-    if (wait_for_edpe_handshake) {
-        // Give EDPE's plugin host a short window to call EdpePlugin_Init before standalone startup.
-        // Once EdpePlugin_Init sets g_managed_by_edpe, break immediately and continue startup in
-        // managed mode on this worker thread (avoiding a race where neither thread initializes).
-        for (int i = 0; i < 50 && !g_stop_requested.load(std::memory_order_acquire); ++i) {
-            if (g_managed_by_edpe.load(std::memory_order_acquire)) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-    }
-
+void RuntimeWorker() {
     if (g_stop_requested.load(std::memory_order_acquire)) {
         return;
     }
@@ -200,10 +176,10 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
 
     {
         std::ostringstream oss;
-        oss << "RuntimeWorker started (managed="
-            << (g_managed_by_edpe.load(std::memory_order_acquire) ? "true" : "false")
+        oss << "RuntimeWorker started (standalone=true"
+            << ", hotkey=" << OverlayHotkeyToString(cfg.overlay_hotkey)
+            << ", theme=" << UiThemeToString(cfg.ui_theme)
             << ", recon=" << (recon_cfg.recon_enabled ? "true" : "false")
-            << ", ipc=" << (cfg.ipc_enabled ? "true" : "false")
             << ", log=" << recon_cfg.log_path << ")";
         LogMessage(oss.str());
     }
@@ -306,12 +282,10 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     bool prev_ipc_connected = false;
     TelemetrySnapshot prev_logged{};
 
-
-
     // Lightweight background loop: refreshes atomic wall clock for RT heartbeat check,
     // polls Elite Status.json for Cockpit<->Suit auto-transitions (non-RT, mtime-gated),
     // flushes periodic diagnostic telemetry to edmp_recon.log (never from RT thread),
-    // and polls standalone hotkeys (F8 Prev / F9 Play-Pause / F10 Next) when not managed by EDPE.
+    // and polls media transport hotkeys (F8 Prev / F9 Play-Pause / F10 Next).
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         const std::uint64_t now_ms = EpochMs();
         g_engine.UpdateClockTick(now_ms);
@@ -439,8 +413,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         if (monotonic_ms >= last_telemetry_log_ms &&
             (monotonic_ms - last_telemetry_log_ms) >= 2500u) {
             last_telemetry_log_ms = monotonic_ms;
-            const TelemetrySnapshot snap =
-                g_engine.GetTelemetrySnapshot(ipc_connected);
+            const TelemetrySnapshot snap = g_engine.GetTelemetrySnapshot(ipc_connected);
             const bool state_changed =
                 !has_logged_telemetry ||
                 snap.create_plugin_calls != prev_logged.create_plugin_calls ||
@@ -475,36 +448,34 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         }
 
 #ifdef _WIN32
-        if (!g_managed_by_edpe.load(std::memory_order_acquire)) {
-            const bool f8 = (::GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-            const bool f9 = (::GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-            const bool f10 = (::GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-            if (f8 && !prev_f8) {
-                if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
-                    p->SendCommand(MakeEdmpCommand(EDMP_CMD_PREV));
-                }
+        const bool f8 = (::GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        const bool f9 = (::GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        const bool f10 = (::GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        if (f8 && !prev_f8) {
+            if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
+                p->SendCommand(MakeEdmpCommand(EDMP_CMD_PREV));
             }
-            if (f9 && !prev_f9) {
-                if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
-                    p->SendCommand(MakeEdmpCommand(EDMP_CMD_PLAY_PAUSE));
-                }
-            }
-            if (f10 && !prev_f10) {
-                if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
-                    p->SendCommand(MakeEdmpCommand(EDMP_CMD_NEXT));
-                }
-            }
-            prev_f8 = f8;
-            prev_f9 = f9;
-            prev_f10 = f10;
         }
+        if (f9 && !prev_f9) {
+            if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
+                p->SendCommand(MakeEdmpCommand(EDMP_CMD_PLAY_PAUSE));
+            }
+        }
+        if (f10 && !prev_f10) {
+            if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
+                p->SendCommand(MakeEdmpCommand(EDMP_CMD_NEXT));
+            }
+        }
+        prev_f8 = f8;
+        prev_f9 = f9;
+        prev_f10 = f10;
 #endif
 
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 }
 
-void StartRuntimeInternal(bool wait_for_edpe_handshake) {
+void StartRuntimeInternal() {
     std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
     if (g_runtime_started.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -521,7 +492,7 @@ void StartRuntimeInternal(bool wait_for_edpe_handshake) {
     g_instance_event = ev;
 #endif
     g_stop_requested.store(false, std::memory_order_release);
-    g_worker_thread = std::thread(&RuntimeWorker, wait_for_edpe_handshake);
+    g_worker_thread = std::thread(&RuntimeWorker);
 }
 
 void StopRuntimeInternal(bool process_terminating) {
@@ -530,7 +501,6 @@ void StopRuntimeInternal(bool process_terminating) {
         // and other threads may already be terminated. Never join threads, acquire contended
         // locks, or call MinHook/Wwise APIs; detach std::thread handles to avoid std::terminate().
         g_stop_requested.store(true, std::memory_order_release);
-        g_host_log_fn.store(nullptr, std::memory_order_release);
         if (g_worker_thread.joinable()) {
             g_worker_thread.detach();
         }
@@ -556,7 +526,6 @@ void StopRuntimeInternal(bool process_terminating) {
     g_provider_registry.ShutdownAll(/*process_terminating=*/false);
     g_engine.Shutdown();
     WwiseRecon::Uninstall();
-    g_host_log_fn.store(nullptr, std::memory_order_release);
 #ifdef _WIN32
     if (g_instance_event) {
         ::CloseHandle(g_instance_event);
@@ -567,63 +536,26 @@ void StopRuntimeInternal(bool process_terminating) {
 }
 
 }  // namespace
+
+void StartStandaloneRuntime() {
+    StartRuntimeInternal();
+}
+
+void StopStandaloneRuntime(bool process_terminating) {
+    StopRuntimeInternal(process_terminating);
+}
+
 }  // namespace edmp
-
-extern "C" {
-
-#ifndef EDMP_VERSION
-#define EDMP_VERSION "0.2.0"
-#endif
-
-EDMP_EXPORT bool EdpePlugin_GetInfo(EdpePluginInfo* outInfo) {
-    if (!outInfo) {
-        return false;
-    }
-    outInfo->abiVersion = EDPE_PLUGIN_ABI_VERSION;
-    outInfo->name = "EDMP";
-    outInfo->version = EDMP_VERSION;
-    return true;
-}
-
-EDMP_EXPORT bool EdpePlugin_Init(const EdpeHostApi* hostApi) {
-    if (!edmp::ValidateHostApi(hostApi)) {
-        return false;
-    }
-    edmp::g_host_log_fn.store(hostApi->logFn, std::memory_order_release);
-    edmp::g_managed_by_edpe.store(true, std::memory_order_release);
-    edmp::SetImGuiContext(hostApi->imguiContext);
-    edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/false);
-    return true;
-}
-
-EDMP_EXPORT void EdpePlugin_OnImGuiTab() {
-    edmp::RenderEdmpImGuiTab(edmp::g_engine, edmp::g_provider_registry);
-}
-
-EDMP_EXPORT void EdpePlugin_OnImGuiTabEx(const EdpeUiApi* ui) {
-    edmp::RenderEdmpUi(ui, edmp::g_engine, edmp::g_provider_registry);
-}
-
-EDMP_EXPORT void EdpePlugin_Shutdown() {
-    edmp::StopRuntimeInternal(/*process_terminating=*/false);
-    edmp::g_managed_by_edpe.store(false, std::memory_order_release);
-}
-
-}  // extern "C"
 
 #ifdef _WIN32
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
         case DLL_PROCESS_ATTACH:
             ::DisableThreadLibraryCalls(hinstDLL);
-#ifdef EDMP_STANDALONE_PROXY
-            edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/false);
-#else
-            edmp::StartRuntimeInternal(/*wait_for_edpe_handshake=*/true);
-#endif
+            edmp::StartStandaloneRuntime();
             break;
         case DLL_PROCESS_DETACH:
-            edmp::StopRuntimeInternal(lpvReserved != nullptr);
+            edmp::StopStandaloneRuntime(lpvReserved != nullptr);
 #ifdef EDMP_STANDALONE_PROXY
             if (lpvReserved == nullptr) {
                 edmp::VersionProxyUnload();

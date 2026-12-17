@@ -2,10 +2,13 @@
 #include "config.h"
 #include "edmp/audio_ring_abi.h"
 #include "edmp_engine.h"
-#include "edpe_plugin_abi.h"
 #include "imgui_overlay.h"
 #include "provider_registry.h"
 #include "test_check.h"
+
+#ifdef EDMP_HAS_IMGUI
+#include <imgui.h>
+#endif
 
 #include <cstring>
 #include <iostream>
@@ -95,46 +98,6 @@ private:
     std::uint64_t caps_;
 };
 
-struct V3UiRecorder {
-    std::vector<std::string> tabs;
-    std::vector<std::string> texts;
-    int input_calls = 0;
-    int button_calls = 0;
-};
-
-V3UiRecorder* g_rec = nullptr;
-
-void RecText(const char* s) {
-    if (g_rec && s) g_rec->texts.emplace_back(s);
-}
-void RecTextDisabled(const char* s) {
-    if (g_rec && s) g_rec->texts.emplace_back(s);
-}
-void RecSep() {}
-void RecSameLine() {}
-bool RecButton(const char*) {
-    if (g_rec) ++g_rec->button_calls;
-    return false;
-}
-bool RecCheckbox(const char*, bool*) { return false; }
-bool RecSliderFloat(const char*, float*, float, float, const char*) { return false; }
-bool RecCombo(const char*, int*, const char* const*, int) { return false; }
-void RecBeginDisabled(bool) {}
-void RecEndDisabled() {}
-bool RecInputText(const char*, char*, std::size_t) {
-    if (g_rec) ++g_rec->input_calls;
-    return false;
-}
-bool RecBeginTabBar(const char*) { return true; }
-void RecEndTabBar() {}
-bool RecBeginTabItem(const char* lbl) {
-    if (g_rec && lbl) g_rec->tabs.emplace_back(lbl);
-    return true;
-}
-void RecEndTabItem() {}
-bool RecBeginChild(const char*, float, float, bool) { return true; }
-void RecEndChild() {}
-
 void TestAudioRingAbiAndLegacyIniFailOpen() {
     static_assert(sizeof(edmp::ipc::AudioRingHeader) == 192u, "AudioRingHeader size");
     edmp::InProcessAudioSource src;
@@ -154,7 +117,7 @@ void TestAudioRingAbiAndLegacyIniFailOpen() {
     EDMP_CHECK(cfg.active_provider == "ytm");
 }
 
-void TestCapabilityDrivenV3UiTabs() {
+void TestDirectImGuiOverlayHeadlessRender() {
     edmp::EdmpEngine engine;
     edmp::ProviderRegistry reg;
 
@@ -167,58 +130,40 @@ void TestCapabilityDrivenV3UiTabs() {
     EDMP_CHECK(reg.RegisterProvider(std::move(minimal)));
     EDMP_CHECK(reg.InitializeAllSync({}, "ytm"));
 
-    EdpeUiApi ui_v3{};
-    ui_v3.uiAbiVersion = EDPE_UI_API_VERSION_V3;
-    ui_v3.text = &RecText;
-    ui_v3.textDisabled = &RecTextDisabled;
-    ui_v3.separator = &RecSep;
-    ui_v3.sameLine = &RecSameLine;
-    ui_v3.button = &RecButton;
-    ui_v3.checkbox = &RecCheckbox;
-    ui_v3.sliderFloat = &RecSliderFloat;
-    ui_v3.combo = &RecCombo;
-    ui_v3.beginDisabled = &RecBeginDisabled;
-    ui_v3.endDisabled = &RecEndDisabled;
-    ui_v3.inputText = &RecInputText;
-    ui_v3.beginTabBar = &RecBeginTabBar;
-    ui_v3.endTabBar = &RecEndTabBar;
-    ui_v3.beginTabItem = &RecBeginTabItem;
-    ui_v3.endTabItem = &RecEndTabItem;
-    ui_v3.beginChild = &RecBeginChild;
-    ui_v3.endChild = &RecEndChild;
-    EDMP_CHECK(edmp::ValidateUiApi(&ui_v3));
+    // Calling RenderEdmpOverlay without an active ImGui context must be a safe no-op.
+    edmp::RenderEdmpOverlay(engine, reg);
 
-    V3UiRecorder rec1{};
-    g_rec = &rec1;
-    edmp::RenderEdmpUi(&ui_v3, engine, reg);
-    bool has_search = false;
-    bool has_library = false;
-    bool has_settings = false;
-    for (const auto& t : rec1.tabs) {
-        if (t.find("Search") != std::string::npos) has_search = true;
-        if (t.find("Library") != std::string::npos) has_library = true;
-        if (t.find("Provider Settings") != std::string::npos) has_settings = true;
-    }
-    EDMP_CHECK(has_search);
-    EDMP_CHECK(has_library);
-    EDMP_CHECK(has_settings);
-    EDMP_CHECK(rec1.input_calls >= 1);
+#ifdef EDMP_HAS_IMGUI
+    ImGuiContext* ctx = ImGui::CreateContext();
+    EDMP_CHECK(ctx != nullptr);
+    ImGui::SetCurrentContext(ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char* pixels = nullptr;
+    int w = 0;
+    int h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
 
-    // Switch to minimal provider (no Search / no Library capabilities) -> tabs must be hidden
+    bool open = true;
+    edmp::OverlayRenderContext rctx{};
+    rctx.overlay_open = &open;
+
+    ImGui::NewFrame();
+    edmp::RenderEdmpOverlay(engine, reg, &rctx);
+    ImGui::EndFrame();
+    EDMP_CHECK(open);
+
+    // Switch to minimal provider and render another frame cleanly.
     EDMP_CHECK(reg.SwitchProviderSync("minimal"));
-    V3UiRecorder rec2{};
-    g_rec = &rec2;
-    edmp::RenderEdmpUi(&ui_v3, engine, reg);
-    bool min_has_search = false;
-    bool min_has_library = false;
-    for (const auto& t : rec2.tabs) {
-        if (t.find("Search") != std::string::npos) min_has_search = true;
-        if (t.find("Library") != std::string::npos) min_has_library = true;
-    }
-    EDMP_CHECK(!min_has_search);
-    EDMP_CHECK(!min_has_library);
+    ImGui::NewFrame();
+    edmp::RenderEdmpOverlay(engine, reg, &rctx);
+    ImGui::EndFrame();
 
-    g_rec = nullptr;
+    ImGui::DestroyContext(ctx);
+#endif
+
     reg.ShutdownAll(false);
 }
 
@@ -226,7 +171,7 @@ void TestCapabilityDrivenV3UiTabs() {
 
 int main() {
     TestAudioRingAbiAndLegacyIniFailOpen();
-    TestCapabilityDrivenV3UiTabs();
-    std::cout << "[PASS] Stage 4 (Phase 5.3): AudioRing ABI, Legacy INI Fail-Open & Capability-Driven UI v3\n";
+    TestDirectImGuiOverlayHeadlessRender();
+    std::cout << "[PASS] Stage 4: AudioRing ABI, Legacy INI Fail-Open & Direct Dear ImGui Overlay\n";
     return 0;
 }
