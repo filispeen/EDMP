@@ -489,7 +489,15 @@ fn spawn_decode_loop(
             };
 
             let mut format = probed.format;
-            let Some(track) = format.default_track() else {
+            let Some(track) = format
+                .tracks()
+                .iter()
+                .find(|t| {
+                    t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL
+                        && t.codec_params.sample_rate.is_some()
+                })
+                .or_else(|| format.default_track())
+            else {
                 host_log(&callbacks, EDMP_LOG_ERROR, "No audio track in stream");
                 return;
             };
@@ -683,9 +691,15 @@ async fn run_command_actor(
     let _done = DoneGuard(worker_done);
 
     let http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let download_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(90))
+        .build()
+        .unwrap_or_else(|_| http.clone());
     let client = InnerTubeClient::new(http.clone(), locale);
     let vault = CredentialVault::new(data_dir.clone(), is_wine_or_proton);
     let mut disk_cache = AudioDiskCache::new(&data_dir, 256);
@@ -856,6 +870,7 @@ async fn run_command_actor(
                             &next_id,
                             &client,
                             &http,
+                            &download_http,
                             &auth,
                             &disk_cache,
                             &callbacks,
@@ -883,6 +898,7 @@ async fn run_command_actor(
                             &prev_id,
                             &client,
                             &http,
+                            &download_http,
                             &auth,
                             &disk_cache,
                             &callbacks,
@@ -910,6 +926,7 @@ async fn run_command_actor(
                         &id,
                         &client,
                         &http,
+                        &download_http,
                         &auth,
                         &disk_cache,
                         &callbacks,
@@ -927,26 +944,72 @@ async fn run_command_actor(
                     .await;
                 }
             }
-            CommandMsg::PlayCatalogItem(video_id) => {
-                if !pb.queue.iter().any(|q| q.item_id == video_id) {
-                    pb.queue.insert(
-                        0,
-                        QueueEntry {
-                            item_id: video_id.clone(),
-                            title: video_id.clone(),
-                            artist: String::new(),
-                            album: String::new(),
-                            duration_ms: 0,
-                        },
-                    );
-                    pb.current_index = Some(0);
-                } else if let Some(pos) = pb.queue.iter().position(|q| q.item_id == video_id) {
-                    pb.current_index = Some(pos);
-                }
+            CommandMsg::PlayCatalogItem(item_id) => {
+                let target_video_id = if innertube::is_likely_video_id(&item_id) {
+                    if !pb.queue.iter().any(|q| q.item_id == item_id) {
+                        pb.queue.insert(
+                            0,
+                            QueueEntry {
+                                item_id: item_id.clone(),
+                                title: item_id.clone(),
+                                artist: String::new(),
+                                album: String::new(),
+                                duration_ms: 0,
+                            },
+                        );
+                        pb.current_index = Some(0);
+                    } else if let Some(pos) = pb.queue.iter().position(|q| q.item_id == item_id) {
+                        pb.current_index = Some(pos);
+                    }
+                    item_id
+                } else {
+                    match client.browse(0, Some(&item_id), &auth).await {
+                        Ok(items) => {
+                            let tracks: Vec<_> = items
+                                .into_iter()
+                                .filter(|i| {
+                                    i.kind == EDMP_ITEM_TRACK
+                                        && innertube::is_likely_video_id(&i.item_id)
+                                })
+                                .collect();
+                            if tracks.is_empty() {
+                                host_log(
+                                    &callbacks,
+                                    EDMP_LOG_WARN,
+                                    &format!("Catalog item {item_id} contains no playable tracks"),
+                                );
+                                continue;
+                            }
+                            let first_id = tracks[0].item_id.clone();
+                            pb.queue = tracks
+                                .into_iter()
+                                .map(|t| QueueEntry {
+                                    item_id: t.item_id,
+                                    title: t.title,
+                                    artist: t.subtitle,
+                                    album: String::new(),
+                                    duration_ms: t.duration_ms,
+                                })
+                                .collect();
+                            pb.current_index = Some(0);
+                            emit_queue(&callbacks, &mut pb);
+                            first_id
+                        }
+                        Err(e) => {
+                            host_log(
+                                &callbacks,
+                                EDMP_LOG_ERROR,
+                                &format!("Failed to expand catalog item {item_id}: {e}"),
+                            );
+                            continue;
+                        }
+                    }
+                };
                 start_track(
-                    &video_id,
+                    &target_video_id,
                     &client,
                     &http,
+                    &download_http,
                     &auth,
                     &disk_cache,
                     &callbacks,
@@ -962,7 +1025,7 @@ async fn run_command_actor(
                     &shutdown_requested,
                 )
                 .await;
-                if let Ok(next_items) = client.fetch_next_queue(&video_id, &auth).await {
+                if let Ok(next_items) = client.fetch_next_queue(&target_video_id, &auth).await {
                     for ni in next_items {
                         if !pb.queue.iter().any(|q| q.item_id == ni.item_id) {
                             pb.queue.push(QueueEntry {
@@ -1098,6 +1161,7 @@ async fn start_track(
     video_id: &str,
     client: &InnerTubeClient,
     http: &reqwest::Client,
+    download_http: &reqwest::Client,
     auth: &StoredAuth,
     disk_cache: &AudioDiskCache,
     callbacks: &Arc<EdmpHostCallbacks>,
@@ -1149,14 +1213,39 @@ async fn start_track(
         emit_queue(callbacks, pb);
     }
 
-    // Fetch audio bytes from cache or network.
+    // Fetch audio bytes from cache or network using the matching client User-Agent.
     let audio_bytes = if let Some(cached) = disk_cache.get(video_id) {
+        host_log(
+            callbacks,
+            EDMP_LOG_INFO,
+            &format!(
+                "Loaded cached track {video_id} (itag={}, mime={}, bytes={})",
+                resolved.itag,
+                resolved.mime_type,
+                cached.len()
+            ),
+        );
         cached
     } else {
-        match http.get(&resolved.stream_url).send().await {
+        let dl_req = download_http
+            .get(&resolved.stream_url)
+            .header(reqwest::header::USER_AGENT, &resolved.stream_user_agent)
+            .header(reqwest::header::ACCEPT, "*/*");
+        match dl_req.send().await {
             Ok(resp) if resp.status().is_success() => match resp.bytes().await {
                 Ok(b) => {
                     let v = b.to_vec();
+                    host_log(
+                        callbacks,
+                        EDMP_LOG_INFO,
+                        &format!(
+                            "Resolved track {video_id} via {} (itag={}, mime={}, bytes={})",
+                            resolved.client_name,
+                            resolved.itag,
+                            resolved.mime_type,
+                            v.len()
+                        ),
+                    );
                     disk_cache.put(video_id, &v);
                     v
                 }
@@ -1164,7 +1253,10 @@ async fn start_track(
                     host_log(
                         callbacks,
                         EDMP_LOG_ERROR,
-                        &format!("Download stream body failed: {e}"),
+                        &format!(
+                            "Download stream body failed: {}",
+                            redaction::redact_log_message(&e.to_string())
+                        ),
                     );
                     return;
                 }
@@ -1173,12 +1265,24 @@ async fn start_track(
                 host_log(
                     callbacks,
                     EDMP_LOG_ERROR,
-                    &format!("Download stream HTTP {}", resp.status()),
+                    &format!(
+                        "Download stream HTTP {} (client={}, itag={})",
+                        resp.status(),
+                        resolved.client_name,
+                        resolved.itag
+                    ),
                 );
                 return;
             }
             Err(e) => {
-                host_log(callbacks, EDMP_LOG_ERROR, &format!("Download stream failed: {e}"));
+                host_log(
+                    callbacks,
+                    EDMP_LOG_ERROR,
+                    &format!(
+                        "Download stream failed: {}",
+                        redaction::redact_log_message(&e.to_string())
+                    ),
+                );
                 return;
             }
         }
@@ -1186,10 +1290,34 @@ async fn start_track(
 
     let sb_enabled = settings.lock().map(|s| s.sponsorblock).unwrap_or(true);
     let skip_segments = if sb_enabled {
-        sponsorblock::fetch_skip_segments(http, video_id).await.unwrap_or_default()
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sponsorblock::fetch_skip_segments(http, video_id),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default()
     } else {
         Vec::new()
     };
+
+    decode_paused.store(false, Ordering::Release);
+    *current_decode_join = Some(spawn_decode_loop(
+        audio_bytes,
+        resolved.mime_type,
+        resolved.loudness_db,
+        skip_segments,
+        Arc::clone(ring_slot),
+        Arc::clone(callbacks),
+        Arc::clone(settings),
+        Arc::clone(decoder_running),
+        Arc::clone(decode_stop),
+        Arc::clone(decode_paused),
+        Arc::clone(decode_seek_ms),
+        Arc::clone(ring_detach_requested),
+        Arc::clone(shutdown_requested),
+    ));
 
     if let Some(lyr) =
         lyrics::fetch_lyrics(http, &resolved.title, &resolved.artist, resolved.duration_ms).await
@@ -1220,23 +1348,6 @@ async fn start_track(
             }
         }
     }
-
-    decode_paused.store(false, Ordering::Release);
-    *current_decode_join = Some(spawn_decode_loop(
-        audio_bytes,
-        resolved.mime_type,
-        resolved.loudness_db,
-        skip_segments,
-        Arc::clone(ring_slot),
-        Arc::clone(callbacks),
-        Arc::clone(settings),
-        Arc::clone(decoder_running),
-        Arc::clone(decode_stop),
-        Arc::clone(decode_paused),
-        Arc::clone(decode_seek_ms),
-        Arc::clone(ring_detach_requested),
-        Arc::clone(shutdown_requested),
-    ));
 }
 
 // ============================================================================

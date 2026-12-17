@@ -57,10 +57,17 @@ if(EDMP_ENABLE_PROVIDER_YTM)
         set(EDMP_YTM_STATICLIB "${EDMP_RUST_TARGET_DIR}/release/libedmp_provider_ytm.a")
     endif()
 
+    file(GLOB_RECURSE EDMP_RUST_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/providers/*.rs"
+        "${CMAKE_CURRENT_SOURCE_DIR}/providers/*.toml"
+    )
+    list(FILTER EDMP_RUST_SOURCES EXCLUDE REGEX "/target/")
+
     add_custom_command(
         OUTPUT "${EDMP_YTM_STATICLIB}"
         COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${EDMP_RUST_TARGET_DIR}"
             "${EDMP_CARGO_EXECUTABLE}" build --release --manifest-path "${EDMP_RUST_MANIFEST}" -p edmp-provider-ytm
+        DEPENDS ${EDMP_RUST_SOURCES}
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Building embedded Rust provider edmp-provider-ytm (staticlib)"
         VERBATIM
