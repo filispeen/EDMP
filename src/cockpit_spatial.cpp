@@ -475,18 +475,15 @@ std::size_t FillCockpitSpatialLayout(
 void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
                               const wwise::AkTransform& listener,
                               const std::vector<ShipFrameCandidate>& candidates) noexcept {
-    constexpr float kMinAnchorAlignDot = 0.96f;  // ~16.2 deg max deviation from pilot forward
+    // Require strict ship-forward alignment (~10 deg) and never fall back to skewed emitters
+    // or bake in the listener's transient mid-freelook yaw angle at lock time.
+    constexpr float kMinAnchorAlignDot = 0.985f;
     constexpr float kAlignTieEpsilon = 0.005f;
 
     const wwise::AkVector lis_front =
         NormalizeOrFallback(listener.orientationFront, {0.0f, 0.0f, 1.0f});
     const wwise::AkVector lis_top =
         NormalizeOrFallback(listener.orientationTop, {0.0f, 1.0f, 0.0f});
-
-    auto project_horiz = [](const wwise::AkVector& v, const wwise::AkVector& up) noexcept {
-        const float d = Dot(v, up);
-        return NormalizeOrFallback({v.X - up.X * d, v.Y - up.Y * d, v.Z - up.Z * d}, v);
-    };
 
     const ShipFrameCandidate* chosen = nullptr;
 
@@ -548,20 +545,6 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
             const wwise::AkVector c_front =
                 NormalizeOrFallback(chosen->orientation_front, {0.0f, 0.0f, 1.0f});
             state.anchor_front_sign = (Dot(c_front, lis_front) >= 0.0f) ? 1.0f : -1.0f;
-            const wwise::AkVector signed_init{
-                c_front.X * state.anchor_front_sign,
-                c_front.Y * state.anchor_front_sign,
-                c_front.Z * state.anchor_front_sign,
-            };
-            const wwise::AkVector s_h = project_horiz(signed_init, lis_top);
-            const wwise::AkVector l_h = project_horiz(lis_front, lis_top);
-            const wwise::AkVector s_right =
-                NormalizeOrFallback(Cross(lis_top, s_h), {1.0f, 0.0f, 0.0f});
-            const float cos_off = std::clamp(Dot(s_h, l_h), -1.0f, 1.0f);
-            const float sin_off = std::clamp(Dot(s_right, l_h), -1.0f, 1.0f);
-            const float norm = std::hypot(cos_off, sin_off);
-            state.anchor_yaw_cos = (norm > 1e-6f) ? (cos_off / norm) : 1.0f;
-            state.anchor_yaw_sin = (norm > 1e-6f) ? (sin_off / norm) : 0.0f;
         }
     }
 
@@ -574,21 +557,11 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
             chosen->orientation_front.Y * state.anchor_front_sign,
             chosen->orientation_front.Z * state.anchor_front_sign,
         };
-        const wwise::AkVector s_h = project_horiz(signed_front, lis_top);
-        const wwise::AkVector s_right =
-            NormalizeOrFallback(Cross(lis_top, s_h), {1.0f, 0.0f, 0.0f});
-        const wwise::AkVector calibrated_front{
-            s_h.X * state.anchor_yaw_cos + s_right.X * state.anchor_yaw_sin,
-            s_h.Y * state.anchor_yaw_cos + s_right.Y * state.anchor_yaw_sin,
-            s_h.Z * state.anchor_yaw_cos + s_right.Z * state.anchor_yaw_sin,
-        };
-        BuildOrthonormalBasis(calibrated_front, lis_top, right, top, front);
+        BuildOrthonormalBasis(signed_front, lis_top, right, top, front);
         state.kind = CockpitAnchorKind::ShipFrame;
     } else {
         state.locked_anchor_go = wwise::AK_INVALID_GAME_OBJECT;
         state.anchor_front_sign = 1.0f;
-        state.anchor_yaw_cos = 1.0f;
-        state.anchor_yaw_sin = 0.0f;
         BuildOrthonormalBasis(lis_front, lis_top, right, top, front);
         state.kind = CockpitAnchorKind::ListenerFallback;
     }

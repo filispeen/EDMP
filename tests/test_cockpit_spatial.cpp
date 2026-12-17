@@ -760,38 +760,30 @@ void TestShipFrameAnchorRejectsSkewedAndCalibratesOffset() {
     EDMP_CHECK(state.kind == edmp::CockpitAnchorKind::ShipFrame);
     EDMP_CHECK(state.locked_anchor_go == aligned_far.game_obj);
 
-    // 3. Slightly offset emitter (10 deg left, |Dot|=0.985 >= 0.96) is calibrated to 0 deg at lock
-    edmp::ShipFrameCandidate slight_left{};
-    slight_left.game_obj = 0x3333ULL;
-    slight_left.dist_to_listener = 1.0f;
-    slight_left.emitter_yaw_span_deg = 0.0f;
-    slight_left.orientation_front = {-std::sin(10.0f * kDegToRad), 0.0f,
-                                     std::cos(10.0f * kDegToRad)};
+    // 3. Freelook snap-back regression: locking onto a true 0-deg ship emitter while the
+    //    camera is still passing through 8 deg mid-snap must NOT bake the 8-deg head angle
+    //    into the anchor; once camera finishes snapping to 0 deg, L/R must be 100% centered.
+    edmp::ShipFrameCandidate ship_nose{};
+    ship_nose.game_obj = 0x3333ULL;
+    ship_nose.dist_to_listener = 1.0f;
+    ship_nose.emitter_yaw_span_deg = 0.0f;
+    ship_nose.orientation_front = {0.0f, 0.0f, 1.0f};
 
     state = edmp::CockpitFrameAnchorState{};
-    edmp::UpdateCockpitFrameAnchor(state, listener, {slight_left});
+    listener.orientationFront = {-std::sin(8.0f * kDegToRad), 0.0f, std::cos(8.0f * kDegToRad)};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {ship_nose});
     EDMP_CHECK(state.kind == edmp::CockpitAnchorKind::ShipFrame);
-    EDMP_CHECK(state.locked_anchor_go == slight_left.game_obj);
-    const auto l_cal = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
-    const auto r_cal = edmp::ComputeSpeakerWorldTransform(state.basis, lr[1]);
-    EDMP_CHECK(Approx(l_cal.position.X, -1.05f, 2e-3f));
-    EDMP_CHECK(Approx(r_cal.position.X, 1.05f, 2e-3f));
-    EDMP_CHECK(Approx(l_cal.position.Z, 1.15f, 2e-3f));
-    EDMP_CHECK(Approx(r_cal.position.Z, 1.15f, 2e-3f));
+    EDMP_CHECK(state.locked_anchor_go == ship_nose.game_obj);
 
-    // Head turn 90 deg keeps calibrated speakers locked to ship frame
-    listener.orientationFront = {1.0f, 0.0f, 0.0f};
-    edmp::UpdateCockpitFrameAnchor(state, listener, {slight_left});
-    const auto l_head90 = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
-    EDMP_CHECK(Approx(l_head90.position.X, l_cal.position.X, 2e-3f));
-    EDMP_CHECK(Approx(l_head90.position.Z, l_cal.position.Z, 2e-3f));
-
-    // Ship turns +90 deg right -> calibrated forward rotates +90 deg to (+1, 0, 0)
-    slight_left.orientation_front = {std::cos(10.0f * kDegToRad), 0.0f,
-                                     std::sin(10.0f * kDegToRad)};
-    edmp::UpdateCockpitFrameAnchor(state, listener, {slight_left});
-    EDMP_CHECK(Approx(state.basis.orientationFront.X, 1.0f, 2e-3f));
-    EDMP_CHECK(Approx(state.basis.orientationFront.Z, 0.0f, 2e-3f));
+    // Camera finishes snapping straight ahead (0 deg): speakers must be strictly symmetric
+    listener.orientationFront = {0.0f, 0.0f, 1.0f};
+    edmp::UpdateCockpitFrameAnchor(state, listener, {ship_nose});
+    const auto l_snap = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
+    const auto r_snap = edmp::ComputeSpeakerWorldTransform(state.basis, lr[1]);
+    EDMP_CHECK(Approx(l_snap.position.X, -1.05f, 1e-4f));
+    EDMP_CHECK(Approx(r_snap.position.X, 1.05f, 1e-4f));
+    EDMP_CHECK(Approx(l_snap.position.Z, 1.15f, 1e-4f));
+    EDMP_CHECK(Approx(r_snap.position.Z, 1.15f, 1e-4f));
 }
 
 void TestSpatialLoudnessNormalizationAcrossModes() {

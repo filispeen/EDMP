@@ -93,10 +93,6 @@ enum class CockpitAnchorKind : std::uint8_t {
 struct CockpitFrameAnchorState {
     wwise::AkGameObjectID locked_anchor_go = wwise::AK_INVALID_GAME_OBJECT;
     float anchor_front_sign = 1.0f;
-    // Calibrated horizontal yaw rotation (cos/sin around listener up) from locked
-    // emitter's signed forward axis to the pilot's straight-ahead axis at lock time.
-    float anchor_yaw_cos = 1.0f;
-    float anchor_yaw_sin = 0.0f;
     bool valid = false;
     CockpitAnchorKind kind = CockpitAnchorKind::None;
     wwise::AkTransform basis{};
