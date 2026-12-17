@@ -252,11 +252,17 @@ struct AkVector {
 };
 static_assert(sizeof(AkVector) == 12, "AkVector must be 12 bytes");
 
+// Audiokinetic Wwise SDK AkTypes.h (2019.2-2021.1):
+// AkTransform stores orientationFront (0), orientationTop (12), position (24).
+// Verified against live Elite Dangerous 4.5.0.0 SetPosition snapshots.
 struct AkTransform {
-    AkVector position{};
     AkVector orientationFront{0.0f, 0.0f, 1.0f};
     AkVector orientationTop{0.0f, 1.0f, 0.0f};
+    AkVector position{};
 };
+static_assert(offsetof(AkTransform, orientationFront) == 0, "AkTransform::orientationFront offset");
+static_assert(offsetof(AkTransform, orientationTop) == 12, "AkTransform::orientationTop offset");
+static_assert(offsetof(AkTransform, position) == 24, "AkTransform::position offset");
 static_assert(sizeof(AkTransform) == 36, "AkTransform must be 36 bytes");
 
 struct AkAuxSendValue {

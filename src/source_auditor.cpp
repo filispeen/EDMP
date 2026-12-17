@@ -1259,6 +1259,18 @@ AuditorUiSnapshot SourceAuditor::BuildUiSnapshot(std::uint64_t now_ms, AuditorFi
                       if (a_has != b_has) {
                           return a_has;
                       }
+                      if (a_has) {
+                          const int a_bucket = static_cast<int>(a.dist_to_listener * 10.0f);
+                          const int b_bucket = static_cast<int>(b.dist_to_listener * 10.0f);
+                          if (a_bucket != b_bucket) {
+                              return a_bucket < b_bucket;
+                          }
+                      }
+                      const bool a_ev = a.last_event_id != 0u;
+                      const bool b_ev = b.last_event_id != 0u;
+                      if (a_ev != b_ev) {
+                          return a_ev;
+                      }
                       if (a_has && a.dist_to_listener != b.dist_to_listener) {
                           return a.dist_to_listener < b.dist_to_listener;
                       }

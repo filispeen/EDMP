@@ -373,7 +373,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     (void)ui->combo("Source Filter##edmp_aud_filter", &auditor_filter_idx, kFilterLabels, 3);
 
     const auto filter_mode = static_cast<AuditorFilterMode>(auditor_filter_idx);
-    const AuditorUiSnapshot aud = engine.GetAuditorSnapshot(filter_mode, 32u);
+    const AuditorUiSnapshot aud = engine.GetAuditorSnapshot(filter_mode, 64u);
 
     if (aud.solo_active || aud.muted_count > 0u || aud.bring_active || aud.ping_active) {
         std::snprintf(line, sizeof(line),
