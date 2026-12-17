@@ -231,6 +231,8 @@ public:
     static void RecordCapturedEmitterTransform(wwise::AkGameObjectID game_obj,
                                                const wwise::AkTransform& tf,
                                                std::uint64_t now_ms);
+    [[nodiscard]] static bool TryGetShipFrameCandidate(wwise::AkGameObjectID game_obj,
+                                                     ShipFrameCandidate& out);
     [[nodiscard]] static std::vector<ShipFrameCandidate> GetShipFrameCandidates(
         std::uint64_t now_ms, std::size_t max_results = 10u);
     [[nodiscard]] static EmitterOrientationSummary GetEmitterOrientationSummary(

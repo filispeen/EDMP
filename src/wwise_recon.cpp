@@ -2091,6 +2091,11 @@ void WwiseRecon::RecordCapturedEmitterTransform(wwise::AkGameObjectID game_obj,
     g_ship_frame_probe.OnEmitterTransform(game_obj, tf, now_ms);
 }
 
+bool WwiseRecon::TryGetShipFrameCandidate(wwise::AkGameObjectID game_obj,
+                                          ShipFrameCandidate& out) {
+    return g_ship_frame_probe.TryGetCandidate(game_obj, out);
+}
+
 std::vector<ShipFrameCandidate> WwiseRecon::GetShipFrameCandidates(std::uint64_t now_ms,
                                                                    std::size_t max_results) {
     return g_ship_frame_probe.GetCandidates(now_ms, max_results);

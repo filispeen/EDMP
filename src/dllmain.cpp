@@ -347,23 +347,25 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             std::filesystem::path newest_path;
             std::filesystem::file_time_type newest_mtime{};
             bool found_journal = false;
-            for (const auto& entry : std::filesystem::directory_iterator(journal_dir, ec)) {
-                if (ec) {
-                    break;
-                }
-                if (!entry.is_regular_file(ec)) {
-                    continue;
-                }
-                const auto fname = entry.path().filename().string();
-                if (fname.size() > 12u && fname.rfind("Journal.", 0u) == 0u &&
-                    fname.size() >= 4u && fname.compare(fname.size() - 4u, 4u, ".log") == 0) {
-                    const auto mt = entry.last_write_time(ec);
-                    if (!ec && (!found_journal || mt > newest_mtime)) {
-                        newest_mtime = mt;
-                        newest_path = entry.path();
-                        found_journal = true;
+            std::filesystem::directory_iterator it(
+                journal_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+            const std::filesystem::directory_iterator end_it;
+            while (!ec && it != end_it) {
+                std::error_code entry_ec;
+                if (it->is_regular_file(entry_ec) && !entry_ec) {
+                    const auto fname = it->path().filename().wstring();
+                    if (fname.size() > 12u && fname.rfind(L"Journal.", 0u) == 0u &&
+                        fname.compare(fname.size() - 4u, 4u, L".log") == 0) {
+                        std::error_code mt_ec;
+                        const auto mt = it->last_write_time(mt_ec);
+                        if (!mt_ec && (!found_journal || mt > newest_mtime)) {
+                            newest_mtime = mt;
+                            newest_path = it->path();
+                            found_journal = true;
+                        }
                     }
                 }
+                it.increment(ec);
             }
             if (found_journal &&
                 (!has_journal_mtime || newest_path != last_journal_path ||
@@ -372,13 +374,22 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 if (jfs.is_open()) {
                     const std::streamoff fsize = jfs.tellg();
                     if (fsize > 0) {
-                        constexpr std::streamoff kMaxTailBytes = 65536;
-                        const std::streamoff start_off =
-                            (fsize > kMaxTailBytes) ? (fsize - kMaxTailBytes) : 0;
-                        jfs.seekg(start_off, std::ios::beg);
-                        std::string tail(static_cast<std::size_t>(fsize - start_off), '\0');
+                        constexpr std::streamoff kChunkBytes = 65536;
+                        const std::streamoff tail_start =
+                            (fsize > kChunkBytes) ? (fsize - kChunkBytes) : 0;
+                        jfs.seekg(tail_start, std::ios::beg);
+                        std::string tail(static_cast<std::size_t>(fsize - tail_start), '\0');
                         jfs.read(tail.data(), static_cast<std::streamsize>(tail.size()));
-                        const std::string ship = ParseEliteJournalShipName(tail);
+                        std::string ship = ParseEliteJournalShipName(tail);
+                        if (ship.empty() && tail_start > 0) {
+                            jfs.clear();
+                            jfs.seekg(0, std::ios::beg);
+                            const std::streamoff head_len =
+                                std::min<std::streamoff>(fsize, kChunkBytes);
+                            std::string head(static_cast<std::size_t>(head_len), '\0');
+                            jfs.read(head.data(), static_cast<std::streamsize>(head.size()));
+                            ship = ParseEliteJournalShipName(head);
+                        }
                         if (!ship.empty()) {
                             g_engine.SyncShipName(ship);
                         }

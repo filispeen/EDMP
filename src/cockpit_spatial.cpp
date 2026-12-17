@@ -175,7 +175,7 @@ ShipClass ClassifyEliteShip(std::string_view ship_name) noexcept {
     if (s == "anaconda" || s == "cutter" || s == "empire_cutter" || s == "corvette" ||
         s == "federation_corvette" || s == "type9" || s == "type9_military" ||
         s == "lakon_type9" || s == "type10" || s == "lakon_type10" ||
-        s == "belugaliner" || s == "beluga" || s == "orca" || s == "type7" || s == "type8" ||
+        s == "belugaliner" || s == "beluga" || s == "orca" || s == "type7" ||
         s.find("panther") != std::string::npos) {
         return ShipClass::Wide;
     }
@@ -353,7 +353,12 @@ void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,
     // 1. Stick to the currently locked ship-frame GameObj while it remains valid.
     if (state.locked_anchor_go != wwise::AK_INVALID_GAME_OBJECT) {
         for (const auto& c : candidates) {
-            if (c.game_obj == state.locked_anchor_go && IsFiniteVec(c.orientation_front) &&
+            if (c.game_obj == state.locked_anchor_go &&
+                std::isfinite(c.dist_to_listener) &&
+                c.dist_to_listener <= ShipFrameOrientationProbe::kMaxCandidateDistMeters &&
+                std::isfinite(c.emitter_yaw_span_deg) &&
+                c.emitter_yaw_span_deg <= ShipFrameOrientationProbe::kMaxEmitterYawSpanDeg &&
+                IsFiniteVec(c.orientation_front) &&
                 Dot(c.orientation_front, c.orientation_front) > 1e-8f) {
                 chosen = &c;
                 break;

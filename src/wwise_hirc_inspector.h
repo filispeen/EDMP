@@ -87,6 +87,8 @@ public:
 
     [[nodiscard]] std::vector<ShipFrameCandidate> GetCandidates(std::uint64_t now_ms,
                                                                 std::size_t max_results = 10u) const;
+    [[nodiscard]] bool TryGetCandidate(wwise::AkGameObjectID game_obj,
+                                       ShipFrameCandidate& out) const;
     [[nodiscard]] EmitterOrientationSummary GetEmitterSummary(wwise::AkGameObjectID game_obj) const;
     [[nodiscard]] float ListenerYawSpanDeg() const noexcept;
 

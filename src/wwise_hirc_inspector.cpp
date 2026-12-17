@@ -575,6 +575,26 @@ std::vector<ShipFrameCandidate> ShipFrameOrientationProbe::GetCandidates(
     return out;
 }
 
+bool ShipFrameOrientationProbe::TryGetCandidate(wwise::AkGameObjectID game_obj,
+                                                ShipFrameCandidate& out) const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const auto it = emitters_.find(game_obj);
+    if (it == emitters_.end()) {
+        return false;
+    }
+    const EmitterState& st = it->second;
+    out = ShipFrameCandidate{};
+    out.game_obj = game_obj;
+    out.dist_to_listener = st.dist_to_listener;
+    out.listener_yaw_span_deg =
+        st.has_listener_ref ? (st.listener_max_rel_deg - st.listener_min_rel_deg) : 0.0f;
+    out.emitter_yaw_span_deg = st.max_rel_yaw_deg - st.min_rel_yaw_deg;
+    out.position = st.current_pos;
+    out.orientation_front = st.current_front;
+    out.last_seen_ms = st.last_seen_ms;
+    return true;
+}
+
 EmitterOrientationSummary ShipFrameOrientationProbe::GetEmitterSummary(
     wwise::AkGameObjectID game_obj) const {
     std::lock_guard<std::mutex> lk(mutex_);

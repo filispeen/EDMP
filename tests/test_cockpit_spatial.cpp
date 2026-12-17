@@ -27,6 +27,7 @@ struct MockSpatialWwise {
     std::set<edmp::wwise::AkGameObjectID> registered_gos;
     std::set<edmp::wwise::AkGameObjectID> listener_bound_gos;
     std::map<edmp::wwise::AkBankID, edmp::BankValidationSummary> loaded_banks;
+    std::set<std::uint32_t> loaded_hirc_bank_ids;
     std::map<edmp::wwise::AkPlayingID, edmp::wwise::AkGameObjectID> active_playing;
     std::map<edmp::wwise::AkGameObjectID, edmp::wwise::AkTransform> last_positions;
     std::map<edmp::wwise::AkGameObjectID, std::uint32_t> position_call_counts;
@@ -93,6 +94,10 @@ edmp::wwise::AKRESULT MockLoadBankMemoryCopy(const void* data, edmp::wwise::AkUI
     if (g_mock.fail_all_3d_banks && summary.has_spatial_3d) {
         return edmp::wwise::AK_Fail;
     }
+    if (g_mock.loaded_hirc_bank_ids.count(summary.bank_id) != 0u) {
+        return edmp::wwise::AK_BankAlreadyLoaded;
+    }
+    g_mock.loaded_hirc_bank_ids.insert(summary.bank_id);
     out_bank_id = g_mock.next_bank_id++;
     g_mock.loaded_banks[out_bank_id] = summary;
     return edmp::wwise::AK_Success;
@@ -100,7 +105,11 @@ edmp::wwise::AKRESULT MockLoadBankMemoryCopy(const void* data, edmp::wwise::AkUI
 
 edmp::wwise::AKRESULT MockUnloadBankById(edmp::wwise::AkBankID bank_id, const void*) {
     ++g_mock.unload_bank_calls;
-    g_mock.loaded_banks.erase(bank_id);
+    const auto it = g_mock.loaded_banks.find(bank_id);
+    if (it != g_mock.loaded_banks.end()) {
+        g_mock.loaded_hirc_bank_ids.erase(it->second.bank_id);
+        g_mock.loaded_banks.erase(it);
+    }
     return edmp::wwise::AK_Success;
 }
 
@@ -211,6 +220,7 @@ void TestShipClassifierAndJournalParser() {
     EDMP_CHECK(edmp::ClassifyEliteShip("Krait_MkII") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("Python") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("FerDeLance") == edmp::ShipClass::Medium);
+    EDMP_CHECK(edmp::ClassifyEliteShip("Type8") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("") == edmp::ShipClass::Medium);
 
     EDMP_CHECK(edmp::ClassifyEliteShip("Anaconda") == edmp::ShipClass::Wide);
@@ -524,6 +534,51 @@ void TestEngineSpatialFailOpenFallbackTo2DCockpit() {
     EDMP_CHECK(g_mock.active_playing.empty());
 }
 
+
+void TestEngineSpatialPlusSuitHelmetNoBankIdCollision() {
+    g_mock.Reset();
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::VirtualSurround6);
+    cfg.music_bus_id = edmp::EdmpEngine::kDefaultMusicBusId;
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(g_mock.active_playing.size() == 6u);
+    // Start a 2D bus immediately after 6 spatial Cockpit voices: must not collide on bank_id/HIRC IDs.
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Music, true));
+    EDMP_CHECK(g_mock.active_playing.size() == 7u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 7u);
+    EDMP_CHECK(g_mock.loaded_hirc_bank_ids.size() == 7u);
+
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.loaded_banks.empty());
+    EDMP_CHECK(g_mock.loaded_hirc_bank_ids.empty());
+}
+
+void TestEngineFailAll3DBanksFallsBackToSingle2DCockpit() {
+    g_mock.Reset();
+    g_mock.fail_all_3d_banks = true;
+
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    const auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::VirtualSurround6);
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    // Must roll back to 1 single base 2D Stereo Cockpit voice (never 6 stacked 2D Mono voices)
+    EDMP_CHECK(g_mock.active_playing.size() == 1u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 1u);
+    EDMP_CHECK(g_mock.active_playing.begin()->second ==
+               edmp::EdmpEngine::GameObjectIdForSlot(
+                   edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)));
+    const auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.active_cockpit_spatial_mode == edmp::CockpitSpatialMode::Off);
+    EDMP_CHECK(snap.spatial_voice_count == 0u);
+
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.loaded_banks.empty());
+    EDMP_CHECK(g_mock.active_playing.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -535,6 +590,8 @@ int main() {
     TestEngineCockpitStereoLrMutualExclusionAndReverb();
     TestEngineVirtualSurround6AndLfeDryContract();
     TestEngineSpatialFailOpenFallbackTo2DCockpit();
+    TestEngineSpatialPlusSuitHelmetNoBankIdCollision();
+    TestEngineFailAll3DBanksFallsBackToSingle2DCockpit();
     std::cout << "[PASS] stage11_cockpit_spatial\n";
     return 0;
 }

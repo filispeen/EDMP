@@ -692,6 +692,12 @@ void EdmpEngine::ResetAutoEnvStateLocked() noexcept {
             bus_aux_applied_sends_[s][i] = CapturedAuxSend{};
         }
     }
+    for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+        spatial_voices_[k].aux_applied_count = 0u;
+        for (std::uint32_t i = 0u; i < 4u; ++i) {
+            spatial_voices_[k].aux_applied_sends[i] = CapturedAuxSend{};
+        }
+    }
     for (std::uint32_t i = 0u; i < 4u; ++i) {
         auto_env_current_sends_[i] = CapturedAuxSend{};
         auto_env_active_bus_ids_atomic_[i].store(0u, std::memory_order_release);
@@ -1070,6 +1076,25 @@ bool EdmpEngine::StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode) {
         }
     }
 
+    if (api_.RegisterGameObjAnsi) {
+        for (std::size_t k = 0u; k < count; ++k) {
+            bool reg_ok = false;
+            for (std::size_t r = 0u; r < kTotalCockpitSpatialGameObjects; ++r) {
+                if (kAllCockpitSpatialGameObjects[r] == specs[k].game_obj) {
+                    reg_ok = spatial_game_obj_registered_[r];
+                    break;
+                }
+            }
+            if (!reg_ok) {
+                std::ostringstream oss;
+                oss << "EdmpEngine: spatial GameObj " << specs[k].name
+                    << " not registered -> falling back to 2D Cockpit";
+                WwiseRecon::LogLine(oss.str());
+                return false;
+            }
+        }
+    }
+
     const auto listener_tf = WwiseRecon::GetCapturedListenerTransform();
     if (listener_tf.valid) {
         const auto candidates = WwiseRecon::GetShipFrameCandidates(WwiseRecon::NowMonotonicMs(), 8u);
@@ -1110,11 +1135,16 @@ bool EdmpEngine::StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode) {
         params.attenuation_id ^= salt;
 
         const LoadedBankResult loaded = LoadRoutingBankWithFailOpenLocked(params);
-        if (!loaded.ok) {
+        if (!loaded.ok || (spec.is_spatial_3d && !loaded.used_spatial_3d)) {
+            if (loaded.ok && loaded.bank_id != wwise::AK_INVALID_BANK_ID) {
+                (void)UnloadRoutingBankLocked(loaded.bank_id);
+            }
             std::ostringstream oss;
-            oss << "EdmpEngine: spatial cockpit bank load failed for " << spec.name
-                << " AKRESULT=" << static_cast<int>(loaded.final_result)
-                << " -> rolling back to 2D Cockpit";
+            oss << "EdmpEngine: spatial 3D bank unavailable for " << spec.name
+                << " (ok=" << (loaded.ok ? 1 : 0)
+                << " 3d=" << (loaded.used_spatial_3d ? 1 : 0)
+                << " res3d=" << static_cast<int>(loaded.last_3d_result)
+                << ") -> rolling back to single 2D Cockpit voice";
             WwiseRecon::LogLine(oss.str());
             StopSpatialCockpitVoicesLocked();
             return false;
@@ -1206,7 +1236,7 @@ bool EdmpEngine::StartBase2DBusVoiceLocked(RoutingMode mode) {
     params.override_bus_id = bus_id;
     params.enable_game_aux_sends = true;
     params.param_bus_slot = static_cast<std::uint32_t>(slot);
-    const std::uint32_t gen = bank_generation_++;
+    const std::uint32_t gen = ++bank_generation_;
     if (gen > 0u) {
         const std::uint32_t salt = gen * 0x9E3779B1u;
         params.bank_id ^= salt;
@@ -1583,6 +1613,11 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
         } else {
             for (std::size_t s = 0u; s < kRoutingModeCount; ++s) {
                 api_.SetGameObjectAuxSendValues(GameObjectIdForSlot(s), nullptr, 0u);
+            }
+            for (std::size_t k = 0u; k < kTotalCockpitSpatialGameObjects; ++k) {
+                if (spatial_game_obj_registered_[k]) {
+                    api_.SetGameObjectAuxSendValues(kAllCockpitSpatialGameObjects[k], nullptr, 0u);
+                }
             }
         }
         cfg_.aux_send_enabled = false;
@@ -2176,8 +2211,34 @@ void EdmpEngine::SyncListenerPosition(const CapturedListenerTransformState& list
     }
 
     if (spatial_voice_count_ > 0u) {
-        SyncCockpitSpatialPositionsLocked(
-            listener_tf, WwiseRecon::GetShipFrameCandidates(WwiseRecon::NowMonotonicMs(), 8u));
+        auto candidates = WwiseRecon::GetShipFrameCandidates(WwiseRecon::NowMonotonicMs(), 8u);
+        if (cockpit_anchor_.locked_anchor_go != wwise::AK_INVALID_GAME_OBJECT) {
+            bool already_present = false;
+            for (const auto& c : candidates) {
+                if (c.game_obj == cockpit_anchor_.locked_anchor_go) {
+                    already_present = true;
+                    break;
+                }
+            }
+            if (!already_present) {
+                ShipFrameCandidate locked_cand{};
+                if (WwiseRecon::TryGetShipFrameCandidate(cockpit_anchor_.locked_anchor_go,
+                                                         locked_cand)) {
+                    candidates.push_back(locked_cand);
+                }
+            }
+        }
+        SyncCockpitSpatialPositionsLocked(listener_tf, candidates);
+        bool any_base_bus_active = false;
+        for (std::size_t s = 1u; s < kRoutingModeCount; ++s) {
+            if (playing_ids_[s] != wwise::AK_INVALID_PLAYING_ID) {
+                any_base_bus_active = true;
+                break;
+            }
+        }
+        if (!any_base_bus_active) {
+            return;
+        }
     }
 
     auto apply_pos_to_active = [&](const wwise::AkTransform& tf) -> bool {
