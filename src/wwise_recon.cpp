@@ -268,6 +268,22 @@ std::mutex g_game_ctx_mutex;
 edmp::CapturedGameAudioContext g_game_ctx{};
 std::mutex g_listener_tf_mutex;
 edmp::CapturedListenerTransformState g_listener_tf{};
+ShipFrameOrientationProbe g_ship_frame_probe;
+std::atomic<std::uint32_t> g_bkhd135_sound_budget{0u};
+std::atomic<std::uint32_t> g_bkhd135_atten_budget{0u};
+std::mutex g_bkhd135_cache_mutex;
+Bank3DSchemaInspection g_bkhd135_cached{};
+
+bool TryConsumeAtomicBudget(std::atomic<std::uint32_t>& budget) noexcept {
+    std::uint32_t cur = budget.load(std::memory_order_acquire);
+    while (cur > 0u) {
+        if (budget.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 constexpr std::uint32_t kIdCockpitAtmosphere = 0xBCF9566Fu;
 constexpr std::uint32_t kIdInsideVacuum = 0x66ED1701u;
@@ -767,6 +783,7 @@ wwise::AKRESULT Hook_LoadBankMemoryView(const void* data, wwise::AkUInt32 size,
                                         wwise::AkBankID& outBankId) {
     const auto res = g_orig_load_bank_view(data, size, outBankId);
     LogBankLoad("LoadBankMemoryView", data, size, outBankId, res);
+    WwiseRecon::TryCaptureBkhd135FromBankView(data, size);
     return res;
 }
 
@@ -775,6 +792,7 @@ wwise::AKRESULT Hook_LoadBankMemoryViewAsync(const void* data, wwise::AkUInt32 s
                                              wwise::AkBankID& outBankId) {
     const auto res = g_orig_load_bank_view_async(data, size, cb, cookie, outBankId);
     LogBankLoad("LoadBankMemoryView(Async)", data, size, outBankId, res);
+    WwiseRecon::TryCaptureBkhd135FromBankView(data, size);
     return res;
 }
 
@@ -867,7 +885,7 @@ wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
         if (listener != wwise::AK_INVALID_GAME_OBJECT && gameObj == listener) {
             WwiseRecon::RecordCapturedListenerTransform(gameObj, position, now_ms);
         } else {
-            WwiseRecon::RecordCapturedEmitterPosition(gameObj, position.position, now_ms);
+            WwiseRecon::RecordCapturedEmitterTransform(gameObj, position, now_ms);
         }
     }
     return res;
@@ -1134,6 +1152,14 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     ResetCapturedGameAudioContext();
     ResetCapturedListenerTransform();
     ResetTrackedGameObjects();
+    g_ship_frame_probe.Clear();
+    {
+        std::lock_guard<std::mutex> lk(g_bkhd135_cache_mutex);
+        g_bkhd135_cached = Bank3DSchemaInspection{};
+    }
+    const std::uint32_t initial_bkhd_budget = cfg.recon_enabled ? 2u : 0u;
+    g_bkhd135_sound_budget.store(initial_bkhd_budget, std::memory_order_release);
+    g_bkhd135_atten_budget.store(initial_bkhd_budget, std::memory_order_release);
 
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
@@ -1387,6 +1413,13 @@ void WwiseRecon::Uninstall() {
     ResetCapturedGameAudioContext();
     ResetCapturedListenerTransform();
     ResetTrackedGameObjects();
+    g_ship_frame_probe.Clear();
+    g_bkhd135_sound_budget.store(0u, std::memory_order_release);
+    g_bkhd135_atten_budget.store(0u, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(g_bkhd135_cache_mutex);
+        g_bkhd135_cached = Bank3DSchemaInspection{};
+    }
 }
 
 void WwiseRecon::LogLine(const std::string& line) {
@@ -1832,10 +1865,13 @@ void WwiseRecon::RecordCapturedListenerTransform(wwise::AkGameObjectID game_obj,
     if (IsEdmpOwnGameObject(game_obj) || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
         return;
     }
-    std::lock_guard<std::mutex> lk(g_listener_tf_mutex);
-    g_listener_tf.transform = tf;
-    g_listener_tf.updated_ms = now_ms;
-    g_listener_tf.valid = true;
+    {
+        std::lock_guard<std::mutex> lk(g_listener_tf_mutex);
+        g_listener_tf.transform = tf;
+        g_listener_tf.updated_ms = now_ms;
+        g_listener_tf.valid = true;
+    }
+    g_ship_frame_probe.OnListenerTransform(tf, now_ms);
 }
 
 edmp::CapturedListenerTransformState WwiseRecon::GetCapturedListenerTransform() {
@@ -1877,6 +1913,7 @@ void WwiseRecon::RecordGameObjUnregistered(wwise::AkGameObjectID game_obj) {
         g_env_emitters.erase(game_obj);
         g_emitter_positions.erase(game_obj);
     }
+    g_ship_frame_probe.OnUnregisterGameObj(game_obj);
 }
 
 void WwiseRecon::RecordAllGameObjUnregistered() {
@@ -1889,6 +1926,7 @@ void WwiseRecon::RecordAllGameObjUnregistered() {
         g_env_emitters.clear();
         g_emitter_positions.clear();
     }
+    g_ship_frame_probe.OnUnregisterAllGameObj();
 }
 
 std::size_t WwiseRecon::TrackedGameObjectCount() {
@@ -1904,6 +1942,120 @@ bool WwiseRecon::IsGameObjectTracked(wwise::AkGameObjectID game_obj) {
 void WwiseRecon::ResetTrackedGameObjects() {
     std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
     g_tracked_game_objects.clear();
+}
+
+void WwiseRecon::ArmBkhd135SchemaCapture(std::uint32_t max_samples) {
+    const std::uint32_t clamped = std::clamp(max_samples, 1u, 2u);
+    g_bkhd135_sound_budget.store(clamped, std::memory_order_release);
+    g_bkhd135_atten_budget.store(clamped, std::memory_order_release);
+    Bank3DSchemaInspection cached{};
+    {
+        std::lock_guard<std::mutex> lk(g_bkhd135_cache_mutex);
+        cached = g_bkhd135_cached;
+    }
+    LogLine("BKHD135_DUMP capture armed (budget=" + std::to_string(clamped) + ")");
+    if (cached.valid_bkhd_v135 && (cached.sound_3d.found || cached.attenuation.found)) {
+        for (const auto& line : FormatBkhd135SchemaDump(cached)) {
+            LogLine(line);
+        }
+    }
+}
+
+bool WwiseRecon::TryCaptureBkhd135FromBankView(const void* data, std::uint32_t size) {
+    const std::uint32_t sb = g_bkhd135_sound_budget.load(std::memory_order_acquire);
+    const std::uint32_t ab = g_bkhd135_atten_budget.load(std::memory_order_acquire);
+    if (sb == 0u && ab == 0u) {
+        return false;
+    }
+    const Bank3DSchemaInspection info = InspectBankMemoryFor3DSchema(data, size);
+    if (!info.valid_bkhd_v135) {
+        return false;
+    }
+
+    Bank3DSchemaInspection to_log{};
+    to_log.valid_bkhd_v135 = true;
+    to_log.bank_generator_version = info.bank_generator_version;
+    to_log.bank_id = info.bank_id;
+    to_log.hirc_object_count = info.hirc_object_count;
+
+    bool logged_any = false;
+    if (info.sound_3d.found && TryConsumeAtomicBudget(g_bkhd135_sound_budget)) {
+        to_log.sound_3d = info.sound_3d;
+        logged_any = true;
+    }
+    if (info.attenuation.found && TryConsumeAtomicBudget(g_bkhd135_atten_budget)) {
+        to_log.attenuation = info.attenuation;
+        logged_any = true;
+    }
+    if (!logged_any) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_bkhd135_cache_mutex);
+        g_bkhd135_cached.valid_bkhd_v135 = true;
+        g_bkhd135_cached.bank_generator_version = info.bank_generator_version;
+        g_bkhd135_cached.bank_id = info.bank_id;
+        if (to_log.sound_3d.found) {
+            g_bkhd135_cached.sound_3d = to_log.sound_3d;
+        }
+        if (to_log.attenuation.found) {
+            g_bkhd135_cached.attenuation = to_log.attenuation;
+        }
+    }
+
+    for (const auto& line : FormatBkhd135SchemaDump(to_log)) {
+        LogLine(line);
+    }
+    return true;
+}
+
+bool WwiseRecon::HasCapturedBkhd135Schema() noexcept {
+    std::lock_guard<std::mutex> lk(g_bkhd135_cache_mutex);
+    return g_bkhd135_cached.valid_bkhd_v135 &&
+           (g_bkhd135_cached.sound_3d.found || g_bkhd135_cached.attenuation.found);
+}
+
+void WwiseRecon::RecordCapturedEmitterTransform(wwise::AkGameObjectID game_obj,
+                                                const wwise::AkTransform& tf,
+                                                std::uint64_t now_ms) {
+    RecordCapturedEmitterPosition(game_obj, tf.position, now_ms);
+    g_ship_frame_probe.OnEmitterTransform(game_obj, tf, now_ms);
+}
+
+std::vector<ShipFrameCandidate> WwiseRecon::GetShipFrameCandidates(std::uint64_t now_ms,
+                                                                   std::size_t max_results) {
+    return g_ship_frame_probe.GetCandidates(now_ms, max_results);
+}
+
+EmitterOrientationSummary WwiseRecon::GetEmitterOrientationSummary(
+    wwise::AkGameObjectID game_obj) {
+    return g_ship_frame_probe.GetEmitterSummary(game_obj);
+}
+
+std::size_t WwiseRecon::DumpShipFrameCandidates(std::uint64_t now_ms) {
+    const std::uint64_t ts = (now_ms != 0u) ? now_ms : NowMs();
+    const auto candidates = g_ship_frame_probe.GetCandidates(ts, 10u);
+    const float listener_span = g_ship_frame_probe.ListenerYawSpanDeg();
+
+    std::ostringstream hdr;
+    hdr << "ShipFrameCandidates count=" << candidates.size() << " listenerYawSpanDeg="
+        << std::fixed << std::setprecision(1) << listener_span;
+    LogLine(hdr.str());
+
+    for (std::size_t i = 0u; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        std::ostringstream oss;
+        oss << "  ShipFrameCandidate[" << i << "] gameObj=0x" << std::hex << c.game_obj << std::dec
+            << std::fixed << std::setprecision(2) << " dist=" << c.dist_to_listener
+            << "m lisYawSpan=" << std::setprecision(1) << c.listener_yaw_span_deg
+            << "deg emitYawSpan=" << c.emitter_yaw_span_deg << "deg pos=(" << std::setprecision(2)
+            << c.position.X << "," << c.position.Y << "," << c.position.Z << ") front=("
+            << c.orientation_front.X << "," << c.orientation_front.Y << ","
+            << c.orientation_front.Z << ")";
+        LogLine(oss.str());
+    }
+    return candidates.size();
 }
 
 std::uint64_t WwiseRecon::NowMonotonicMs() noexcept { return NowMs(); }

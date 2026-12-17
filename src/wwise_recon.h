@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "wwise_api.h"
+#include "wwise_hirc_inspector.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -218,6 +219,21 @@ public:
     [[nodiscard]] static std::size_t TrackedGameObjectCount();
     [[nodiscard]] static bool IsGameObjectTracked(wwise::AkGameObjectID game_obj);
     static void ResetTrackedGameObjects();
+
+    // BKHD v135 one-shot/bounded 3D schema capture (Hypothesis 1).
+    static void ArmBkhd135SchemaCapture(std::uint32_t max_samples = 1u);
+    static bool TryCaptureBkhd135FromBankView(const void* data, std::uint32_t size);
+    [[nodiscard]] static bool HasCapturedBkhd135Schema() noexcept;
+
+    // Ship-frame orientation probe (Hypothesis 3).
+    static void RecordCapturedEmitterTransform(wwise::AkGameObjectID game_obj,
+                                               const wwise::AkTransform& tf,
+                                               std::uint64_t now_ms);
+    [[nodiscard]] static std::vector<ShipFrameCandidate> GetShipFrameCandidates(
+        std::uint64_t now_ms, std::size_t max_results = 10u);
+    [[nodiscard]] static EmitterOrientationSummary GetEmitterOrientationSummary(
+        wwise::AkGameObjectID game_obj);
+    static std::size_t DumpShipFrameCandidates(std::uint64_t now_ms = 0u);
 
     [[nodiscard]] static std::uint64_t NowMonotonicMs() noexcept;
 };

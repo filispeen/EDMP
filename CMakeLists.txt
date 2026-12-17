@@ -22,6 +22,7 @@ option(EDMP_ENABLE_LTCG "Enable MSVC Whole Program Optimization (/GL + /LTCG) fo
 add_library(edmp_core STATIC
     src/config.cpp
     src/wwise_api.cpp
+    src/wwise_hirc_inspector.cpp
     src/wwise_recon.cpp
     src/ipc_audio_receiver.cpp
     src/audio_source_plugin.cpp
@@ -162,4 +163,5 @@ if(EDMP_BUILD_TESTS)
         edmp_add_test(test_stage5 stage5_edpe_plugin_abi tests/test_stage5.cpp src/dllmain.cpp)
     endif()
     edmp_add_test(test_stage6_recon stage6_recon_abi_and_hooks tests/test_stage6_recon.cpp)
+    edmp_add_test(test_hirc_inspector stage7_hirc_inspector_and_ship_frame tests/test_hirc_inspector.cpp)
 endif()
