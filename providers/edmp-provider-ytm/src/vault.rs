@@ -190,7 +190,7 @@ fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
+    use windows_sys::Win32::Foundation::LocalFree;
 
     const ENTROPY: &[u8] = b"EDMP-ProviderVault-v1:ytm";
     let in_blob = CRYPT_INTEGER_BLOB {
@@ -233,7 +233,7 @@ fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
+    use windows_sys::Win32::Foundation::LocalFree;
 
     const ENTROPY: &[u8] = b"EDMP-ProviderVault-v1:ytm";
     let in_blob = CRYPT_INTEGER_BLOB {
