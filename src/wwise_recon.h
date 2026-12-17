@@ -12,6 +12,20 @@
 
 namespace edmp {
 
+using wwise::IsEdmpOwnGameObject;
+
+// Original (unhooked / MinHook trampoline) Wwise API pointers for reentrancy-safe calls.
+struct WwiseTrampolines {
+    WwiseApi::FnPostEventById PostEventById = nullptr;
+    WwiseApi::FnStopPlayingID StopPlayingID = nullptr;
+    WwiseApi::FnExecuteActionOnEventById ExecuteActionOnEventById = nullptr;
+    WwiseApi::FnStopAll StopAll = nullptr;
+    WwiseApi::FnSetPosition SetPosition = nullptr;
+    WwiseApi::FnSetMultiplePositions SetMultiplePositions = nullptr;
+    WwiseApi::FnSetGameObjectOutputBusVolume SetGameObjectOutputBusVolume = nullptr;
+    WwiseApi::FnSetObjectObstructionAndOcclusion SetObjectObstructionAndOcclusion = nullptr;
+};
+
 struct BkhdHeader {
     std::uint32_t chunk_size = 0;
     std::uint32_t bank_generator_version = 0;
@@ -192,6 +206,18 @@ public:
                                                 std::uint64_t now_ms);
     [[nodiscard]] static edmp::CapturedListenerTransformState GetCapturedListenerTransform();
     static void ResetCapturedListenerTransform();
+
+    // Returns original (g_orig_* trampoline) pointers for reentrancy-safe Wwise calls.
+    [[nodiscard]] static WwiseTrampolines GetOriginalTrampolines() noexcept;
+
+    // Always-active O(1) GameObject lifecycle tracking (handles 0x4c0 pool reuse cleanly).
+    static void RecordGameObjRegistered(wwise::AkGameObjectID game_obj, const char* name,
+                                        std::uint64_t now_ms);
+    static void RecordGameObjUnregistered(wwise::AkGameObjectID game_obj);
+    static void RecordAllGameObjUnregistered();
+    [[nodiscard]] static std::size_t TrackedGameObjectCount();
+    [[nodiscard]] static bool IsGameObjectTracked(wwise::AkGameObjectID game_obj);
+    static void ResetTrackedGameObjects();
 
     [[nodiscard]] static std::uint64_t NowMonotonicMs() noexcept;
 };

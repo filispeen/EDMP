@@ -237,11 +237,11 @@ std::uint64_t g_last_flush_ms = 0u;
 std::string g_last_log_message;
 std::uint64_t g_last_log_repeat_count = 0u;
 std::atomic<wwise::AkGameObjectID> g_captured_listener_id{wwise::AK_INVALID_GAME_OBJECT};
-constexpr wwise::AkGameObjectID kEdmpOwnGameObjectId = 0x45444D5000000001ULL;
-constexpr bool IsEdmpOwnGameObject(wwise::AkGameObjectID game_obj) noexcept {
-    return game_obj >= kEdmpOwnGameObjectId &&
-           game_obj < (kEdmpOwnGameObjectId + kRoutingModeCount);
-}
+std::mutex g_trampoline_mutex;
+WwiseTrampolines g_published_trampolines{};
+std::mutex g_lifecycle_mutex;
+constexpr std::size_t kMaxTrackedGameObjects = 4096u;
+std::unordered_set<wwise::AkGameObjectID> g_tracked_game_objects;
 std::atomic<bool> g_observed_game_event{false};
 std::atomic<std::uint32_t> g_captured_bank_version{0u};
 std::mutex g_bus_set_mutex;
@@ -432,6 +432,11 @@ enum ReconKind : std::uint8_t {
     kLoadBankAnsi = 16,
     kLoadBankWide = 17,
     kLoadBankId = 18,
+    kRegisterGameObj = 19,
+    kUnregisterGameObj = 20,
+    kUnregisterAllGameObj = 21,
+    kExecuteActionOnEvent = 22,
+    kStopAll = 23,
 };
 
 WwiseApi::FnPostEventById g_orig_post_event_id = nullptr;
@@ -457,6 +462,14 @@ WwiseApi::FnLoadBankAnsi g_orig_load_bank_ansi = nullptr;
 WwiseApi::FnLoadBankAnsiAsync g_orig_load_bank_ansi_async = nullptr;
 WwiseApi::FnLoadBankWide g_orig_load_bank_wide = nullptr;
 WwiseApi::FnLoadBankId g_orig_load_bank_id = nullptr;
+WwiseApi::FnRegisterGameObj g_orig_register_game_obj = nullptr;
+WwiseApi::FnRegisterGameObjAnsi g_orig_register_game_obj_ansi = nullptr;
+WwiseApi::FnUnregisterGameObj g_orig_unregister_game_obj = nullptr;
+WwiseApi::FnUnregisterAllGameObj g_orig_unregister_all_game_obj = nullptr;
+WwiseApi::FnSetGameObjectOutputBusVolume g_orig_set_game_obj_output_bus_vol = nullptr;
+WwiseApi::FnSetObjectObstructionAndOcclusion g_orig_set_obj_obstruction_occlusion = nullptr;
+WwiseApi::FnExecuteActionOnEventById g_orig_execute_action_on_event_id = nullptr;
+WwiseApi::FnStopAll g_orig_stop_all = nullptr;
 
 std::vector<void*> g_hooked_targets;
 bool g_mh_initialized = false;
@@ -863,7 +876,7 @@ wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
 wwise::AKRESULT Hook_SetMultiplePositions(wwise::AkGameObjectID gameObj,
                                           const wwise::AkTransform* positions,
                                           wwise::AkUInt16 numPositions,
-                                          wwise::AkInt32 multiPosType) {
+                                          wwise::MultiPositionType multiPosType) {
     const auto res =
         g_orig_set_multiple_positions(gameObj, positions, numPositions, multiPosType);
     if (res == wwise::AK_Success && positions && numPositions > 0u &&
@@ -950,6 +963,133 @@ wwise::AKRESULT Hook_LoadBankId(wwise::AkBankID bankId) {
     return res;
 }
 
+wwise::AKRESULT Hook_RegisterGameObj(wwise::AkGameObjectID gameObj) {
+    const auto res = g_orig_register_game_obj(gameObj);
+    if (res == wwise::AK_Success && !IsEdmpOwnGameObject(gameObj)) {
+        WwiseRecon::RecordGameObjRegistered(gameObj, nullptr, NowMs());
+    }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
+        return res;
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kRegisterGameObj, 0u, 0u, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "RegisterGameObj gameObj=0x" << std::hex << gameObj << " -> AKRESULT=" << std::dec
+            << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_RegisterGameObjAnsi(wwise::AkGameObjectID gameObj, const char* name) {
+    const auto res = g_orig_register_game_obj_ansi(gameObj, name);
+    if (res == wwise::AK_Success && !IsEdmpOwnGameObject(gameObj)) {
+        WwiseRecon::RecordGameObjRegistered(gameObj, name, NowMs());
+    }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
+        return res;
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const std::uint32_t name_hash = name ? WwiseFnv1_32(name) : 0u;
+    const auto d = g_dedup.Check({kRegisterGameObj, name_hash, 1u, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "RegisterGameObj(ANSI) gameObj=0x" << std::hex << gameObj << " name=\""
+            << (name ? name : "<null>") << "\" -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_UnregisterGameObj(wwise::AkGameObjectID gameObj) {
+    const auto res = g_orig_unregister_game_obj(gameObj);
+    if (!IsEdmpOwnGameObject(gameObj)) {
+        WwiseRecon::RecordGameObjUnregistered(gameObj);
+    }
+    if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
+        return res;
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kUnregisterGameObj, 0u, 0u, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "UnregisterGameObj gameObj=0x" << std::hex << gameObj << " -> AKRESULT=" << std::dec
+            << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_UnregisterAllGameObj() {
+    const auto res = g_orig_unregister_all_game_obj();
+    WwiseRecon::RecordAllGameObjUnregistered();
+    if (!g_verbose_hooks.load(std::memory_order_relaxed)) {
+        return res;
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kUnregisterAllGameObj, 0u, 0u, 0u}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "UnregisterAllGameObj -> AKRESULT=" << std::dec << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+wwise::AKRESULT Hook_SetGameObjectOutputBusVolume(wwise::AkGameObjectID emitterObjId,
+                                                  wwise::AkGameObjectID listenerObjId,
+                                                  wwise::AkReal32 controlValue) {
+    return g_orig_set_game_obj_output_bus_vol(emitterObjId, listenerObjId, controlValue);
+}
+
+wwise::AKRESULT Hook_SetObjectObstructionAndOcclusion(wwise::AkGameObjectID emitterObjId,
+                                                      wwise::AkGameObjectID listenerObjId,
+                                                      wwise::AkReal32 obstructionLevel,
+                                                      wwise::AkReal32 occlusionLevel) {
+    return g_orig_set_obj_obstruction_occlusion(emitterObjId, listenerObjId, obstructionLevel,
+                                                occlusionLevel);
+}
+
+wwise::AKRESULT Hook_ExecuteActionOnEventById(wwise::AkUniqueID eventId,
+                                              wwise::AkActionOnEventType actionType,
+                                              wwise::AkGameObjectID gameObj,
+                                              wwise::AkTimeMs transitionDuration,
+                                              wwise::AkCurveInterpolation fadeCurve,
+                                              wwise::AkPlayingID playingId) {
+    const auto res = g_orig_execute_action_on_event_id(eventId, actionType, gameObj,
+                                                       transitionDuration, fadeCurve, playingId);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
+        return res;
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check(
+        {kExecuteActionOnEvent, eventId, static_cast<std::uint32_t>(actionType), gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "ExecuteActionOnEvent(ID) event=0x" << std::hex << eventId
+            << " action=" << std::dec << static_cast<int>(actionType) << " gameObj=0x" << std::hex
+            << gameObj << " playingId=" << std::dec << playingId
+            << " -> AKRESULT=" << static_cast<int>(res);
+        WriteLogLocked(oss.str());
+    }
+    return res;
+}
+
+void Hook_StopAll(wwise::AkGameObjectID gameObj) {
+    g_orig_stop_all(gameObj);
+    if (!g_verbose_hooks.load(std::memory_order_relaxed) || IsEdmpOwnGameObject(gameObj)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    const auto d = g_dedup.Check({kStopAll, 0u, 0u, gameObj}, NowMs());
+    if (d.should_log) {
+        std::ostringstream oss;
+        oss << "StopAll gameObj=0x" << std::hex << gameObj;
+        WriteLogLocked(oss.str());
+    }
+}
+
 template <typename Fn>
 void TryHook(Fn target, Fn detour, Fn* original, const char* label,
              std::vector<std::string>& log_lines) {
@@ -993,6 +1133,7 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     ResetCapturedEmitterPositions();
     ResetCapturedGameAudioContext();
     ResetCapturedListenerTransform();
+    ResetTrackedGameObjects();
 
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
@@ -1027,7 +1168,7 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     g_mh_initialized = (mh_init == MH_OK);
     // Install hooks without holding g_log_mutex to avoid MinHook thread-freeze deadlock.
     std::vector<std::string> hook_logs;
-    hook_logs.reserve(24u);
+    hook_logs.reserve(32u);
     TryHook(api.PostEventById, &Hook_PostEventById, &g_orig_post_event_id, "PostEvent(ID)",
             hook_logs);
     TryHook(api.PostEventByAnsi, &Hook_PostEventByAnsi, &g_orig_post_event_ansi,
@@ -1071,6 +1212,21 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     TryHook(api.LoadBankWide, &Hook_LoadBankWide, &g_orig_load_bank_wide, "LoadBank(Wide)",
             hook_logs);
     TryHook(api.LoadBankId, &Hook_LoadBankId, &g_orig_load_bank_id, "LoadBank(ID)", hook_logs);
+    TryHook(api.RegisterGameObj, &Hook_RegisterGameObj, &g_orig_register_game_obj,
+            "RegisterGameObj", hook_logs);
+    TryHook(api.RegisterGameObjAnsi, &Hook_RegisterGameObjAnsi, &g_orig_register_game_obj_ansi,
+            "RegisterGameObj(ANSI)", hook_logs);
+    TryHook(api.UnregisterGameObj, &Hook_UnregisterGameObj, &g_orig_unregister_game_obj,
+            "UnregisterGameObj", hook_logs);
+    TryHook(api.UnregisterAllGameObj, &Hook_UnregisterAllGameObj, &g_orig_unregister_all_game_obj,
+            "UnregisterAllGameObj", hook_logs);
+    TryHook(api.SetGameObjectOutputBusVolume, &Hook_SetGameObjectOutputBusVolume,
+            &g_orig_set_game_obj_output_bus_vol, "SetGameObjectOutputBusVolume", hook_logs);
+    TryHook(api.SetObjectObstructionAndOcclusion, &Hook_SetObjectObstructionAndOcclusion,
+            &g_orig_set_obj_obstruction_occlusion, "SetObjectObstructionAndOcclusion", hook_logs);
+    TryHook(api.ExecuteActionOnEventById, &Hook_ExecuteActionOnEventById,
+            &g_orig_execute_action_on_event_id, "ExecuteActionOnEvent(ID)", hook_logs);
+    TryHook(api.StopAll, &Hook_StopAll, &g_orig_stop_all, "StopAll", hook_logs);
     {
         std::lock_guard<std::mutex> lk(g_log_mutex);
         for (const auto& line : hook_logs) {
@@ -1082,6 +1238,37 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
     LogLine("MinHook not linked in this build; recon hooks skipped (log-only mode)");
 #endif
 
+    {
+        WwiseTrampolines published{};
+#if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
+        published.PostEventById = g_orig_post_event_id ? g_orig_post_event_id : api.PostEventById;
+        published.StopPlayingID = api.StopPlayingID;
+        published.ExecuteActionOnEventById = g_orig_execute_action_on_event_id
+                                                 ? g_orig_execute_action_on_event_id
+                                                 : api.ExecuteActionOnEventById;
+        published.StopAll = g_orig_stop_all ? g_orig_stop_all : api.StopAll;
+        published.SetPosition = g_orig_set_position ? g_orig_set_position : api.SetPosition;
+        published.SetMultiplePositions =
+            g_orig_set_multiple_positions ? g_orig_set_multiple_positions : api.SetMultiplePositions;
+        published.SetGameObjectOutputBusVolume = g_orig_set_game_obj_output_bus_vol
+                                                     ? g_orig_set_game_obj_output_bus_vol
+                                                     : api.SetGameObjectOutputBusVolume;
+        published.SetObjectObstructionAndOcclusion = g_orig_set_obj_obstruction_occlusion
+                                                         ? g_orig_set_obj_obstruction_occlusion
+                                                         : api.SetObjectObstructionAndOcclusion;
+#else
+        published.PostEventById = api.PostEventById;
+        published.StopPlayingID = api.StopPlayingID;
+        published.ExecuteActionOnEventById = api.ExecuteActionOnEventById;
+        published.StopAll = api.StopAll;
+        published.SetPosition = api.SetPosition;
+        published.SetMultiplePositions = api.SetMultiplePositions;
+        published.SetGameObjectOutputBusVolume = api.SetGameObjectOutputBusVolume;
+        published.SetObjectObstructionAndOcclusion = api.SetObjectObstructionAndOcclusion;
+#endif
+        std::lock_guard<std::mutex> lk(g_trampoline_mutex);
+        g_published_trampolines = published;
+    }
     g_installed.store(true, std::memory_order_release);
     return true;
 }
@@ -1123,6 +1310,10 @@ void WwiseRecon::Uninstall() {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
+    {
+        std::lock_guard<std::mutex> lk(g_trampoline_mutex);
+        g_published_trampolines = WwiseTrampolines{};
+    }
 
 #if defined(_WIN32) && defined(EDMP_HAS_MINHOOK)
     for (void* target : g_hooked_targets) {
@@ -1132,6 +1323,40 @@ void WwiseRecon::Uninstall() {
         MH_RemoveHook(target);
     }
     g_hooked_targets.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_trampoline_mutex);
+        g_orig_post_event_id = nullptr;
+    g_orig_post_event_ansi = nullptr;
+    g_orig_set_rtpc_id = nullptr;
+    g_orig_set_rtpc_ansi = nullptr;
+    g_orig_set_state_id = nullptr;
+    g_orig_set_state_ansi = nullptr;
+    g_orig_set_switch_id = nullptr;
+    g_orig_set_switch_ansi = nullptr;
+    g_orig_set_aux_sends = nullptr;
+    g_orig_load_bank_copy = nullptr;
+    g_orig_load_bank_copy_async = nullptr;
+    g_orig_load_bank_view = nullptr;
+    g_orig_load_bank_view_async = nullptr;
+    g_orig_set_default_listeners = nullptr;
+    g_orig_add_default_listener = nullptr;
+    g_orig_set_listeners = nullptr;
+    g_orig_add_listener = nullptr;
+    g_orig_set_position = nullptr;
+    g_orig_set_multiple_positions = nullptr;
+    g_orig_load_bank_ansi = nullptr;
+    g_orig_load_bank_ansi_async = nullptr;
+    g_orig_load_bank_wide = nullptr;
+    g_orig_load_bank_id = nullptr;
+    g_orig_register_game_obj = nullptr;
+    g_orig_register_game_obj_ansi = nullptr;
+    g_orig_unregister_game_obj = nullptr;
+    g_orig_unregister_all_game_obj = nullptr;
+    g_orig_set_game_obj_output_bus_vol = nullptr;
+    g_orig_set_obj_obstruction_occlusion = nullptr;
+    g_orig_execute_action_on_event_id = nullptr;
+        g_orig_stop_all = nullptr;
+    }
     if (g_mh_initialized) {
         MH_Uninitialize();
         g_mh_initialized = false;
@@ -1161,6 +1386,7 @@ void WwiseRecon::Uninstall() {
     ResetCapturedEmitterPositions();
     ResetCapturedGameAudioContext();
     ResetCapturedListenerTransform();
+    ResetTrackedGameObjects();
 }
 
 void WwiseRecon::LogLine(const std::string& line) {
@@ -1620,6 +1846,64 @@ edmp::CapturedListenerTransformState WwiseRecon::GetCapturedListenerTransform() 
 void WwiseRecon::ResetCapturedListenerTransform() {
     std::lock_guard<std::mutex> lk(g_listener_tf_mutex);
     g_listener_tf = edmp::CapturedListenerTransformState{};
+}
+
+WwiseTrampolines WwiseRecon::GetOriginalTrampolines() noexcept {
+    std::lock_guard<std::mutex> lk(g_trampoline_mutex);
+    return g_published_trampolines;
+}
+
+void WwiseRecon::RecordGameObjRegistered(wwise::AkGameObjectID game_obj, const char* /*name*/,
+                                         std::uint64_t /*now_ms*/) {
+    if (IsEdmpOwnGameObject(game_obj) || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    if (g_tracked_game_objects.size() < kMaxTrackedGameObjects) {
+        g_tracked_game_objects.insert(game_obj);
+    }
+}
+
+void WwiseRecon::RecordGameObjUnregistered(wwise::AkGameObjectID game_obj) {
+    if (IsEdmpOwnGameObject(game_obj) || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+        g_tracked_game_objects.erase(game_obj);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_env_aux_mutex);
+        g_env_emitters.erase(game_obj);
+        g_emitter_positions.erase(game_obj);
+    }
+}
+
+void WwiseRecon::RecordAllGameObjUnregistered() {
+    {
+        std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+        g_tracked_game_objects.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_env_aux_mutex);
+        g_env_emitters.clear();
+        g_emitter_positions.clear();
+    }
+}
+
+std::size_t WwiseRecon::TrackedGameObjectCount() {
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    return g_tracked_game_objects.size();
+}
+
+bool WwiseRecon::IsGameObjectTracked(wwise::AkGameObjectID game_obj) {
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    return g_tracked_game_objects.find(game_obj) != g_tracked_game_objects.end();
+}
+
+void WwiseRecon::ResetTrackedGameObjects() {
+    std::lock_guard<std::mutex> lk(g_lifecycle_mutex);
+    g_tracked_game_objects.clear();
 }
 
 std::uint64_t WwiseRecon::NowMonotonicMs() noexcept { return NowMs(); }

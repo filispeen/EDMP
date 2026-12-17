@@ -67,10 +67,18 @@ struct WwiseApi {
                                                      wwise::AkPlayingID);
     using FnStopPlayingID = void (*)(wwise::AkPlayingID, wwise::AkTimeMs,
                                      wwise::AkCurveInterpolation);
+    using FnExecuteActionOnEventById = wwise::AKRESULT (*)(wwise::AkUniqueID,
+                                                           wwise::AkActionOnEventType,
+                                                           wwise::AkGameObjectID, wwise::AkTimeMs,
+                                                           wwise::AkCurveInterpolation,
+                                                           wwise::AkPlayingID);
+    using FnStopAll = void (*)(wwise::AkGameObjectID);
 
     // Game objects, listeners, spatialization & bus routing
+    using FnRegisterGameObj = wwise::AKRESULT (*)(wwise::AkGameObjectID);
     using FnRegisterGameObjAnsi = wwise::AKRESULT (*)(wwise::AkGameObjectID, const char*);
     using FnUnregisterGameObj = wwise::AKRESULT (*)(wwise::AkGameObjectID);
+    using FnUnregisterAllGameObj = wwise::AKRESULT (*)();
     using FnSetDefaultListeners = wwise::AKRESULT (*)(const wwise::AkGameObjectID*,
                                                       wwise::AkUInt32);
     using FnAddDefaultListener = wwise::AKRESULT (*)(wwise::AkGameObjectID);
@@ -81,10 +89,17 @@ struct WwiseApi {
     using FnSetPosition = wwise::AKRESULT (*)(wwise::AkGameObjectID, const wwise::AkTransform&);
     using FnSetMultiplePositions = wwise::AKRESULT (*)(wwise::AkGameObjectID,
                                                        const wwise::AkTransform*, wwise::AkUInt16,
-                                                       wwise::AkInt32);
+                                                       wwise::MultiPositionType);
     using FnSetGameObjectAuxSendValues = wwise::AKRESULT (*)(wwise::AkGameObjectID,
                                                              wwise::AkAuxSendValue*,
                                                              wwise::AkUInt32);
+    using FnSetGameObjectOutputBusVolume = wwise::AKRESULT (*)(wwise::AkGameObjectID,
+                                                               wwise::AkGameObjectID,
+                                                               wwise::AkReal32);
+    using FnSetObjectObstructionAndOcclusion = wwise::AKRESULT (*)(wwise::AkGameObjectID,
+                                                                   wwise::AkGameObjectID,
+                                                                   wwise::AkReal32,
+                                                                   wwise::AkReal32);
     using FnSetBusEffectByAnsi = wwise::AKRESULT (*)(const char*, wwise::AkUInt32,
                                                      wwise::AkUniqueID);
 
@@ -136,8 +151,12 @@ struct WwiseApi {
     FnPostEventById PostEventById = nullptr;
     FnPostEventByAnsi PostEventByAnsi = nullptr;
     FnStopPlayingID StopPlayingID = nullptr;
+    FnExecuteActionOnEventById ExecuteActionOnEventById = nullptr;
+    FnStopAll StopAll = nullptr;
+    FnRegisterGameObj RegisterGameObj = nullptr;
     FnRegisterGameObjAnsi RegisterGameObjAnsi = nullptr;
     FnUnregisterGameObj UnregisterGameObj = nullptr;
+    FnUnregisterAllGameObj UnregisterAllGameObj = nullptr;
     FnSetDefaultListeners SetDefaultListeners = nullptr;
     FnAddDefaultListener AddDefaultListener = nullptr;
     FnSetListeners SetListeners = nullptr;
@@ -146,6 +165,8 @@ struct WwiseApi {
     FnSetPosition SetPosition = nullptr;
     FnSetMultiplePositions SetMultiplePositions = nullptr;
     FnSetGameObjectAuxSendValues SetGameObjectAuxSendValues = nullptr;
+    FnSetGameObjectOutputBusVolume SetGameObjectOutputBusVolume = nullptr;
+    FnSetObjectObstructionAndOcclusion SetObjectObstructionAndOcclusion = nullptr;
     FnSetBusEffectByAnsi SetBusEffectByAnsi = nullptr;
     FnSetRTPCValueById SetRTPCValueById = nullptr;
     FnSetRTPCValueByAnsi SetRTPCValueByAnsi = nullptr;

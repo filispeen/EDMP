@@ -106,6 +106,20 @@ enum AkCurveInterpolation : AkUInt32 {
     AkCurveInterpolation_Constant = 9,
 };
 
+enum AkActionOnEventType : AkInt32 {
+    AkActionOnEventType_Stop = 0,
+    AkActionOnEventType_Pause = 1,
+    AkActionOnEventType_Resume = 2,
+    AkActionOnEventType_Break = 3,
+    AkActionOnEventType_ReleaseEnvelope = 4,
+};
+
+enum MultiPositionType : AkInt32 {
+    MultiPositionType_SingleSource = 0,
+    MultiPositionType_MultiSources = 1,
+    MultiPositionType_MultiDirections = 2,
+};
+
 enum AkCallbackType : AkUInt32 {
     AK_EndOfEvent = 0x0001,
     AK_Duration = 0x0008,
@@ -378,6 +392,14 @@ inline constexpr AkUInt32 EDMP_WWISE_PLUGIN_ID = 1;
                                                    AkUInt32 pluginId) noexcept {
     return (static_cast<AkUInt32>(type) & 0xFu) | ((companyId & 0x3FFu) << 4u) |
            ((pluginId & 0xFFFFu) << 16u);
+}
+
+// Unified EDMP own GameObjectID prefix ("EDMP" in upper 32 bits: 0x45444D50________).
+inline constexpr AkGameObjectID kEdmpGameObjectPrefix = 0x45444D5000000000ULL;
+inline constexpr AkGameObjectID kEdmpGameObjectPrefixMask = 0xFFFFFFFF00000000ULL;
+
+[[nodiscard]] constexpr bool IsEdmpOwnGameObject(AkGameObjectID game_obj) noexcept {
+    return (game_obj & kEdmpGameObjectPrefixMask) == kEdmpGameObjectPrefix;
 }
 
 }  // namespace edmp::wwise
