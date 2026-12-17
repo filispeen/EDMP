@@ -460,7 +460,7 @@ LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
 
     if (msg == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
-        ::SetCursor(::LoadCursorW(nullptr, IDC_ARROW));
+        ::SetCursor(::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)));
         return TRUE;
     }
 
