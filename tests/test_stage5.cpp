@@ -44,6 +44,8 @@ struct MockUiLog {
     int checkbox_count = 0;
     int slider_count = 0;
     int reverb_slider_count = 0;
+    int begin_disabled_calls = 0;
+    int end_disabled_calls = 0;
 };
 
 MockUiLog* g_mock_ui = nullptr;
@@ -97,6 +99,16 @@ bool MockSliderFloat(const char* label, float*, float, float, const char*) {
     return false;
 }
 bool MockCombo(const char*, int*, const char* const*, int) { return false; }
+void MockBeginDisabled(bool disabled) {
+    if (g_mock_ui && disabled) {
+        ++g_mock_ui->begin_disabled_calls;
+    }
+}
+void MockEndDisabled() {
+    if (g_mock_ui) {
+        ++g_mock_ui->end_disabled_calls;
+    }
+}
 
 void TestPluginInfoAndAbiValidation() {
     EdpePluginInfo info{};
@@ -133,7 +145,7 @@ void TestDiagnosticUiRendering() {
 
     EdpeUiApi ui{
         EDPE_UI_API_VERSION, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
+        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
     };
     EDMP_CHECK(edmp::ValidateUiApi(&ui));
 
@@ -197,6 +209,21 @@ void TestDiagnosticUiRendering() {
         }
     }
     EDMP_CHECK(saw_preserved_cockpit);
+
+    // With EdpeUiApi v2 (BeginDisabled/EndDisabled), real checkboxes & sliders render inside a disabled scope
+    EdpeUiApi ui_v2{
+        EDPE_UI_API_VERSION_V2, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
+        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
+        &MockBeginDisabled, &MockEndDisabled,
+    };
+    EDMP_CHECK(edmp::ValidateUiApi(&ui_v2));
+    MockUiLog v2_log{};
+    g_mock_ui = &v2_log;
+    edmp::RenderEdmpUi(&ui_v2, engine, control);
+    EDMP_CHECK(v2_log.begin_disabled_calls == 1);
+    EDMP_CHECK(v2_log.end_disabled_calls == 1);
+    EDMP_CHECK(v2_log.reverb_slider_count == 7);
+    EDMP_CHECK(v2_log.checkbox_count >= 10);
     engine.Shutdown();
 
     edmp::GetGlobalAudioState().debug_test_tone.store(false, std::memory_order_release);
@@ -379,14 +406,20 @@ void TestConfigParsingValidationAndAtomicSave() {
 
 void TestUiApiPartialNullAndVersionGuards() {
     EdpeUiApi bad_ver{
-        EDPE_UI_API_VERSION + 1u, &MockText, &MockText, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
+        EDPE_UI_API_VERSION_V2 + 1u, &MockText, &MockText, &MockSep, &MockSameLine,
+        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
     };
     EDMP_CHECK(!edmp::ValidateUiApi(&bad_ver));
 
+    EdpeUiApi bad_v2_null{
+        EDPE_UI_API_VERSION_V2, &MockText, &MockText, &MockSep, &MockSameLine,
+        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo, nullptr, nullptr,
+    };
+    EDMP_CHECK(!edmp::ValidateUiApi(&bad_v2_null));
+
     EdpeUiApi null_combo{
         EDPE_UI_API_VERSION, &MockText, &MockText, &MockSep, &MockSameLine,
-        &MockButton, &MockCheckbox, &MockSliderFloat, nullptr,
+        &MockButton, &MockCheckbox, &MockSliderFloat, nullptr, nullptr, nullptr,
     };
     EDMP_CHECK(!edmp::ValidateUiApi(&null_combo));
 

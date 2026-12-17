@@ -161,13 +161,15 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         "Suit (Voice_Suit)",
     };
 
-    if (snap.bus_enabled[0]) {
-        ui->textDisabled("Direct active: bus selections below are preserved and greyed out.");
+    const bool direct_active = snap.bus_enabled[0];
+    const bool has_disabled_scope = HasUiDisabledScope(ui);
+    if (direct_active && has_disabled_scope) {
+        ui->beginDisabled(true);
     }
 
     for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
         const auto mode = static_cast<RoutingMode>(i);
-        if (snap.bus_enabled[0]) {
+        if (direct_active && !has_disabled_scope) {
             ui->textDisabled(kBusLabels[i]);
             std::snprintf(line, sizeof(line),
                           "  [%c] Enable | Volume: %.2f | Reverberation: %.2f",
@@ -178,7 +180,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
             continue;
         }
 
-        const bool standby = snap.bus_enabled[i] &&
+        const bool standby = !direct_active && snap.bus_enabled[i] &&
                              snap.bus_volume[i] > 0.001f && snap.bus_effective_gain[i] < 0.001f;
         if (standby) {
             std::snprintf(line, sizeof(line), "%s (standby)", kBusLabels[i]);
@@ -190,7 +192,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         bool bus_en = snap.bus_enabled[i];
         char cb_label[48]{};
         std::snprintf(cb_label, sizeof(cb_label), "Enable##edmp_bus_en_%zu", i);
-        if (ui->checkbox(cb_label, &bus_en)) {
+        if (ui->checkbox(cb_label, &bus_en) && !direct_active) {
             engine.SetBusEnabled(mode, bus_en);
             control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
                                     RoutingModeToString(engine.ActiveRoutingMode())});
@@ -199,16 +201,20 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         float bus_vol = snap.bus_volume[i];
         char sl_label[48]{};
         std::snprintf(sl_label, sizeof(sl_label), "Volume##edmp_bus_vol_%zu", i);
-        if (ui->sliderFloat(sl_label, &bus_vol, 0.0f, 1.0f, "%.2f")) {
+        if (ui->sliderFloat(sl_label, &bus_vol, 0.0f, 1.0f, "%.2f") && !direct_active) {
             engine.SetBusVolume(mode, bus_vol);
         }
 
         float bus_rev = snap.bus_reverb[i];
         char rev_label[56]{};
         std::snprintf(rev_label, sizeof(rev_label), "Reverberation##edmp_bus_rev_%zu", i);
-        if (ui->sliderFloat(rev_label, &bus_rev, 0.0f, 1.0f, "%.2f")) {
+        if (ui->sliderFloat(rev_label, &bus_rev, 0.0f, 1.0f, "%.2f") && !direct_active) {
             engine.SetBusReverb(mode, bus_rev);
         }
+    }
+
+    if (direct_active && has_disabled_scope) {
+        ui->endDisabled();
     }
 
     ui->separator();
@@ -333,7 +339,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
 void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {
 #ifdef EDMP_HAS_IMGUI
     static const EdpeUiApi kDirectImGuiApi{
-        EDPE_UI_API_VERSION,
+        EDPE_UI_API_VERSION_V2,
         [](const char* text) {
             if (text) ImGui::TextUnformatted(text);
         },
@@ -356,6 +362,8 @@ void RenderEdmpImGuiTab(EdmpEngine& engine, IpcControlServer& control) {
                        ? ImGui::Combo(label, currentItem, items, itemsCount)
                        : false;
         },
+        [](bool disabled) { ImGui::BeginDisabled(disabled); },
+        []() { ImGui::EndDisabled(); },
     };
     RenderEdmpUi(&kDirectImGuiApi, engine, control);
 #else

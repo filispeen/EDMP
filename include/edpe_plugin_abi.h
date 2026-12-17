@@ -4,6 +4,7 @@
 
 inline constexpr std::uint32_t EDPE_PLUGIN_ABI_VERSION = 1u;
 inline constexpr std::uint32_t EDPE_UI_API_VERSION = 1u;
+inline constexpr std::uint32_t EDPE_UI_API_VERSION_V2 = 2u;
 
 struct EdpeHostApi {
     std::uint32_t abiVersion;
@@ -24,6 +25,9 @@ struct EdpeUiApi {
     bool (*sliderFloat)(const char* label, float* value, float minVal, float maxVal,
                         const char* format);
     bool (*combo)(const char* label, int* currentItem, const char* const* items, int itemsCount);
+    // Optional v2 extension (only read when uiAbiVersion >= EDPE_UI_API_VERSION_V2):
+    void (*beginDisabled)(bool disabled);
+    void (*endDisabled)();
 };
 
 struct EdpePluginInfo {
@@ -55,10 +59,31 @@ namespace edmp {
 
 [[nodiscard]] inline bool ValidateUiApi(const EdpeUiApi* ui,
                                         std::uint32_t expected_ui_abi = EDPE_UI_API_VERSION) noexcept {
-    return ui != nullptr && ui->uiAbiVersion == expected_ui_abi && ui->text != nullptr &&
-           ui->textDisabled != nullptr && ui->separator != nullptr && ui->sameLine != nullptr &&
-           ui->button != nullptr && ui->checkbox != nullptr && ui->sliderFloat != nullptr &&
-           ui->combo != nullptr;
+    if (ui == nullptr) {
+        return false;
+    }
+    const bool version_ok =
+        (ui->uiAbiVersion == expected_ui_abi) ||
+        (expected_ui_abi == EDPE_UI_API_VERSION && ui->uiAbiVersion == EDPE_UI_API_VERSION_V2);
+    if (!version_ok) {
+        return false;
+    }
+    const bool base_ok = ui->text != nullptr && ui->textDisabled != nullptr &&
+                         ui->separator != nullptr && ui->sameLine != nullptr &&
+                         ui->button != nullptr && ui->checkbox != nullptr &&
+                         ui->sliderFloat != nullptr && ui->combo != nullptr;
+    if (!base_ok) {
+        return false;
+    }
+    if (ui->uiAbiVersion >= EDPE_UI_API_VERSION_V2) {
+        return ui->beginDisabled != nullptr && ui->endDisabled != nullptr;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool HasUiDisabledScope(const EdpeUiApi* ui) noexcept {
+    return ui != nullptr && ui->uiAbiVersion >= EDPE_UI_API_VERSION_V2 &&
+           ui->beginDisabled != nullptr && ui->endDisabled != nullptr;
 }
 
 }  // namespace edmp
