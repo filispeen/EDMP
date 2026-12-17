@@ -261,17 +261,19 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         engine.SetDynamicEffects(vac_enabled, duck_enabled, duck_gain);
     }
 
-    static const char* kSpatialModeLabels[3] = {
+    static const char* kSpatialModeLabels[5] = {
         "Off (2D Stereo)",
         "Cockpit Stereo L/R (3D)",
         "Virtual 6-Speaker Surround (5.1)",
+        "Virtual 8-Speaker Surround (7.1)",
+        "Virtual 10-Speaker Surround (9.1)",
     };
     int spatial_mode_idx = static_cast<int>(snap.cockpit_spatial_mode);
-    if (spatial_mode_idx < 0 || spatial_mode_idx > 2) {
+    if (spatial_mode_idx < 0 || spatial_mode_idx > 4) {
         spatial_mode_idx = 0;
     }
     if (ui->combo("Cockpit Spatial##edmp_cockpit_spatial", &spatial_mode_idx,
-                  kSpatialModeLabels, 3)) {
+                  kSpatialModeLabels, 5)) {
         engine.SetCockpitSpatialMode(static_cast<CockpitSpatialMode>(spatial_mode_idx));
     }
 

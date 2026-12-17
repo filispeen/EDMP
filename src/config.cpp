@@ -167,6 +167,14 @@ CockpitSpatialMode ParseCockpitSpatialMode(std::string_view value) noexcept {
         v == "6" || v == "2") {
         return CockpitSpatialMode::VirtualSurround6;
     }
+    if (v == "surround_7_1" || v == "virtual_surround_7_1" || v == "surround_71" ||
+        v == "surround_8" || v == "7.1" || v == "8" || v == "3") {
+        return CockpitSpatialMode::VirtualSurround71;
+    }
+    if (v == "surround_9_1" || v == "virtual_surround_9_1" || v == "surround_91" ||
+        v == "surround_10" || v == "9.1" || v == "10" || v == "4") {
+        return CockpitSpatialMode::VirtualSurround91;
+    }
     return CockpitSpatialMode::Off;
 }
 
@@ -176,6 +184,10 @@ const char* CockpitSpatialModeToString(CockpitSpatialMode mode) noexcept {
             return "stereo_lr";
         case CockpitSpatialMode::VirtualSurround6:
             return "surround_6";
+        case CockpitSpatialMode::VirtualSurround71:
+            return "surround_7_1";
+        case CockpitSpatialMode::VirtualSurround91:
+            return "surround_9_1";
         case CockpitSpatialMode::Off:
         default:
             return "off";

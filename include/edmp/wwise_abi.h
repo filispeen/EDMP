@@ -424,10 +424,14 @@ enum class VoiceChannelMode : std::uint8_t {
     SurroundRL = 7,
     SurroundRR = 8,
     SurroundLFE = 9,
+    SurroundSL = 10,
+    SurroundSR = 11,
+    SurroundFWL = 12,
+    SurroundFWR = 13,
 };
 
 [[nodiscard]] constexpr bool IsValidVoiceChannelMode(std::uint8_t raw) noexcept {
-    return raw <= static_cast<std::uint8_t>(VoiceChannelMode::SurroundLFE);
+    return raw <= static_cast<std::uint8_t>(VoiceChannelMode::SurroundFWR);
 }
 
 [[nodiscard]] constexpr VoiceChannelMode SanitizeVoiceChannelMode(std::uint8_t raw) noexcept {

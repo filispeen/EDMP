@@ -26,9 +26,11 @@ inline constexpr std::size_t kRoutingModeCount = 7u;
 }
 
 enum class CockpitSpatialMode : std::uint8_t {
-    Off = 0,               // Legacy 2D stereo voice on Cockpit bus (slot 3)
-    CockpitStereoLR = 1,   // 2 physical 3D Mono cockpit speakers (Left / Right)
-    VirtualSurround6 = 2,  // 5 discrete 3D Mono satellites (FL/FR/C/RL/RR) + 1 2D Mono LFE
+    Off = 0,                // Legacy 2D stereo voice on Cockpit bus (slot 3)
+    CockpitStereoLR = 1,    // 2 physical 3D Mono cockpit speakers (Left / Right)
+    VirtualSurround6 = 2,   // 5 discrete 3D Mono satellites (FL/FR/C/RL/RR) + 1 2D Mono LFE
+    VirtualSurround71 = 3,  // 7 discrete 3D Mono satellites (+SL/SR) + 1 2D Mono LFE
+    VirtualSurround91 = 4,  // 9 discrete 3D Mono satellites (+FWL/FWR) + 1 2D Mono LFE
 };
 
 enum class ShipClass : std::uint8_t {

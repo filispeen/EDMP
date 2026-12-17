@@ -12,6 +12,8 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
 constexpr float kInvSqrt2 = 0.70710678118654752440f;
 constexpr float kInvSqrt5 = 0.44721359549995793928f;
+constexpr float kInvSqrt7 = 0.37796447300922722721f;
+constexpr float kInvSqrt9 = 0.33333333333333333333f;
 
 bool IsFiniteVec(const wwise::AkVector& v) noexcept {
     return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z);
@@ -338,6 +340,136 @@ std::array<CockpitSpeakerSpec, kVirtualSurroundSpeakerCount> GetVirtualSurround6
                               radius, 115.0f, 0.35f, 1.2f * kInvSqrt5),
         lfe,
     };
+}
+
+std::array<CockpitSpeakerSpec, kVirtualSurround71SpeakerCount> GetVirtualSurround71Layout(
+    ShipClass ship_class) noexcept {
+    float radius = 1.6f;
+    switch (ship_class) {
+        case ShipClass::Compact:
+            radius = 1.1f;
+            break;
+        case ShipClass::Wide:
+            radius = 2.4f;
+            break;
+        case ShipClass::Medium:
+        default:
+            radius = 1.6f;
+            break;
+    }
+
+    CockpitSpeakerSpec lfe{};
+    lfe.game_obj = kEdmpSurroundLfeGo;
+    lfe.name = "EDMP_Surround_LFE";
+    lfe.channel_mode = VoiceChannelMode::SurroundLFE;
+    lfe.is_spatial_3d = false;
+    lfe.dir_z = 1.0f;
+    lfe.reverb_weight = 0.0f;
+
+    return {
+        MakeSurroundSatellite(kEdmpSurroundFlGo, "EDMP_Surround_FL", VoiceChannelMode::SurroundFL,
+                              radius, -30.0f, 0.20f, 1.0f * kInvSqrt7),
+        MakeSurroundSatellite(kEdmpSurroundFrGo, "EDMP_Surround_FR", VoiceChannelMode::SurroundFR,
+                              radius, 30.0f, 0.20f, 1.0f * kInvSqrt7),
+        MakeSurroundSatellite(kEdmpSurroundCGo, "EDMP_Surround_C", VoiceChannelMode::SurroundC,
+                              radius, 0.0f, 0.25f, 0.6f * kInvSqrt7),
+        MakeSurroundSatellite(kEdmpSurroundSlGo, "EDMP_Surround_SL", VoiceChannelMode::SurroundSL,
+                              radius, -90.0f, 0.30f, 1.1f * kInvSqrt7),
+        MakeSurroundSatellite(kEdmpSurroundSrGo, "EDMP_Surround_SR", VoiceChannelMode::SurroundSR,
+                              radius, 90.0f, 0.30f, 1.1f * kInvSqrt7),
+        MakeSurroundSatellite(kEdmpSurroundRlGo, "EDMP_Surround_RL", VoiceChannelMode::SurroundRL,
+                              radius, -140.0f, 0.35f, 1.2f * kInvSqrt7),
+        MakeSurroundSatellite(kEdmpSurroundRrGo, "EDMP_Surround_RR", VoiceChannelMode::SurroundRR,
+                              radius, 140.0f, 0.35f, 1.2f * kInvSqrt7),
+        lfe,
+    };
+}
+
+std::array<CockpitSpeakerSpec, kVirtualSurround91SpeakerCount> GetVirtualSurround91Layout(
+    ShipClass ship_class) noexcept {
+    float radius = 1.6f;
+    switch (ship_class) {
+        case ShipClass::Compact:
+            radius = 1.1f;
+            break;
+        case ShipClass::Wide:
+            radius = 2.4f;
+            break;
+        case ShipClass::Medium:
+        default:
+            radius = 1.6f;
+            break;
+    }
+
+    CockpitSpeakerSpec lfe{};
+    lfe.game_obj = kEdmpSurroundLfeGo;
+    lfe.name = "EDMP_Surround_LFE";
+    lfe.channel_mode = VoiceChannelMode::SurroundLFE;
+    lfe.is_spatial_3d = false;
+    lfe.dir_z = 1.0f;
+    lfe.reverb_weight = 0.0f;
+
+    return {
+        MakeSurroundSatellite(kEdmpSurroundFlGo, "EDMP_Surround_FL", VoiceChannelMode::SurroundFL,
+                              radius, -30.0f, 0.20f, 1.0f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundFrGo, "EDMP_Surround_FR", VoiceChannelMode::SurroundFR,
+                              radius, 30.0f, 0.20f, 1.0f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundCGo, "EDMP_Surround_C", VoiceChannelMode::SurroundC,
+                              radius, 0.0f, 0.25f, 0.6f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundFwlGo, "EDMP_Surround_FWL",
+                              VoiceChannelMode::SurroundFWL, radius, -60.0f, 0.55f,
+                              0.9f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundFwrGo, "EDMP_Surround_FWR",
+                              VoiceChannelMode::SurroundFWR, radius, 60.0f, 0.55f,
+                              0.9f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundSlGo, "EDMP_Surround_SL", VoiceChannelMode::SurroundSL,
+                              radius, -95.0f, 0.30f, 1.1f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundSrGo, "EDMP_Surround_SR", VoiceChannelMode::SurroundSR,
+                              radius, 95.0f, 0.30f, 1.1f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundRlGo, "EDMP_Surround_RL", VoiceChannelMode::SurroundRL,
+                              radius, -140.0f, 0.35f, 1.2f * kInvSqrt9),
+        MakeSurroundSatellite(kEdmpSurroundRrGo, "EDMP_Surround_RR", VoiceChannelMode::SurroundRR,
+                              radius, 140.0f, 0.35f, 1.2f * kInvSqrt9),
+        lfe,
+    };
+}
+
+std::size_t FillCockpitSpatialLayout(
+    CockpitSpatialMode mode, ShipClass ship_class,
+    std::array<CockpitSpeakerSpec, kMaxSpatialCockpitSpeakers>& out) noexcept {
+    switch (mode) {
+        case CockpitSpatialMode::CockpitStereoLR: {
+            const auto lr = GetCockpitStereoLrLayout(ship_class);
+            for (std::size_t i = 0u; i < lr.size(); ++i) {
+                out[i] = lr[i];
+            }
+            return lr.size();
+        }
+        case CockpitSpatialMode::VirtualSurround6: {
+            const auto sur = GetVirtualSurround6Layout(ship_class);
+            for (std::size_t i = 0u; i < sur.size(); ++i) {
+                out[i] = sur[i];
+            }
+            return sur.size();
+        }
+        case CockpitSpatialMode::VirtualSurround71: {
+            const auto sur = GetVirtualSurround71Layout(ship_class);
+            for (std::size_t i = 0u; i < sur.size(); ++i) {
+                out[i] = sur[i];
+            }
+            return sur.size();
+        }
+        case CockpitSpatialMode::VirtualSurround91: {
+            const auto sur = GetVirtualSurround91Layout(ship_class);
+            for (std::size_t i = 0u; i < sur.size(); ++i) {
+                out[i] = sur[i];
+            }
+            return sur.size();
+        }
+        case CockpitSpatialMode::Off:
+        default:
+            return 0u;
+    }
 }
 
 void UpdateCockpitFrameAnchor(CockpitFrameAnchorState& state,

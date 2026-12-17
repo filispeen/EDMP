@@ -579,6 +579,148 @@ void TestEngineFailAll3DBanksFallsBackToSingle2DCockpit() {
     EDMP_CHECK(g_mock.active_playing.empty());
 }
 
+void TestVirtualSurround71And91ConfigAndLayouts() {
+    // Config parsing aliases & serialization round-trip
+    EDMP_CHECK(edmp::ParseCockpitSpatialMode("surround_7_1") == edmp::CockpitSpatialMode::VirtualSurround71);
+    EDMP_CHECK(edmp::ParseCockpitSpatialMode("7.1") == edmp::CockpitSpatialMode::VirtualSurround71);
+    EDMP_CHECK(edmp::ParseCockpitSpatialMode("8") == edmp::CockpitSpatialMode::VirtualSurround71);
+    EDMP_CHECK(edmp::ParseCockpitSpatialMode("surround_9_1") == edmp::CockpitSpatialMode::VirtualSurround91);
+    EDMP_CHECK(edmp::ParseCockpitSpatialMode("9.1") == edmp::CockpitSpatialMode::VirtualSurround91);
+    EDMP_CHECK(edmp::ParseCockpitSpatialMode("10") == edmp::CockpitSpatialMode::VirtualSurround91);
+
+    edmp::Config cfg{};
+    cfg.cockpit_spatial_mode = edmp::CockpitSpatialMode::VirtualSurround71;
+    const edmp::Config rt71 = edmp::ParseConfigString(edmp::SerializeConfig(cfg));
+    EDMP_CHECK(rt71.cockpit_spatial_mode == edmp::CockpitSpatialMode::VirtualSurround71);
+
+    cfg.cockpit_spatial_mode = edmp::CockpitSpatialMode::VirtualSurround91;
+    const edmp::Config rt91 = edmp::ParseConfigString(edmp::SerializeConfig(cfg));
+    EDMP_CHECK(rt91.cockpit_spatial_mode == edmp::CockpitSpatialMode::VirtualSurround91);
+
+    // 7.1 layout geometry & 1/sqrt(7) scaling
+    const auto l71 = edmp::GetVirtualSurround71Layout(edmp::ShipClass::Medium);
+    EDMP_CHECK(l71.size() == 8u);
+    const float inv_s7 = 1.0f / std::sqrt(7.0f);
+    std::size_t n3d_71 = 0u;
+    for (const auto& sp : l71) {
+        if (sp.channel_mode == edmp::VoiceChannelMode::SurroundLFE) {
+            EDMP_CHECK(!sp.is_spatial_3d);
+            EDMP_CHECK(Approx(sp.reverb_weight, 0.0f));
+        } else {
+            EDMP_CHECK(sp.is_spatial_3d);
+            ++n3d_71;
+            const float r = std::sqrt(sp.local_x * sp.local_x + sp.local_z * sp.local_z);
+            EDMP_CHECK(Approx(r, 1.6f, 0.01f));
+        }
+    }
+    EDMP_CHECK(n3d_71 == 7u);
+    // SL at -90 deg -> x = -1.6, z = 0; SR at +90 deg -> x = +1.6, z = 0
+    EDMP_CHECK(l71[3].channel_mode == edmp::VoiceChannelMode::SurroundSL);
+    EDMP_CHECK(Approx(l71[3].local_x, -1.6f, 0.01f) && Approx(l71[3].local_z, 0.0f, 0.01f));
+    EDMP_CHECK(Approx(l71[3].reverb_weight, 1.1f * inv_s7, 1e-4f));
+    EDMP_CHECK(l71[4].channel_mode == edmp::VoiceChannelMode::SurroundSR);
+    EDMP_CHECK(Approx(l71[4].local_x, 1.6f, 0.01f) && Approx(l71[4].local_z, 0.0f, 0.01f));
+
+    // 9.1 layout geometry & 1/sqrt(9) scaling
+    const auto l91 = edmp::GetVirtualSurround91Layout(edmp::ShipClass::Medium);
+    EDMP_CHECK(l91.size() == 10u);
+    const float inv_s9 = 1.0f / 3.0f;
+    std::size_t n3d_91 = 0u;
+    for (const auto& sp : l91) {
+        if (sp.channel_mode == edmp::VoiceChannelMode::SurroundLFE) {
+            EDMP_CHECK(!sp.is_spatial_3d);
+            EDMP_CHECK(Approx(sp.reverb_weight, 0.0f));
+        } else {
+            EDMP_CHECK(sp.is_spatial_3d);
+            ++n3d_91;
+        }
+    }
+    EDMP_CHECK(n3d_91 == 9u);
+    // FWL / FWR at +/-60 deg, Y = +0.55 m; SL / SR at +/-95 deg; radius = 1.6 m
+    for (const auto& sp : l91) {
+        if (sp.is_spatial_3d) {
+            const float r = std::sqrt(sp.local_x * sp.local_x + sp.local_z * sp.local_z);
+            EDMP_CHECK(Approx(r, 1.6f, 0.01f));
+        }
+    }
+    EDMP_CHECK(l91[3].channel_mode == edmp::VoiceChannelMode::SurroundFWL);
+    EDMP_CHECK(Approx(l91[3].local_x, -1.6f * std::sin(60.0f * 3.14159265f / 180.0f), 0.01f));
+    EDMP_CHECK(Approx(l91[3].local_z, 1.6f * std::cos(60.0f * 3.14159265f / 180.0f), 0.01f));
+    EDMP_CHECK(Approx(l91[3].local_y, 0.55f, 1e-4f));
+    EDMP_CHECK(Approx(l91[3].reverb_weight, 0.9f * inv_s9, 1e-4f));
+    EDMP_CHECK(l91[4].channel_mode == edmp::VoiceChannelMode::SurroundFWR);
+    EDMP_CHECK(Approx(l91[4].local_x, 1.6f * std::sin(60.0f * 3.14159265f / 180.0f), 0.01f));
+    EDMP_CHECK(Approx(l91[4].local_y, 0.55f, 1e-4f));
+    EDMP_CHECK(l91[5].channel_mode == edmp::VoiceChannelMode::SurroundSL);
+    EDMP_CHECK(Approx(l91[5].local_x, -1.6f * std::sin(95.0f * 3.14159265f / 180.0f), 0.01f));
+    EDMP_CHECK(Approx(l91[5].local_z, 1.6f * std::cos(95.0f * 3.14159265f / 180.0f), 0.01f));
+    EDMP_CHECK(l91[6].channel_mode == edmp::VoiceChannelMode::SurroundSR);
+    EDMP_CHECK(Approx(l91[6].local_x, 1.6f * std::sin(95.0f * 3.14159265f / 180.0f), 0.01f));
+
+    // Unified FillCockpitSpatialLayout
+    std::array<edmp::CockpitSpeakerSpec, edmp::kMaxSpatialCockpitSpeakers> filled{};
+    EDMP_CHECK(edmp::FillCockpitSpatialLayout(edmp::CockpitSpatialMode::Off, edmp::ShipClass::Medium, filled) == 0u);
+    EDMP_CHECK(edmp::FillCockpitSpatialLayout(edmp::CockpitSpatialMode::CockpitStereoLR, edmp::ShipClass::Medium, filled) == 2u);
+    EDMP_CHECK(edmp::FillCockpitSpatialLayout(edmp::CockpitSpatialMode::VirtualSurround6, edmp::ShipClass::Medium, filled) == 6u);
+    EDMP_CHECK(edmp::FillCockpitSpatialLayout(edmp::CockpitSpatialMode::VirtualSurround71, edmp::ShipClass::Medium, filled) == 8u);
+    EDMP_CHECK(edmp::FillCockpitSpatialLayout(edmp::CockpitSpatialMode::VirtualSurround91, edmp::ShipClass::Medium, filled) == 10u);
+}
+
+void TestEngineVirtualSurround71AndLiveSwitchTo91() {
+    g_mock.Reset();
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    const auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::VirtualSurround71);
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(g_mock.active_playing.size() == 8u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 8u);
+    EDMP_CHECK(g_mock.loaded_hirc_bank_ids.size() == 8u);
+
+    auto count_3d_2d = [&]() {
+        std::size_t n3d = 0u, n2d = 0u;
+        for (const auto& [bid, summary] : g_mock.loaded_banks) {
+            EDMP_CHECK(summary.valid);
+            if (summary.has_spatial_3d) {
+                ++n3d;
+            } else {
+                ++n2d;
+            }
+        }
+        return std::pair<std::size_t, std::size_t>{n3d, n2d};
+    };
+
+    const auto [n3d_71, n2d_71] = count_3d_2d();
+    EDMP_CHECK(n3d_71 == 7u && n2d_71 == 1u);
+
+    // Live switch from 7.1 -> 9.1
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::VirtualSurround91));
+    EDMP_CHECK(g_mock.active_playing.size() == 10u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 10u);
+    EDMP_CHECK(g_mock.loaded_hirc_bank_ids.size() == 10u);
+    const auto [n3d_91, n2d_91] = count_3d_2d();
+    EDMP_CHECK(n3d_91 == 9u && n2d_91 == 1u);
+
+    // Sync positions: 9 satellites get SetPosition, LFE never gets SetPosition
+    edmp::CapturedListenerTransformState lis{};
+    lis.valid = true;
+    lis.transform.orientationFront = {0.0f, 0.0f, 1.0f};
+    lis.transform.orientationTop = {0.0f, 1.0f, 0.0f};
+    engine.SyncCockpitSpatialPositions(lis, {});
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundSlGo] >= 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundSrGo] >= 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundFwlGo] >= 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundFwrGo] >= 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundLfeGo] == 0u);
+
+    // Clean shutdown with zero leaks
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.loaded_banks.empty());
+    EDMP_CHECK(g_mock.loaded_hirc_bank_ids.empty());
+    EDMP_CHECK(g_mock.active_playing.empty());
+    EDMP_CHECK(g_mock.registered_gos.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -592,6 +734,8 @@ int main() {
     TestEngineSpatialFailOpenFallbackTo2DCockpit();
     TestEngineSpatialPlusSuitHelmetNoBankIdCollision();
     TestEngineFailAll3DBanksFallsBackToSingle2DCockpit();
+    TestVirtualSurround71And91ConfigAndLayouts();
+    TestEngineVirtualSurround71AndLiveSwitchTo91();
     std::cout << "[PASS] stage11_cockpit_spatial\n";
     return 0;
 }

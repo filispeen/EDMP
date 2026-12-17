@@ -43,7 +43,7 @@ enum class AudioRenderState : std::uint32_t {
 // SPSC ring pop per Wwise render tick with zero locks and zero heap allocations.
 struct RtBroadcastCache {
     static constexpr std::uint32_t kMaxFrames = 4096u;
-    static constexpr std::uint32_t kSurroundChannelCount = 6u;
+    static constexpr std::uint32_t kSurroundChannelCount = 10u;
     static constexpr std::uint32_t kMaxHaasBuffer = 8192u;
     static_assert((kMaxHaasBuffer & (kMaxHaasBuffer - 1u)) == 0u,
                   "kMaxHaasBuffer must be a power of two");
@@ -61,11 +61,15 @@ struct RtBroadcastCache {
     float lpf_r1 = 0.0f;
     float lpf_r2 = 0.0f;
 
-    // 5.1 surround upmix filter & Haas delay state (RT-safe, statically embedded)
+    // 5.1 / 7.1 / 9.1 surround upmix filter & Haas delay state (RT-safe, statically embedded)
     float c_hpf_prev_in = 0.0f;
     float c_hpf_prev_out = 0.0f;
     float rl_lpf_z1 = 0.0f;
     float rr_lpf_z1 = 0.0f;
+    float sl_lpf_z1 = 0.0f;
+    float sr_lpf_z1 = 0.0f;
+    float fwl_lpf_z1 = 0.0f;
+    float fwr_lpf_z1 = 0.0f;
     double lfe_z1 = 0.0;
     double lfe_z2 = 0.0;
     std::uint32_t haas_write_idx = 0u;
@@ -78,7 +82,7 @@ struct RtBroadcastCache {
     bool surround_computed_this_tick = false;
     float cached_l[kMaxFrames]{};
     float cached_r[kMaxFrames]{};
-    // 0=FL, 1=FR, 2=C, 3=RL, 4=RR, 5=LFE
+    // 0=FL, 1=FR, 2=C, 3=RL, 4=RR, 5=LFE, 6=SL, 7=SR, 8=FWL, 9=FWR
     float cached_surround[kSurroundChannelCount][kMaxFrames]{};
 
     void Reset() noexcept {
@@ -97,6 +101,10 @@ struct RtBroadcastCache {
         c_hpf_prev_out = 0.0f;
         rl_lpf_z1 = 0.0f;
         rr_lpf_z1 = 0.0f;
+        sl_lpf_z1 = 0.0f;
+        sr_lpf_z1 = 0.0f;
+        fwl_lpf_z1 = 0.0f;
+        fwr_lpf_z1 = 0.0f;
         lfe_z1 = 0.0;
         lfe_z2 = 0.0;
         haas_write_idx = 0u;

@@ -72,7 +72,7 @@ void ZeroAllChannels(wwise::AkAudioBuffer* io_pBuffer, std::uint32_t frames) noe
 bool IsSurroundChannelMode(VoiceChannelMode mode) noexcept {
     const auto raw = static_cast<std::uint8_t>(mode);
     return raw >= static_cast<std::uint8_t>(VoiceChannelMode::SurroundFL) &&
-           raw <= static_cast<std::uint8_t>(VoiceChannelMode::SurroundLFE);
+           raw <= static_cast<std::uint8_t>(VoiceChannelMode::SurroundFWR);
 }
 
 void SanitizeBuffer(float* out_l, float* out_r, std::uint32_t frames) noexcept {
@@ -596,10 +596,18 @@ void EdmpSourcePlugin::ComputeSurroundMatrixTick(RtBroadcastCache& cache, std::u
     };
     const std::uint32_t delay_rl = compute_delay(0.0110);
     const std::uint32_t delay_rr = compute_delay(0.0155);
+    const std::uint32_t delay_sl = compute_delay(0.0065);
+    const std::uint32_t delay_sr = compute_delay(0.0085);
+    const std::uint32_t delay_fwl = compute_delay(0.0035);
+    const std::uint32_t delay_fwr = compute_delay(0.0048);
 
-    // 1-pole LPF at 7 kHz for Rear Left / Rear Right
+    // 1-pole LPFs: 7 kHz (RL/RR), 10 kHz (SL/SR), 12 kHz (FWL/FWR)
     const float alpha_7k = std::clamp(
         1.0f - std::exp((-static_cast<float>(kTwoPi) * 7000.0f) / sr_f), 0.001f, 0.999f);
+    const float alpha_10k = std::clamp(
+        1.0f - std::exp((-static_cast<float>(kTwoPi) * 10000.0f) / sr_f), 0.001f, 0.999f);
+    const float alpha_12k = std::clamp(
+        1.0f - std::exp((-static_cast<float>(kTwoPi) * 12000.0f) / sr_f), 0.001f, 0.999f);
 
     // 2-pole Butterworth biquad LPF at 95 Hz (Direct Form II Transposed) for LFE
     const double fc_lfe = std::min(95.0, 0.45 * sr_d);
@@ -620,6 +628,10 @@ void EdmpSourcePlugin::ComputeSurroundMatrixTick(RtBroadcastCache& cache, std::u
     float* rl = cache.cached_surround[3];
     float* rr = cache.cached_surround[4];
     float* lfe = cache.cached_surround[5];
+    float* sl = cache.cached_surround[6];
+    float* sr = cache.cached_surround[7];
+    float* fwl = cache.cached_surround[8];
+    float* fwr = cache.cached_surround[9];
 
     for (std::uint32_t i = 0u; i < n; ++i) {
         const float l = cache.cached_l[i];
@@ -638,18 +650,39 @@ void EdmpSourcePlugin::ComputeSurroundMatrixTick(RtBroadcastCache& cache, std::u
         cache.c_hpf_prev_out = c_out;
         c[i] = SanitizeSample(c_out);
 
-        // RL / RR: Haas delay + 1-pole LPF 7 kHz on +/-0.42 * S
+        // Shared Haas delay ring (reused for RL/RR, SL/SR, FWL/FWR with zero extra 64 KB buffers)
         const std::uint32_t w_idx = cache.haas_write_idx & kHaasMask;
         cache.haas_rl[w_idx] = 0.42f * side;
         cache.haas_rr[w_idx] = -0.42f * side;
         const float delayed_rl = cache.haas_rl[(w_idx - delay_rl) & kHaasMask];
         const float delayed_rr = cache.haas_rr[(w_idx - delay_rr) & kHaasMask];
+        const float delayed_sl = cache.haas_rl[(w_idx - delay_sl) & kHaasMask];
+        const float delayed_sr = cache.haas_rr[(w_idx - delay_sr) & kHaasMask];
+        const float delayed_fwl = cache.haas_rl[(w_idx - delay_fwl) & kHaasMask];
+        const float delayed_fwr = cache.haas_rr[(w_idx - delay_fwr) & kHaasMask];
         cache.haas_write_idx = (w_idx + 1u) & kHaasMask;
 
+        // RL / RR: Haas 11.0 / 15.5 ms + 1-pole LPF 7 kHz
         cache.rl_lpf_z1 = FlushDenorm(cache.rl_lpf_z1 + alpha_7k * (delayed_rl - cache.rl_lpf_z1));
         cache.rr_lpf_z1 = FlushDenorm(cache.rr_lpf_z1 + alpha_7k * (delayed_rr - cache.rr_lpf_z1));
         rl[i] = SanitizeSample(cache.rl_lpf_z1);
         rr[i] = SanitizeSample(cache.rr_lpf_z1);
+
+        // SL / SR: Haas 6.5 / 8.5 ms + 1-pole LPF 10 kHz
+        const float sl_in = 0.28f * l - 0.12f * r + 0.65f * delayed_sl;
+        const float sr_in = 0.28f * r - 0.12f * l + 0.65f * delayed_sr;
+        cache.sl_lpf_z1 = FlushDenorm(cache.sl_lpf_z1 + alpha_10k * (sl_in - cache.sl_lpf_z1));
+        cache.sr_lpf_z1 = FlushDenorm(cache.sr_lpf_z1 + alpha_10k * (sr_in - cache.sr_lpf_z1));
+        sl[i] = SanitizeSample(cache.sl_lpf_z1);
+        sr[i] = SanitizeSample(cache.sr_lpf_z1);
+
+        // FWL / FWR: Haas 3.5 / 4.8 ms + 1-pole LPF 12 kHz
+        const float fwl_in = 0.45f * l - 0.25f * r + 0.30f * delayed_fwl;
+        const float fwr_in = 0.45f * r - 0.25f * l + 0.30f * delayed_fwr;
+        cache.fwl_lpf_z1 = FlushDenorm(cache.fwl_lpf_z1 + alpha_12k * (fwl_in - cache.fwl_lpf_z1));
+        cache.fwr_lpf_z1 = FlushDenorm(cache.fwr_lpf_z1 + alpha_12k * (fwr_in - cache.fwr_lpf_z1));
+        fwl[i] = SanitizeSample(cache.fwl_lpf_z1);
+        fwr[i] = SanitizeSample(cache.fwr_lpf_z1);
 
         // LFE: 2-pole Butterworth LPF 95 Hz (DF2T, double-precision state) on 0.65 * M
         const double lfe_in = 0.65 * static_cast<double>(mid);
@@ -814,7 +847,7 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
             }
         }
     } else {
-        // Mono modes (MonoL, MonoR, MonoSum, SurroundFL..SurroundLFE): write channel 0, zero out_r if present.
+        // Mono modes (MonoL, MonoR, MonoSum, SurroundFL..SurroundFWR): write channel 0, zero out_r if present.
         const float* mono_src = nullptr;
         bool mono_sum = false;
         switch (channel_mode_) {
@@ -844,6 +877,18 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
                 break;
             case VoiceChannelMode::SurroundLFE:
                 mono_src = cache.cached_surround[5];
+                break;
+            case VoiceChannelMode::SurroundSL:
+                mono_src = cache.cached_surround[6];
+                break;
+            case VoiceChannelMode::SurroundSR:
+                mono_src = cache.cached_surround[7];
+                break;
+            case VoiceChannelMode::SurroundFWL:
+                mono_src = cache.cached_surround[8];
+                break;
+            case VoiceChannelMode::SurroundFWR:
+                mono_src = cache.cached_surround[9];
                 break;
             case VoiceChannelMode::Stereo:
             default:

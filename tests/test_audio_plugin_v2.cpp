@@ -3,6 +3,7 @@
 #include "test_check.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -456,10 +457,108 @@ void TestRtThreadGuard() {
     EDMP_CHECK(state.unexpected_rt_thread_calls.load() == 1u);
 }
 
+void TestTenSurroundVoicesSinglePopAndDspBounds() {
+    auto state = std::make_unique<edmp::AudioEngineSharedState>();
+    edmp::OwnedSpscAudioRing owned(48000u, 8192u);
+    auto ring = owned.View();
+    BindRing(*state, owned, 48000u);
+
+    constexpr edmp::VoiceChannelMode kModes[10] = {
+        edmp::VoiceChannelMode::SurroundFL,  edmp::VoiceChannelMode::SurroundFR,
+        edmp::VoiceChannelMode::SurroundC,   edmp::VoiceChannelMode::SurroundRL,
+        edmp::VoiceChannelMode::SurroundRR,  edmp::VoiceChannelMode::SurroundLFE,
+        edmp::VoiceChannelMode::SurroundSL,  edmp::VoiceChannelMode::SurroundSR,
+        edmp::VoiceChannelMode::SurroundFWL, edmp::VoiceChannelMode::SurroundFWR,
+    };
+
+    std::vector<std::unique_ptr<edmp::EdmpSourcePlugin>> voices;
+    voices.reserve(10u);
+    for (std::size_t i = 0u; i < 10u; ++i) {
+        auto v = std::make_unique<edmp::EdmpSourcePlugin>(state.get());
+        InitVoice(*v, 2u, kModes[i], 48000u);
+        voices.push_back(std::move(v));
+    }
+
+    // Push 2 blocks of asymmetric stereo audio so Haas delays and LPF settle and all channels are excited.
+    constexpr std::uint32_t kBlock = 1024u;
+    std::vector<float> pcm(kBlock * 2u);
+    for (std::uint32_t tick = 0u; tick < 2u; ++tick) {
+        for (std::uint32_t i = 0u; i < kBlock; ++i) {
+            const double t = static_cast<double>(tick * kBlock + i) / 48000.0;
+            pcm[i * 2u] = static_cast<float>(0.65 * std::sin(2.0 * 3.141592653589793 * 440.0 * t));
+            pcm[i * 2u + 1u] =
+                static_cast<float>(0.55 * std::sin(2.0 * 3.141592653589793 * 880.0 * t + 0.7));
+        }
+        EDMP_CHECK(ring.PushInterleaved(pcm.data(), kBlock, 1000u) == kBlock);
+
+        const std::uint64_t read_before = owned.Header()->read_pos.load();
+        const std::uint64_t frames_before = state->frames_read.load();
+
+        std::array<float, 10> peaks{};
+        for (std::size_t i = 0u; i < 10u; ++i) {
+            std::vector<float> out;
+            auto buf = MakeMonoBuffer(out, kBlock);
+            voices[i]->Execute(&buf);
+            EDMP_CHECK(buf.eState == edmp::wwise::AK_DataReady);
+            EDMP_CHECK(buf.uValidFrames == kBlock);
+            float pk = 0.0f;
+            for (float s : out) {
+                EDMP_CHECK(std::isfinite(s));
+                pk = std::max(pk, std::fabs(s));
+            }
+            EDMP_CHECK(pk <= 1.0f);
+            peaks[i] = pk;
+        }
+
+        // Exactly 1 SPSC pop of kBlock frames for all 10 surround voices combined!
+        EDMP_CHECK(owned.Header()->read_pos.load() - read_before == kBlock);
+        EDMP_CHECK(state->frames_read.load() - frames_before == kBlock);
+
+        if (tick == 1u) {
+            // SL(6), SR(7), FWL(8), FWR(9) must all be non-zero, finite, and <= 1.0f
+            EDMP_CHECK(peaks[6] > 0.05f && peaks[6] <= 1.0f);
+            EDMP_CHECK(peaks[7] > 0.05f && peaks[7] <= 1.0f);
+            EDMP_CHECK(peaks[8] > 0.05f && peaks[8] <= 1.0f);
+            EDMP_CHECK(peaks[9] > 0.05f && peaks[9] <= 1.0f);
+        }
+    }
+
+    // Also verify 384 kHz Haas index clamping with asymmetric L/R (non-zero side signal)
+    auto state_384 = std::make_unique<edmp::AudioEngineSharedState>();
+    edmp::OwnedSpscAudioRing owned_384(384000u, 8192u);
+    auto ring_384 = owned_384.View();
+    BindRing(*state_384, owned_384, 384000u);
+    edmp::EdmpSourcePlugin v_sl(state_384.get()), v_fwl(state_384.get());
+    InitVoice(v_sl, 2u, edmp::VoiceChannelMode::SurroundSL, 384000u);
+    InitVoice(v_fwl, 2u, edmp::VoiceChannelMode::SurroundFWL, 384000u);
+    std::vector<float> pcm_384(2048u * 2u);
+    for (std::uint32_t i = 0u; i < 2048u; ++i) {
+        pcm_384[i * 2u] = 0.5f;
+        pcm_384[i * 2u + 1u] = -0.5f;
+    }
+    EDMP_CHECK(ring_384.PushInterleaved(pcm_384.data(), 2048u, 1000u) == 2048u);
+    std::vector<float> out_sl, out_fwl;
+    auto b_sl = MakeMonoBuffer(out_sl, 2048u);
+    auto b_fwl = MakeMonoBuffer(out_fwl, 2048u);
+    v_sl.Execute(&b_sl);
+    v_fwl.Execute(&b_fwl);
+    float pk_sl = 0.0f, pk_fwl = 0.0f;
+    for (float s : out_sl) {
+        EDMP_CHECK(std::isfinite(s) && std::fabs(s) <= 1.0f);
+        pk_sl = std::max(pk_sl, std::fabs(s));
+    }
+    for (float s : out_fwl) {
+        EDMP_CHECK(std::isfinite(s) && std::fabs(s) <= 1.0f);
+        pk_fwl = std::max(pk_fwl, std::fabs(s));
+    }
+    EDMP_CHECK(pk_sl > 0.05f && pk_fwl > 0.05f);
+}
+
 }  // namespace
 
 int main() {
     TestSixSurroundPlusDuplicateVoicesSinglePop();
+    TestTenSurroundVoicesSinglePopAndDspBounds();
     TestMismatchedMaxFramesNoDoublePop();
     TestMidTickResetDoesNotDoublePopOrClearCache();
     TestHaasDelayAcrossSampleRates(48000u);

@@ -25,22 +25,31 @@ inline constexpr wwise::AkGameObjectID kEdmpSurroundCGo = 0x45444D5000000112ULL;
 inline constexpr wwise::AkGameObjectID kEdmpSurroundRlGo = 0x45444D5000000113ULL;
 inline constexpr wwise::AkGameObjectID kEdmpSurroundRrGo = 0x45444D5000000114ULL;
 inline constexpr wwise::AkGameObjectID kEdmpSurroundLfeGo = 0x45444D5000000115ULL;
+inline constexpr wwise::AkGameObjectID kEdmpSurroundSlGo = 0x45444D5000000116ULL;
+inline constexpr wwise::AkGameObjectID kEdmpSurroundSrGo = 0x45444D5000000117ULL;
+inline constexpr wwise::AkGameObjectID kEdmpSurroundFwlGo = 0x45444D5000000118ULL;
+inline constexpr wwise::AkGameObjectID kEdmpSurroundFwrGo = 0x45444D5000000119ULL;
 
 inline constexpr std::size_t kCockpitStereoSpeakerCount = 2u;
 inline constexpr std::size_t kVirtualSurroundSpeakerCount = 6u;
+inline constexpr std::size_t kVirtualSurround71SpeakerCount = 8u;
+inline constexpr std::size_t kVirtualSurround91SpeakerCount = 10u;
+inline constexpr std::size_t kMaxSpatialCockpitSpeakers = 10u;
 inline constexpr std::size_t kTotalCockpitSpatialGameObjects =
-    kCockpitStereoSpeakerCount + kVirtualSurroundSpeakerCount;
+    kCockpitStereoSpeakerCount + kMaxSpatialCockpitSpeakers;
 
 inline constexpr std::array<wwise::AkGameObjectID, kTotalCockpitSpatialGameObjects>
     kAllCockpitSpatialGameObjects = {
-        kEdmpCockpitLeftGo, kEdmpCockpitRightGo, kEdmpSurroundFlGo, kEdmpSurroundFrGo,
-        kEdmpSurroundCGo,   kEdmpSurroundRlGo,   kEdmpSurroundRrGo, kEdmpSurroundLfeGo,
+        kEdmpCockpitLeftGo,  kEdmpCockpitRightGo, kEdmpSurroundFlGo,  kEdmpSurroundFrGo,
+        kEdmpSurroundCGo,    kEdmpSurroundRlGo,   kEdmpSurroundRrGo,  kEdmpSurroundLfeGo,
+        kEdmpSurroundSlGo,   kEdmpSurroundSrGo,   kEdmpSurroundFwlGo, kEdmpSurroundFwrGo,
 };
 
 inline constexpr std::array<const char*, kTotalCockpitSpatialGameObjects>
     kAllCockpitSpatialGameObjectNames = {
-        "EDMP_Cockpit_L",   "EDMP_Cockpit_R",   "EDMP_Surround_FL", "EDMP_Surround_FR",
-        "EDMP_Surround_C",  "EDMP_Surround_RL", "EDMP_Surround_RR", "EDMP_Surround_LFE",
+        "EDMP_Cockpit_L",    "EDMP_Cockpit_R",    "EDMP_Surround_FL",  "EDMP_Surround_FR",
+        "EDMP_Surround_C",   "EDMP_Surround_RL",  "EDMP_Surround_RR",  "EDMP_Surround_LFE",
+        "EDMP_Surround_SL",  "EDMP_Surround_SR",  "EDMP_Surround_FWL", "EDMP_Surround_FWR",
 };
 
 static_assert(wwise::IsEdmpOwnGameObject(kEdmpCockpitLeftGo));
@@ -51,6 +60,10 @@ static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundCGo));
 static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundRlGo));
 static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundRrGo));
 static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundLfeGo));
+static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundSlGo));
+static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundSrGo));
+static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundFwlGo));
+static_assert(wwise::IsEdmpOwnGameObject(kEdmpSurroundFwrGo));
 
 struct CockpitSpeakerSpec {
     wwise::AkGameObjectID game_obj = wwise::AK_INVALID_GAME_OBJECT;
@@ -105,6 +118,19 @@ struct CockpitFrameAnchorState {
 // Returns speaker layout for Mode B: Virtual 6-Speaker Surround (5 x 3D Mono + 1 x 2D Mono LFE).
 [[nodiscard]] std::array<CockpitSpeakerSpec, kVirtualSurroundSpeakerCount>
 GetVirtualSurround6Layout(ShipClass ship_class) noexcept;
+
+// Returns speaker layout for Mode C: Virtual 8-Speaker Surround 7.1 (7 x 3D Mono + 1 x 2D Mono LFE).
+[[nodiscard]] std::array<CockpitSpeakerSpec, kVirtualSurround71SpeakerCount>
+GetVirtualSurround71Layout(ShipClass ship_class) noexcept;
+
+// Returns speaker layout for Mode D: Virtual 10-Speaker Surround 9.1 (9 x 3D Mono + 1 x 2D Mono LFE).
+[[nodiscard]] std::array<CockpitSpeakerSpec, kVirtualSurround91SpeakerCount>
+GetVirtualSurround91Layout(ShipClass ship_class) noexcept;
+
+// Unified dispatcher that fills `out` with the layout for `mode` and returns the speaker count.
+[[nodiscard]] std::size_t FillCockpitSpatialLayout(
+    CockpitSpatialMode mode, ShipClass ship_class,
+    std::array<CockpitSpeakerSpec, kMaxSpatialCockpitSpeakers>& out) noexcept;
 
 // Updates cockpit frame anchor using Priority 1 (native Wwise ship-frame GameObj) with
 // Priority 3 graceful fallback to listener-relative orientation.

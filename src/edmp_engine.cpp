@@ -731,7 +731,7 @@ void EdmpEngine::ResetAutoEnvStateLocked() noexcept {
             bus_aux_applied_sends_[s][i] = CapturedAuxSend{};
         }
     }
-    for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+    for (std::size_t k = 0u; k < kMaxSpatialCockpitSpeakers; ++k) {
         spatial_voices_[k].aux_applied_count = 0u;
         for (std::uint32_t i = 0u; i < 4u; ++i) {
             spatial_voices_[k].aux_applied_sends[i] = CapturedAuxSend{};
@@ -763,7 +763,7 @@ void EdmpEngine::ClearBusAuxSendsLocked(std::size_t slot) noexcept {
 }
 
 void EdmpEngine::ClearSpatialAuxSendsLocked(std::size_t idx) noexcept {
-    if (idx >= kVirtualSurroundSpeakerCount) {
+    if (idx >= kMaxSpatialCockpitSpeakers) {
         return;
     }
     auto& sv = spatial_voices_[idx];
@@ -795,7 +795,7 @@ void EdmpEngine::ClearAllAutoEnvSendsLocked() noexcept {
         for (std::size_t s = 0u; s < kRoutingModeCount; ++s) {
             ClearBusAuxSendsLocked(s);
         }
-        for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+        for (std::size_t k = 0u; k < kMaxSpatialCockpitSpeakers; ++k) {
             ClearSpatialAuxSendsLocked(k);
         }
     }
@@ -995,7 +995,7 @@ EdmpEngine::LoadedBankResult EdmpEngine::LoadRoutingBankWithFailOpenLocked(
 }
 
 void EdmpEngine::StopSpatialCockpitVoicesLocked() {
-    for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+    for (std::size_t k = 0u; k < kMaxSpatialCockpitSpeakers; ++k) {
         auto& sv = spatial_voices_[k];
         if (sv.playing_id != wwise::AK_INVALID_PLAYING_ID) {
             if (api_.StopPlayingID) {
@@ -1047,20 +1047,10 @@ bool EdmpEngine::StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode) {
     effective_ship_class_atomic_.store(static_cast<std::uint8_t>(eff_ship),
                                        std::memory_order_release);
 
-    std::array<CockpitSpeakerSpec, kVirtualSurroundSpeakerCount> specs{};
-    std::size_t count = 0u;
-    if (mode == CockpitSpatialMode::CockpitStereoLR) {
-        const auto lr = GetCockpitStereoLrLayout(eff_ship);
-        count = lr.size();
-        for (std::size_t i = 0u; i < count; ++i) {
-            specs[i] = lr[i];
-        }
-    } else {
-        const auto sur = GetVirtualSurround6Layout(eff_ship);
-        count = sur.size();
-        for (std::size_t i = 0u; i < count; ++i) {
-            specs[i] = sur[i];
-        }
+    std::array<CockpitSpeakerSpec, kMaxSpatialCockpitSpeakers> specs{};
+    const std::size_t count = FillCockpitSpatialLayout(mode, eff_ship, specs);
+    if (count == 0u) {
+        return false;
     }
 
     if (api_.RegisterGameObjAnsi) {
@@ -1420,7 +1410,7 @@ void EdmpEngine::SetBusReverb(RoutingMode mode, float wet) {
     if (clamped <= 0.001f && !aux_send_enabled_atomic_.load(std::memory_order_acquire)) {
         ClearBusAuxSendsLocked(slot);
         if (mode == RoutingMode::Cockpit) {
-            for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+            for (std::size_t k = 0u; k < kMaxSpatialCockpitSpeakers; ++k) {
                 ClearSpatialAuxSendsLocked(k);
             }
         }
@@ -2155,42 +2145,23 @@ void EdmpEngine::SyncCockpitSpatialPositionsLocked(
     }
 
     const ShipClass eff_ship = ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_);
-    if (active_spatial_mode_ == CockpitSpatialMode::CockpitStereoLR) {
-        const auto layout = GetCockpitStereoLrLayout(eff_ship);
-        const std::size_t n = std::min(spatial_voice_count_, layout.size());
-        for (std::size_t k = 0u; k < n; ++k) {
-            auto& sv = spatial_voices_[k];
-            if (!layout[k].is_spatial_3d || sv.playing_id == wwise::AK_INVALID_PLAYING_ID) {
-                continue;
-            }
-            const wwise::AkTransform world_tf =
-                ComputeSpeakerWorldTransform(cockpit_anchor_.basis, layout[k]);
-            if (sv.has_last_pos && TransformApproxEqual(sv.last_pos, world_tf, 0.01f)) {
-                continue;
-            }
-            if (api_.SetPosition(layout[k].game_obj, world_tf) == wwise::AK_Success) {
-                sv.last_pos = world_tf;
-                sv.has_last_pos = true;
-            }
+    std::array<CockpitSpeakerSpec, kMaxSpatialCockpitSpeakers> layout{};
+    const std::size_t layout_count = FillCockpitSpatialLayout(active_spatial_mode_, eff_ship, layout);
+    const std::size_t n = std::min(spatial_voice_count_, layout_count);
+    for (std::size_t k = 0u; k < n; ++k) {
+        auto& sv = spatial_voices_[k];
+        // Never call SetPosition on 2D Mono LFE subwoofer.
+        if (!layout[k].is_spatial_3d || sv.playing_id == wwise::AK_INVALID_PLAYING_ID) {
+            continue;
         }
-    } else if (active_spatial_mode_ == CockpitSpatialMode::VirtualSurround6) {
-        const auto layout = GetVirtualSurround6Layout(eff_ship);
-        const std::size_t n = std::min(spatial_voice_count_, layout.size());
-        for (std::size_t k = 0u; k < n; ++k) {
-            auto& sv = spatial_voices_[k];
-            // Never call SetPosition on 2D Mono LFE subwoofer.
-            if (!layout[k].is_spatial_3d || sv.playing_id == wwise::AK_INVALID_PLAYING_ID) {
-                continue;
-            }
-            const wwise::AkTransform world_tf =
-                ComputeSpeakerWorldTransform(cockpit_anchor_.basis, layout[k]);
-            if (sv.has_last_pos && TransformApproxEqual(sv.last_pos, world_tf, 0.01f)) {
-                continue;
-            }
-            if (api_.SetPosition(layout[k].game_obj, world_tf) == wwise::AK_Success) {
-                sv.last_pos = world_tf;
-                sv.has_last_pos = true;
-            }
+        const wwise::AkTransform world_tf =
+            ComputeSpeakerWorldTransform(cockpit_anchor_.basis, layout[k]);
+        if (sv.has_last_pos && TransformApproxEqual(sv.last_pos, world_tf, 0.01f)) {
+            continue;
+        }
+        if (api_.SetPosition(layout[k].game_obj, world_tf) == wwise::AK_Success) {
+            sv.last_pos = world_tf;
+            sv.has_last_pos = true;
         }
     }
 }

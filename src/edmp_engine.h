@@ -303,7 +303,7 @@ private:
 
     bool bus_game_obj_registered_[kRoutingModeCount]{};
     bool spatial_game_obj_registered_[kTotalCockpitSpatialGameObjects]{};
-    SpatialVoiceSlot spatial_voices_[kVirtualSurroundSpeakerCount]{};
+    SpatialVoiceSlot spatial_voices_[kMaxSpatialCockpitSpeakers]{};
     std::size_t spatial_voice_count_ = 0u;
     CockpitSpatialMode active_spatial_mode_ = CockpitSpatialMode::Off;
     ShipClass detected_ship_class_ = ShipClass::Medium;
