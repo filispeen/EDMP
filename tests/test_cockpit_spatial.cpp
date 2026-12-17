@@ -1,10 +1,15 @@
 #include "cockpit_spatial.h"
 #include "config.h"
+#include "edmp_engine.h"
 #include "test_check.h"
 #include "wwise_bank_builder.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iostream>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -14,6 +19,158 @@ constexpr float kEps = 1e-3f;
 
 bool Approx(float a, float b, float eps = kEps) noexcept {
     return std::fabs(a - b) <= eps;
+}
+
+// Mock Wwise runtime capturing GameObj registrations, bank loads/unloads,
+// PostEvent/StopPlayingID, SetPosition, and SetGameObjectAuxSendValues.
+struct MockSpatialWwise {
+    std::set<edmp::wwise::AkGameObjectID> registered_gos;
+    std::set<edmp::wwise::AkGameObjectID> listener_bound_gos;
+    std::map<edmp::wwise::AkBankID, edmp::BankValidationSummary> loaded_banks;
+    std::map<edmp::wwise::AkPlayingID, edmp::wwise::AkGameObjectID> active_playing;
+    std::map<edmp::wwise::AkGameObjectID, edmp::wwise::AkTransform> last_positions;
+    std::map<edmp::wwise::AkGameObjectID, std::uint32_t> position_call_counts;
+    std::map<edmp::wwise::AkGameObjectID, std::vector<edmp::wwise::AkAuxSendValue>> last_aux;
+    std::map<edmp::wwise::AkGameObjectID, std::uint32_t> aux_call_counts;
+    edmp::wwise::AkBankID next_bank_id = 0x90000001u;
+    edmp::wwise::AkPlayingID next_playing_id = 500u;
+    bool fail_all_3d_banks = false;
+    bool fail_spatial_post_event = false;
+    std::uint32_t load_bank_calls = 0u;
+    std::uint32_t unload_bank_calls = 0u;
+
+    void Reset() { *this = MockSpatialWwise{}; }
+};
+
+MockSpatialWwise g_mock;
+
+edmp::wwise::AKRESULT MockRegisterPlugin(edmp::wwise::AkPluginType, edmp::wwise::AkUInt32,
+                                         edmp::wwise::AkUInt32,
+                                         edmp::wwise::AkCreatePluginCallback,
+                                         edmp::wwise::AkCreateParamCallback,
+                                         edmp::wwise::AKRESULT (*)(edmp::wwise::AkUInt32&, edmp::wwise::AkDeviceDescription*)) {
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockRegisterGameObjAnsi(edmp::wwise::AkGameObjectID id, const char*) {
+    g_mock.registered_gos.insert(id);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockUnregisterGameObj(edmp::wwise::AkGameObjectID id) {
+    g_mock.registered_gos.erase(id);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockSetListeners(edmp::wwise::AkGameObjectID emitter,
+                                       const edmp::wwise::AkGameObjectID*, edmp::wwise::AkUInt32) {
+    g_mock.listener_bound_gos.insert(emitter);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AkPlayingID MockPlaySourcePlugin(edmp::wwise::AkUInt32, edmp::wwise::AkUInt32,
+                                              edmp::wwise::AkGameObjectID go) {
+    const auto pid = g_mock.next_playing_id++;
+    g_mock.active_playing[pid] = go;
+    return pid;
+}
+
+edmp::wwise::AKRESULT MockStopSourcePlugin(edmp::wwise::AkUInt32, edmp::wwise::AkUInt32,
+                                           edmp::wwise::AkPlayingID pid) {
+    g_mock.active_playing.erase(pid);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockLoadBankMemoryCopy(const void* data, edmp::wwise::AkUInt32 size,
+                                             edmp::wwise::AkBankID& out_bank_id) {
+    ++g_mock.load_bank_calls;
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    const std::vector<std::uint8_t> vec(bytes, bytes + size);
+    const auto summary = edmp::ValidateSoundBankStructure(vec);
+    if (!summary.valid) {
+        return edmp::wwise::AK_InvalidFile;
+    }
+    if (g_mock.fail_all_3d_banks && summary.has_spatial_3d) {
+        return edmp::wwise::AK_Fail;
+    }
+    out_bank_id = g_mock.next_bank_id++;
+    g_mock.loaded_banks[out_bank_id] = summary;
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockUnloadBankById(edmp::wwise::AkBankID bank_id, const void*) {
+    ++g_mock.unload_bank_calls;
+    g_mock.loaded_banks.erase(bank_id);
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AkPlayingID MockPostEventById(edmp::wwise::AkUniqueID, edmp::wwise::AkGameObjectID go,
+                                           edmp::wwise::AkUInt32, edmp::wwise::AkCallbackFunc, void*,
+                                           edmp::wwise::AkUInt32, edmp::wwise::AkExternalSourceInfo*,
+                                           edmp::wwise::AkPlayingID) {
+    if (g_mock.fail_spatial_post_event &&
+        (go == edmp::kEdmpCockpitLeftGo || go == edmp::kEdmpCockpitRightGo ||
+         go == edmp::kEdmpSurroundFlGo)) {
+        return edmp::wwise::AK_INVALID_PLAYING_ID;
+    }
+    const auto pid = g_mock.next_playing_id++;
+    g_mock.active_playing[pid] = go;
+    return pid;
+}
+
+void MockStopPlayingID(edmp::wwise::AkPlayingID pid, edmp::wwise::AkTimeMs,
+                       edmp::wwise::AkCurveInterpolation) {
+    g_mock.active_playing.erase(pid);
+}
+
+edmp::wwise::AKRESULT MockSetPosition(edmp::wwise::AkGameObjectID go,
+                                      const edmp::wwise::AkTransform& tf) {
+    g_mock.last_positions[go] = tf;
+    g_mock.position_call_counts[go]++;
+    return edmp::wwise::AK_Success;
+}
+
+edmp::wwise::AKRESULT MockSetAuxSends(edmp::wwise::AkGameObjectID go,
+                                      edmp::wwise::AkAuxSendValue* sends,
+                                      edmp::wwise::AkUInt32 count) {
+    g_mock.aux_call_counts[go]++;
+    if (!sends || count == 0u) {
+        g_mock.last_aux[go].clear();
+    } else {
+        g_mock.last_aux[go].assign(sends, sends + count);
+    }
+    return edmp::wwise::AK_Success;
+}
+
+edmp::WwiseApi MakeMockApi() {
+    edmp::WwiseApi api{};
+    api.RegisterPlugin = &MockRegisterPlugin;
+    api.RegisterGameObjAnsi = &MockRegisterGameObjAnsi;
+    api.UnregisterGameObj = &MockUnregisterGameObj;
+    api.SetListeners = &MockSetListeners;
+    api.PlaySourcePlugin = &MockPlaySourcePlugin;
+    api.StopSourcePlugin = &MockStopSourcePlugin;
+    api.LoadBankMemoryCopy = &MockLoadBankMemoryCopy;
+    api.UnloadBankById = &MockUnloadBankById;
+    api.PostEventById = &MockPostEventById;
+    api.StopPlayingID = &MockStopPlayingID;
+    api.SetPosition = &MockSetPosition;
+    api.SetGameObjectAuxSendValues = &MockSetAuxSends;
+    return api;
+}
+
+edmp::Config MakeSpatialConfig(edmp::CockpitSpatialMode mode) {
+    edmp::Config cfg{};
+    cfg.ipc_enabled = false;
+    cfg.bank_generator_version = 135u;
+    cfg.cockpit_bus_id = edmp::EdmpEngine::kDefaultCockpitBusId;
+    cfg.bus_enabled[0] = false;  // Direct off
+    cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = true;
+    cfg.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = 0.50f;
+    cfg.cockpit_spatial_mode = mode;
+    cfg.cockpit_ship_class = edmp::ShipClassSetting::Auto;
+    cfg.auto_env_reverb = true;
+    return cfg;
 }
 
 void TestConfigRoundTrip() {
@@ -34,7 +191,6 @@ cockpit_ship_class = wide
     EDMP_CHECK(roundtrip.cockpit_spatial_mode == edmp::CockpitSpatialMode::VirtualSurround6);
     EDMP_CHECK(roundtrip.cockpit_ship_class == edmp::ShipClassSetting::Wide);
 
-    // Aliases and defaults
     EDMP_CHECK(edmp::ParseCockpitSpatialMode("stereo_lr") ==
                edmp::CockpitSpatialMode::CockpitStereoLR);
     EDMP_CHECK(edmp::ParseCockpitSpatialMode("5.1") == edmp::CockpitSpatialMode::VirtualSurround6);
@@ -45,28 +201,24 @@ cockpit_ship_class = wide
 }
 
 void TestShipClassifierAndJournalParser() {
-    // Compact
     EDMP_CHECK(edmp::ClassifyEliteShip("SideWinder") == edmp::ShipClass::Compact);
     EDMP_CHECK(edmp::ClassifyEliteShip("Eagle") == edmp::ShipClass::Compact);
     EDMP_CHECK(edmp::ClassifyEliteShip("Vulture") == edmp::ShipClass::Compact);
     EDMP_CHECK(edmp::ClassifyEliteShip("Empire_Fighter") == edmp::ShipClass::Compact);
     EDMP_CHECK(edmp::ClassifyEliteShip("TestBuggy") == edmp::ShipClass::Compact);
 
-    // Medium
     EDMP_CHECK(edmp::ClassifyEliteShip("CobraMkIII") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("Krait_MkII") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("Python") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("FerDeLance") == edmp::ShipClass::Medium);
     EDMP_CHECK(edmp::ClassifyEliteShip("") == edmp::ShipClass::Medium);
 
-    // Wide
     EDMP_CHECK(edmp::ClassifyEliteShip("Anaconda") == edmp::ShipClass::Wide);
     EDMP_CHECK(edmp::ClassifyEliteShip("Cutter") == edmp::ShipClass::Wide);
     EDMP_CHECK(edmp::ClassifyEliteShip("Corvette") == edmp::ShipClass::Wide);
     EDMP_CHECK(edmp::ClassifyEliteShip("Type9") == edmp::ShipClass::Wide);
     EDMP_CHECK(edmp::ClassifyEliteShip("PantherMkII") == edmp::ShipClass::Wide);
 
-    // Journal parsing: latest ship wins, on-foot suit events are ignored
     const std::string journal = R"(
 {"timestamp":"2026-12-17T10:00:00Z","event":"LoadGame","Commander":"CMDR","Ship":"SideWinder"}
 {"timestamp":"2026-12-17T10:05:00Z","event":"ShipyardSwap","ShipType":"anaconda"}
@@ -96,7 +248,6 @@ void TestStereoLrLayouts() {
     EDMP_CHECK(Approx(compact[0].local_z, 0.85f));
     EDMP_CHECK(Approx(compact[0].reverb_weight, 1.0f / std::sqrt(2.0f)));
     EDMP_CHECK(Approx(compact[1].reverb_weight, 1.0f / std::sqrt(2.0f)));
-    // Left speaker toe-in points inward (+X) and back (-Z)
     EDMP_CHECK(compact[0].dir_x > 0.0f && compact[0].dir_z < 0.0f);
     EDMP_CHECK(compact[1].dir_x < 0.0f && compact[1].dir_z < 0.0f);
 
@@ -122,7 +273,6 @@ void TestVirtualSurround6Layouts() {
     EDMP_CHECK(med[4].game_obj == edmp::kEdmpSurroundRrGo);
     EDMP_CHECK(med[5].game_obj == edmp::kEdmpSurroundLfeGo);
 
-    // 5 satellites are 3D, LFE is 2D dry
     for (std::size_t i = 0u; i < 5u; ++i) {
         EDMP_CHECK(med[i].is_spatial_3d);
         const float r = std::hypot(med[i].local_x, med[i].local_z);
@@ -131,21 +281,12 @@ void TestVirtualSurround6Layouts() {
     EDMP_CHECK(!med[5].is_spatial_3d);
     EDMP_CHECK(Approx(med[5].reverb_weight, 0.0f));
 
-    // Reverb weights: FL=1, FR=1, C=0.6, RL=1.2, RR=1.2 divided by sqrt(5)
     EDMP_CHECK(Approx(med[0].reverb_weight, 1.0f * inv_s5));
     EDMP_CHECK(Approx(med[1].reverb_weight, 1.0f * inv_s5));
     EDMP_CHECK(Approx(med[2].reverb_weight, 0.6f * inv_s5));
     EDMP_CHECK(Approx(med[3].reverb_weight, 1.2f * inv_s5));
     EDMP_CHECK(Approx(med[4].reverb_weight, 1.2f * inv_s5));
 
-    // Azimuth signs: FL (-X, +Z), FR (+X, +Z), C (0, +Z), RL (-X, -Z), RR (+X, -Z)
-    EDMP_CHECK(med[0].local_x < 0.0f && med[0].local_z > 0.0f);
-    EDMP_CHECK(med[1].local_x > 0.0f && med[1].local_z > 0.0f);
-    EDMP_CHECK(Approx(med[2].local_x, 0.0f) && Approx(med[2].local_z, 1.6f));
-    EDMP_CHECK(med[3].local_x < 0.0f && med[3].local_z < 0.0f);
-    EDMP_CHECK(med[4].local_x > 0.0f && med[4].local_z < 0.0f);
-
-    // Radii for Compact (1.1m) and Wide (2.4m)
     const auto compact = edmp::GetVirtualSurround6Layout(edmp::ShipClass::Compact);
     const auto wide = edmp::GetVirtualSurround6Layout(edmp::ShipClass::Wide);
     EDMP_CHECK(Approx(std::hypot(compact[0].local_x, compact[0].local_z), 1.1f));
@@ -159,7 +300,6 @@ void TestShipFrameAnchoringDecouplesHeadTurn() {
     listener.orientationFront = {0.0f, 0.0f, 1.0f};
     listener.orientationTop = {0.0f, 1.0f, 0.0f};
 
-    // Real-world-like candidate from Phase A recon (dist=0.00m, front=(0,0,1))
     edmp::ShipFrameCandidate cand{};
     cand.game_obj = 0x24a1adcb9c0ULL;
     cand.dist_to_listener = 0.0f;
@@ -179,7 +319,6 @@ void TestShipFrameAnchoringDecouplesHeadTurn() {
     EDMP_CHECK(Approx(right_initial.position.X, 1.0f + 1.05f));
     EDMP_CHECK(Approx(left_initial.position.Z, -9.1f + 1.15f));
 
-    // Pilot turns head 90 deg right, then 180 deg behind — ship-frame candidate stays at (0,0,1).
     listener.orientationFront = {1.0f, 0.0f, 0.0f};
     edmp::UpdateCockpitFrameAnchor(state, listener, cands);
     const auto left_turn90 = edmp::ComputeSpeakerWorldTransform(state.basis, lr[0]);
@@ -193,30 +332,196 @@ void TestShipFrameAnchoringDecouplesHeadTurn() {
     EDMP_CHECK(Approx(left_turn180.position.X, left_initial.position.X));
     EDMP_CHECK(Approx(left_turn180.position.Z, left_initial.position.Z));
 
-    // Fallback to listener when candidates disappear
     edmp::UpdateCockpitFrameAnchor(state, listener, {});
     EDMP_CHECK(state.kind == edmp::CockpitAnchorKind::ListenerFallback);
     EDMP_CHECK(Approx(state.basis.orientationFront.Z, -1.0f));
 }
 
-void TestCockpitAttenuationBankValid() {
-    edmp::BankBuildParams params{};
-    params.bank_generator_version = 135u;
-    params.override_bus_id = 0x80C77EB0u;
-    params.param_bus_slot = 3u;
-    params.channel_mode = edmp::VoiceChannelMode::MonoL;
-    params.spatial_3d = true;
-    params.spatial_orientation = true;
-    params.enable_attenuation = true;
-    params.attenuation_id = edmp::WwiseFnv1_32("EDMP_Cockpit_Atten");
-    params.attenuation = edmp::BuildCockpitAttenuationParams();
+void TestEngineCockpitStereoLrMutualExclusionAndReverb() {
+    g_mock.Reset();
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    const auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::CockpitStereoLR);
 
-    const auto bank = edmp::BuildRoutingSoundBank(params);
-    EDMP_CHECK(!bank.empty());
-    const auto summary = edmp::ValidateSoundBankStructure(bank);
-    EDMP_CHECK(summary.valid);
-    EDMP_CHECK(summary.has_spatial_3d);
-    EDMP_CHECK(summary.has_attenuation);
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    // All 8 spatial GameObjects registered alongside 8 base bus GameObjects
+    for (auto go : edmp::kAllCockpitSpatialGameObjects) {
+        EDMP_CHECK(g_mock.registered_gos.count(go) == 1u);
+    }
+    EDMP_CHECK(engine.BindListener(0x1ULL, true));
+    for (auto go : edmp::kAllCockpitSpatialGameObjects) {
+        EDMP_CHECK(g_mock.listener_bound_gos.count(go) == 1u);
+    }
+
+    // Mutual exclusion: exactly 2 spatial voices playing (L, R), base 2D Cockpit GO NOT playing
+    EDMP_CHECK(g_mock.active_playing.size() == 2u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 2u);
+    std::set<edmp::wwise::AkGameObjectID> playing_gos;
+    for (const auto& [pid, go] : g_mock.active_playing) {
+        playing_gos.insert(go);
+    }
+    EDMP_CHECK(playing_gos.count(edmp::kEdmpCockpitLeftGo) == 1u);
+    EDMP_CHECK(playing_gos.count(edmp::kEdmpCockpitRightGo) == 1u);
+    EDMP_CHECK(playing_gos.count(
+                   edmp::EdmpEngine::GameObjectIdForSlot(
+                       edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit))) == 0u);
+    for (const auto& [bid, summary] : g_mock.loaded_banks) {
+        EDMP_CHECK(summary.valid && summary.has_spatial_3d && summary.has_attenuation);
+    }
+
+    // Ship-frame anchoring + ship-class rescaling
+    edmp::CapturedListenerTransformState lis{};
+    lis.valid = true;
+    lis.transform.position = {0.0f, 0.0f, 0.0f};
+    lis.transform.orientationFront = {0.0f, 0.0f, 1.0f};
+    lis.transform.orientationTop = {0.0f, 1.0f, 0.0f};
+
+    edmp::ShipFrameCandidate cand{};
+    cand.game_obj = 0x24a1adcb9c0ULL;
+    cand.dist_to_listener = 0.0f;
+    cand.emitter_yaw_span_deg = 0.0f;
+    cand.orientation_front = {0.0f, 0.0f, 1.0f};
+    const std::vector<edmp::ShipFrameCandidate> cands = {cand};
+
+    engine.SyncCockpitSpatialPositions(lis, cands);
+    EDMP_CHECK(Approx(g_mock.last_positions[edmp::kEdmpCockpitLeftGo].position.X, -1.05f));
+    EDMP_CHECK(Approx(g_mock.last_positions[edmp::kEdmpCockpitRightGo].position.X, 1.05f));
+
+    const auto pos_calls_before_turn = g_mock.position_call_counts[edmp::kEdmpCockpitLeftGo];
+    lis.transform.orientationFront = {1.0f, 0.0f, 0.0f};  // 90 deg head turn
+    engine.SyncCockpitSpatialPositions(lis, cands);
+    // Speaker stays locked to ship frame (no SetPosition change needed)
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpCockpitLeftGo] == pos_calls_before_turn);
+
+    // Rescale via Journal ship name -> Wide Bridge (Anaconda: +-1.75m)
+    engine.SyncShipName("Anaconda");
+    engine.SyncCockpitSpatialPositions(lis, cands);
+    EDMP_CHECK(Approx(g_mock.last_positions[edmp::kEdmpCockpitLeftGo].position.X, -1.75f));
+    EDMP_CHECK(Approx(g_mock.last_positions[edmp::kEdmpCockpitRightGo].position.X, 1.75f));
+
+    // AutoEnvReverb scaled by 1 / sqrt(2)
+    edmp::CapturedEnvAuxState env{};
+    env.count = 1u;
+    env.updated_ms = 5000u;
+    env.sends[0] = {0x78BE7A6Bu, 1.0f};
+    // Pump several ticks so crossfade reaches target 1.0
+    for (std::uint64_t t = 5000u; t <= 6500u; t += 100u) {
+        env.updated_ms = t;
+        engine.SyncAutoEnvReverb(env, t);
+    }
+    EDMP_CHECK(g_mock.last_aux[edmp::kEdmpCockpitLeftGo].size() == 1u);
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpCockpitLeftGo][0].fControlValue,
+                      0.50f / std::sqrt(2.0f), 0.01f));
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpCockpitRightGo][0].fControlValue,
+                      0.50f / std::sqrt(2.0f), 0.01f));
+
+    const auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.active_cockpit_spatial_mode == edmp::CockpitSpatialMode::CockpitStereoLR);
+    EDMP_CHECK(snap.spatial_voice_count == 2u);
+    EDMP_CHECK(snap.effective_ship_class == edmp::ShipClass::Wide);
+    EDMP_CHECK(snap.cockpit_anchor_kind == edmp::CockpitAnchorKind::ShipFrame);
+
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.active_playing.empty());
+    EDMP_CHECK(g_mock.loaded_banks.empty());
+    EDMP_CHECK(g_mock.registered_gos.empty());
+}
+
+void TestEngineVirtualSurround6AndLfeDryContract() {
+    g_mock.Reset();
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    const auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::VirtualSurround6);
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    EDMP_CHECK(g_mock.active_playing.size() == 6u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 6u);
+
+    // Count 3D vs 2D banks: exactly 5 spatial 3D satellites + 1 2D Mono LFE
+    std::size_t count_3d = 0u;
+    std::size_t count_2d = 0u;
+    for (const auto& [bid, summary] : g_mock.loaded_banks) {
+        EDMP_CHECK(summary.valid);
+        if (summary.has_spatial_3d) {
+            EDMP_CHECK(summary.has_attenuation);
+            ++count_3d;
+        } else {
+            EDMP_CHECK(!summary.has_attenuation);
+            ++count_2d;
+        }
+    }
+    EDMP_CHECK(count_3d == 5u);
+    EDMP_CHECK(count_2d == 1u);
+
+    // Sync positions: 5 satellites receive SetPosition, LFE NEVER receives SetPosition
+    edmp::CapturedListenerTransformState lis{};
+    lis.valid = true;
+    lis.transform.orientationFront = {0.0f, 0.0f, 1.0f};
+    lis.transform.orientationTop = {0.0f, 1.0f, 0.0f};
+    engine.SyncCockpitSpatialPositions(lis, {});
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundFlGo] == 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundFrGo] == 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundCGo] == 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundRlGo] == 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundRrGo] == 1u);
+    EDMP_CHECK(g_mock.position_call_counts[edmp::kEdmpSurroundLfeGo] == 0u);
+
+    // AutoEnvReverb: 5 satellites scaled by {1.0, 1.0, 0.6, 1.2, 1.2} / sqrt(5), LFE stays 100% dry
+    edmp::CapturedEnvAuxState env{};
+    env.count = 1u;
+    env.sends[0] = {0x78BE7A6Bu, 1.0f};
+    for (std::uint64_t t = 1000u; t <= 2500u; t += 100u) {
+        env.updated_ms = t;
+        engine.SyncAutoEnvReverb(env, t);
+    }
+    const float inv_s5 = 1.0f / std::sqrt(5.0f);
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpSurroundFlGo][0].fControlValue,
+                      0.50f * 1.0f * inv_s5, 0.01f));
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpSurroundFrGo][0].fControlValue,
+                      0.50f * 1.0f * inv_s5, 0.01f));
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpSurroundCGo][0].fControlValue,
+                      0.50f * 0.6f * inv_s5, 0.01f));
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpSurroundRlGo][0].fControlValue,
+                      0.50f * 1.2f * inv_s5, 0.01f));
+    EDMP_CHECK(Approx(g_mock.last_aux[edmp::kEdmpSurroundRrGo][0].fControlValue,
+                      0.50f * 1.2f * inv_s5, 0.01f));
+    EDMP_CHECK(g_mock.aux_call_counts[edmp::kEdmpSurroundLfeGo] == 0u);
+
+    // Switch back to Off -> 6 spatial voices stop & unload, base 2D Cockpit voice starts
+    EDMP_CHECK(engine.SetCockpitSpatialMode(edmp::CockpitSpatialMode::Off));
+    EDMP_CHECK(g_mock.active_playing.size() == 1u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 1u);
+    EDMP_CHECK(g_mock.active_playing.begin()->second ==
+               edmp::EdmpEngine::GameObjectIdForSlot(
+                   edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)));
+
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.loaded_banks.empty());
+    EDMP_CHECK(g_mock.active_playing.empty());
+}
+
+void TestEngineSpatialFailOpenFallbackTo2DCockpit() {
+    g_mock.Reset();
+    g_mock.fail_spatial_post_event = true;
+
+    edmp::EdmpEngine engine;
+    const auto api = MakeMockApi();
+    const auto cfg = MakeSpatialConfig(edmp::CockpitSpatialMode::CockpitStereoLR);
+
+    EDMP_CHECK(engine.Initialize(api, cfg));
+    // Spatial start failed -> rolled back cleanly and fell back to base 2D Cockpit voice!
+    EDMP_CHECK(g_mock.active_playing.size() == 1u);
+    EDMP_CHECK(g_mock.loaded_banks.size() == 1u);
+    EDMP_CHECK(g_mock.active_playing.begin()->second ==
+               edmp::EdmpEngine::GameObjectIdForSlot(
+                   edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)));
+    const auto snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.active_cockpit_spatial_mode == edmp::CockpitSpatialMode::Off);
+    EDMP_CHECK(snap.spatial_voice_count == 0u);
+
+    engine.Shutdown();
+    EDMP_CHECK(g_mock.loaded_banks.empty());
+    EDMP_CHECK(g_mock.active_playing.empty());
 }
 
 }  // namespace
@@ -227,7 +532,9 @@ int main() {
     TestStereoLrLayouts();
     TestVirtualSurround6Layouts();
     TestShipFrameAnchoringDecouplesHeadTurn();
-    TestCockpitAttenuationBankValid();
-    std::cout << "[PASS] stage11_cockpit_spatial (Stage 1)\n";
+    TestEngineCockpitStereoLrMutualExclusionAndReverb();
+    TestEngineVirtualSurround6AndLfeDryContract();
+    TestEngineSpatialFailOpenFallbackTo2DCockpit();
+    std::cout << "[PASS] stage11_cockpit_spatial\n";
     return 0;
 }

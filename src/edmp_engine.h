@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio_source_plugin.h"
+#include "cockpit_spatial.h"
 #include "config.h"
 #include "ipc_audio_receiver.h"
 #include "wwise_api.h"
@@ -60,6 +61,13 @@ struct TelemetrySnapshot {
     float emitter_offset_x = 0.0f;
     float emitter_offset_y = 0.25f;
     float emitter_offset_z = 0.80f;
+    CockpitSpatialMode cockpit_spatial_mode = CockpitSpatialMode::Off;
+    CockpitSpatialMode active_cockpit_spatial_mode = CockpitSpatialMode::Off;
+    ShipClassSetting cockpit_ship_class_setting = ShipClassSetting::Auto;
+    ShipClass effective_ship_class = ShipClass::Medium;
+    CockpitAnchorKind cockpit_anchor_kind = CockpitAnchorKind::None;
+    wwise::AkGameObjectID cockpit_anchor_go = wwise::AK_INVALID_GAME_OBJECT;
+    std::uint32_t spatial_voice_count = 0u;
     float active_vacuum_depth = 0.0f;
     float active_duck_gain = 1.0f;
     float active_lpf_cutoff_hz = 20000.0f;
@@ -185,8 +193,13 @@ public:
     // Coordinates vacuum filter, COVAS voice ducking, and optional listener-relative 3D positioning.
     void SetDynamicEffects(bool vacuum_enabled, bool covas_ducking_enabled, float covas_ducking_gain);
     void SetSpatial3D(bool enabled, float offset_x, float offset_y, float offset_z);
+    bool SetCockpitSpatialMode(CockpitSpatialMode mode);
+    void SetCockpitShipClass(ShipClassSetting setting);
+    void SyncShipName(std::string_view ship_name);
     void SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::uint64_t now_ms);
     void SyncListenerPosition(const CapturedListenerTransformState& listener_tf);
+    void SyncCockpitSpatialPositions(const CapturedListenerTransformState& listener_tf,
+                                     const std::vector<ShipFrameCandidate>& candidates);
 
     // Returns current config merged with live runtime edits, and consumes debounced INI saves.
     [[nodiscard]] Config ExportRuntimeConfig() const;
@@ -251,12 +264,19 @@ private:
     void MarkConfigDirtyLocked() noexcept;
     void ResetAutoEnvStateLocked() noexcept;
     void ClearBusAuxSendsLocked(std::size_t slot) noexcept;
+    void ClearSpatialAuxSendsLocked(std::size_t idx) noexcept;
     void ClearAllAutoEnvSendsLocked() noexcept;
     void RefreshAutoEnvTelemetryLocked() noexcept;
     bool HasSpatialReverbBusActiveLocked() const noexcept;
     bool HasReverbEligibleBusActiveLocked() const noexcept;
     void UpdateBusGainsLocked() noexcept;
     void SyncSummaryAtomicsLocked() noexcept;
+    bool UnloadRoutingBankLocked(wwise::AkBankID bank_id);
+    void StopSpatialCockpitVoicesLocked();
+    bool StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode);
+    bool StartBase2DBusVoiceLocked(RoutingMode mode);
+    void SyncCockpitSpatialPositionsLocked(const CapturedListenerTransformState& listener_tf,
+                                           const std::vector<ShipFrameCandidate>& candidates);
     void StopBusVoiceLocked(RoutingMode mode);
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
@@ -272,7 +292,25 @@ private:
 
     bool initialized_ = false;
     bool plugin_registered_ = false;
+    struct SpatialVoiceSlot {
+        CockpitSpeakerSpec spec{};
+        wwise::AkBankID bank_id = wwise::AK_INVALID_BANK_ID;
+        wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
+        bool used_spatial_3d = false;
+        bool has_last_pos = false;
+        wwise::AkTransform last_pos{};
+        std::uint32_t aux_applied_count = 0u;
+        CapturedAuxSend aux_applied_sends[4]{};
+    };
+
     bool bus_game_obj_registered_[kRoutingModeCount]{};
+    bool spatial_game_obj_registered_[kTotalCockpitSpatialGameObjects]{};
+    SpatialVoiceSlot spatial_voices_[kVirtualSurroundSpeakerCount]{};
+    std::size_t spatial_voice_count_ = 0u;
+    CockpitSpatialMode active_spatial_mode_ = CockpitSpatialMode::Off;
+    ShipClass detected_ship_class_ = ShipClass::Medium;
+    std::string detected_ship_name_;
+    CockpitFrameAnchorState cockpit_anchor_{};
     bool using_direct_source_ = false;
     RoutingMode active_mode_ = RoutingMode::Direct;
     SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
@@ -331,6 +369,18 @@ private:
     std::atomic<float> emitter_offset_x_atomic_{0.0f};
     std::atomic<float> emitter_offset_y_atomic_{0.25f};
     std::atomic<float> emitter_offset_z_atomic_{0.80f};
+    std::atomic<std::uint8_t> cockpit_spatial_mode_atomic_{
+        static_cast<std::uint8_t>(CockpitSpatialMode::Off)};
+    std::atomic<std::uint8_t> active_cockpit_spatial_mode_atomic_{
+        static_cast<std::uint8_t>(CockpitSpatialMode::Off)};
+    std::atomic<std::uint8_t> cockpit_ship_class_setting_atomic_{
+        static_cast<std::uint8_t>(ShipClassSetting::Auto)};
+    std::atomic<std::uint8_t> effective_ship_class_atomic_{
+        static_cast<std::uint8_t>(ShipClass::Medium)};
+    std::atomic<std::uint8_t> cockpit_anchor_kind_atomic_{
+        static_cast<std::uint8_t>(CockpitAnchorKind::None)};
+    std::atomic<wwise::AkGameObjectID> cockpit_anchor_go_atomic_{wwise::AK_INVALID_GAME_OBJECT};
+    std::atomic<std::uint32_t> spatial_voice_count_atomic_{0u};
     std::atomic<float> active_vacuum_depth_atomic_{0.0f};
     std::atomic<float> active_duck_gain_atomic_{1.0f};
     std::atomic<float> active_lpf_cutoff_hz_atomic_{20000.0f};

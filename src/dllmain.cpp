@@ -266,6 +266,10 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     std::uint64_t last_telemetry_heartbeat_ms = 0u;
     std::uint64_t last_status_poll_ms = 0u;
     const std::filesystem::path status_json_path = GetEliteStatusJsonPath();
+    std::uint64_t last_journal_poll_ms = 0u;
+    std::filesystem::path last_journal_path;
+    std::filesystem::file_time_type last_journal_mtime{};
+    bool has_journal_mtime = false;
     std::filesystem::file_time_type last_status_mtime{};
     bool has_status_mtime = false;
     bool has_logged_telemetry = false;
@@ -329,6 +333,59 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                         last_status_mtime = mtime;
                         has_status_mtime = true;
                     }
+                }
+            }
+        }
+
+        if (engine_ok && !status_json_path.empty() &&
+            (last_journal_poll_ms == 0u ||
+             (monotonic_ms >= last_journal_poll_ms &&
+              (monotonic_ms - last_journal_poll_ms) >= 2000u))) {
+            last_journal_poll_ms = monotonic_ms;
+            std::error_code ec;
+            const auto journal_dir = status_json_path.parent_path();
+            std::filesystem::path newest_path;
+            std::filesystem::file_time_type newest_mtime{};
+            bool found_journal = false;
+            for (const auto& entry : std::filesystem::directory_iterator(journal_dir, ec)) {
+                if (ec) {
+                    break;
+                }
+                if (!entry.is_regular_file(ec)) {
+                    continue;
+                }
+                const auto fname = entry.path().filename().string();
+                if (fname.size() > 12u && fname.rfind("Journal.", 0u) == 0u &&
+                    fname.size() >= 4u && fname.compare(fname.size() - 4u, 4u, ".log") == 0) {
+                    const auto mt = entry.last_write_time(ec);
+                    if (!ec && (!found_journal || mt > newest_mtime)) {
+                        newest_mtime = mt;
+                        newest_path = entry.path();
+                        found_journal = true;
+                    }
+                }
+            }
+            if (found_journal &&
+                (!has_journal_mtime || newest_path != last_journal_path ||
+                 newest_mtime != last_journal_mtime)) {
+                std::ifstream jfs(newest_path, std::ios::binary | std::ios::ate);
+                if (jfs.is_open()) {
+                    const std::streamoff fsize = jfs.tellg();
+                    if (fsize > 0) {
+                        constexpr std::streamoff kMaxTailBytes = 65536;
+                        const std::streamoff start_off =
+                            (fsize > kMaxTailBytes) ? (fsize - kMaxTailBytes) : 0;
+                        jfs.seekg(start_off, std::ios::beg);
+                        std::string tail(static_cast<std::size_t>(fsize - start_off), '\0');
+                        jfs.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+                        const std::string ship = ParseEliteJournalShipName(tail);
+                        if (!ship.empty()) {
+                            g_engine.SyncShipName(ship);
+                        }
+                    }
+                    last_journal_path = newest_path;
+                    last_journal_mtime = newest_mtime;
+                    has_journal_mtime = true;
                 }
             }
         }

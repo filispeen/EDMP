@@ -196,6 +196,10 @@ bool EdmpEngine::HasReverbEligibleBusActiveLocked() const noexcept {
     if (cfg_.bus_enabled[0]) {
         return false;
     }
+    if (spatial_voice_count_ > 0u &&
+        cfg_.bus_reverb[RoutingModeIndex(RoutingMode::Cockpit)] > 0.001f) {
+        return true;
+    }
     for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
         if (playing_ids_[i] != wwise::AK_INVALID_PLAYING_ID && cfg_.bus_reverb[i] > 0.001f) {
             return true;
@@ -267,22 +271,37 @@ void EdmpEngine::SyncSummaryAtomicsLocked() noexcept {
     RoutingMode primary = RoutingMode::Direct;
     bool found_primary = false;
 
+    const std::size_t cockpit_slot = RoutingModeIndex(RoutingMode::Cockpit);
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
-        if (playing_ids_[i] != wwise::AK_INVALID_PLAYING_ID) {
+        const bool slot_playing =
+            (playing_ids_[i] != wwise::AK_INVALID_PLAYING_ID) ||
+            (i == cockpit_slot && spatial_voice_count_ > 0u &&
+             spatial_voices_[0].playing_id != wwise::AK_INVALID_PLAYING_ID);
+        if (slot_playing) {
             ++active_count;
             if (first_playing == wwise::AK_INVALID_PLAYING_ID) {
-                first_playing = playing_ids_[i];
+                first_playing = (playing_ids_[i] != wwise::AK_INVALID_PLAYING_ID)
+                                    ? playing_ids_[i]
+                                    : spatial_voices_[0].playing_id;
             }
             if (!found_primary) {
                 primary = static_cast<RoutingMode>(i);
                 found_primary = true;
             }
         }
-        if (first_bank == wwise::AK_INVALID_BANK_ID &&
-            loaded_banks_[i] != wwise::AK_INVALID_BANK_ID) {
-            first_bank = loaded_banks_[i];
+        if (first_bank == wwise::AK_INVALID_BANK_ID) {
+            if (loaded_banks_[i] != wwise::AK_INVALID_BANK_ID) {
+                first_bank = loaded_banks_[i];
+            } else if (i == cockpit_slot && spatial_voice_count_ > 0u &&
+                       spatial_voices_[0].bank_id != wwise::AK_INVALID_BANK_ID) {
+                first_bank = spatial_voices_[0].bank_id;
+            }
         }
     }
+    active_cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(active_spatial_mode_),
+                                              std::memory_order_release);
+    spatial_voice_count_atomic_.store(static_cast<std::uint32_t>(spatial_voice_count_),
+                                      std::memory_order_release);
 
     active_mode_ = primary;
     cfg_.routing_mode = primary;
@@ -318,6 +337,18 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
         cfg_.bus_enabled[0] = false;
         cfg_.bus_enabled[RoutingModeIndex(cfg_.routing_mode)] = true;
     }
+
+    for (std::size_t i = 0u; i < kTotalCockpitSpatialGameObjects; ++i) {
+        spatial_game_obj_registered_[i] = false;
+    }
+    for (auto& sv : spatial_voices_) {
+        sv = SpatialVoiceSlot{};
+    }
+    spatial_voice_count_ = 0u;
+    active_spatial_mode_ = CockpitSpatialMode::Off;
+    detected_ship_class_ = ShipClass::Medium;
+    detected_ship_name_.clear();
+    cockpit_anchor_ = CockpitFrameAnchorState{};
 
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
         loaded_banks_[i] = wwise::AK_INVALID_BANK_ID;
@@ -400,6 +431,19 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
                 WwiseRecon::LogLine(oss.str());
             }
         }
+        for (std::size_t i = 0u; i < kTotalCockpitSpatialGameObjects; ++i) {
+            const wwise::AkGameObjectID go_id = kAllCockpitSpatialGameObjects[i];
+            const wwise::AKRESULT go_res =
+                api_.RegisterGameObjAnsi(go_id, kAllCockpitSpatialGameObjectNames[i]);
+            spatial_game_obj_registered_[i] = (go_res == wwise::AK_Success);
+            if (go_res != wwise::AK_Success) {
+                std::ostringstream oss;
+                oss << "EdmpEngine: RegisterGameObj(0x" << std::hex << go_id << ", "
+                    << kAllCockpitSpatialGameObjectNames[i] << ") -> AKRESULT=" << std::dec
+                    << static_cast<int>(go_res);
+                WwiseRecon::LogLine(oss.str());
+            }
+        }
     }
 
     initialized_ = true;
@@ -430,6 +474,20 @@ bool EdmpEngine::Initialize(const WwiseApi& api, const Config& cfg) {
     emitter_offset_x_atomic_.store(cfg_.emitter_offset_x, std::memory_order_release);
     emitter_offset_y_atomic_.store(cfg_.emitter_offset_y, std::memory_order_release);
     emitter_offset_z_atomic_.store(cfg_.emitter_offset_z, std::memory_order_release);
+    cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(cfg_.cockpit_spatial_mode),
+                                       std::memory_order_release);
+    active_cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(CockpitSpatialMode::Off),
+                                              std::memory_order_release);
+    cockpit_ship_class_setting_atomic_.store(static_cast<std::uint8_t>(cfg_.cockpit_ship_class),
+                                             std::memory_order_release);
+    effective_ship_class_atomic_.store(
+        static_cast<std::uint8_t>(
+            ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_)),
+        std::memory_order_release);
+    cockpit_anchor_kind_atomic_.store(static_cast<std::uint8_t>(CockpitAnchorKind::None),
+                                      std::memory_order_release);
+    cockpit_anchor_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    spatial_voice_count_atomic_.store(0u, std::memory_order_release);
     active_vacuum_depth_atomic_.store(0.0f, std::memory_order_release);
     active_duck_gain_atomic_.store(1.0f, std::memory_order_release);
     active_lpf_cutoff_hz_atomic_.store(20000.0f, std::memory_order_release);
@@ -555,6 +613,12 @@ bool EdmpEngine::BindListenerLocked(wwise::AkGameObjectID listener_id, bool forc
             if (use_custom_go) {
                 res = api_.SetListeners(cfg_.cockpit_game_object_id, &listener_id, 1u);
             } else {
+                for (std::size_t idx = 0u; idx < kTotalCockpitSpatialGameObjects; ++idx) {
+                    if (spatial_game_obj_registered_[idx]) {
+                        (void)api_.SetListeners(kAllCockpitSpatialGameObjects[idx], &listener_id,
+                                                1u);
+                    }
+                }
                 for (std::size_t idx = kRoutingModeCount; idx-- > 0u;) {
                     const wwise::AKRESULT r =
                         api_.SetListeners(GameObjectIdForSlot(idx), &listener_id, 1u);
@@ -581,6 +645,11 @@ bool EdmpEngine::BindListenerLocked(wwise::AkGameObjectID listener_id, bool forc
         if (use_custom_go) {
             res = api_.ResetListenersToDefault(cfg_.cockpit_game_object_id);
         } else {
+            for (std::size_t idx = 0u; idx < kTotalCockpitSpatialGameObjects; ++idx) {
+                if (spatial_game_obj_registered_[idx]) {
+                    (void)api_.ResetListenersToDefault(kAllCockpitSpatialGameObjects[idx]);
+                }
+            }
             for (std::size_t idx = kRoutingModeCount; idx-- > 0u;) {
                 const wwise::AKRESULT r = api_.ResetListenersToDefault(GameObjectIdForSlot(idx));
                 if (idx == 0u) {
@@ -648,6 +717,23 @@ void EdmpEngine::ClearBusAuxSendsLocked(std::size_t slot) noexcept {
     }
 }
 
+void EdmpEngine::ClearSpatialAuxSendsLocked(std::size_t idx) noexcept {
+    if (idx >= kVirtualSurroundSpeakerCount) {
+        return;
+    }
+    auto& sv = spatial_voices_[idx];
+    if (sv.aux_applied_count > 0u) {
+        if (initialized_ && api_.SetGameObjectAuxSendValues &&
+            sv.spec.game_obj != wwise::AK_INVALID_GAME_OBJECT) {
+            api_.SetGameObjectAuxSendValues(sv.spec.game_obj, nullptr, 0u);
+        }
+        sv.aux_applied_count = 0u;
+        for (std::uint32_t i = 0u; i < 4u; ++i) {
+            sv.aux_applied_sends[i] = CapturedAuxSend{};
+        }
+    }
+}
+
 void EdmpEngine::ClearAllAutoEnvSendsLocked() noexcept {
     if (cfg_.cockpit_game_object_id != 0u) {
         bool any_applied = false;
@@ -664,13 +750,18 @@ void EdmpEngine::ClearAllAutoEnvSendsLocked() noexcept {
         for (std::size_t s = 0u; s < kRoutingModeCount; ++s) {
             ClearBusAuxSendsLocked(s);
         }
+        for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+            ClearSpatialAuxSendsLocked(k);
+        }
     }
     ResetAutoEnvStateLocked();
 }
 
 void EdmpEngine::RefreshAutoEnvTelemetryLocked() noexcept {
-    std::size_t best_slot = kRoutingModeCount;
+    const CapturedAuxSend* best_sends = nullptr;
+    std::uint32_t best_cnt = 0u;
     float best_sum = 0.0f;
+
     for (std::size_t s = 0u; s < kRoutingModeCount; ++s) {
         if (bus_aux_applied_count_[s] == 0u) {
             continue;
@@ -679,12 +770,28 @@ void EdmpEngine::RefreshAutoEnvTelemetryLocked() noexcept {
         for (std::uint32_t i = 0u; i < bus_aux_applied_count_[s] && i < 4u; ++i) {
             sum += bus_aux_applied_sends_[s][i].gain;
         }
-        if (best_slot == kRoutingModeCount || sum > best_sum) {
-            best_slot = s;
+        if (best_sends == nullptr || sum > best_sum) {
+            best_sends = bus_aux_applied_sends_[s];
+            best_cnt = std::min<std::uint32_t>(bus_aux_applied_count_[s], 4u);
             best_sum = sum;
         }
     }
-    if (best_slot == kRoutingModeCount) {
+    for (std::size_t k = 0u; k < spatial_voice_count_; ++k) {
+        if (spatial_voices_[k].aux_applied_count == 0u) {
+            continue;
+        }
+        float sum = 0.0f;
+        for (std::uint32_t i = 0u; i < spatial_voices_[k].aux_applied_count && i < 4u; ++i) {
+            sum += spatial_voices_[k].aux_applied_sends[i].gain;
+        }
+        if (best_sends == nullptr || sum > best_sum) {
+            best_sends = spatial_voices_[k].aux_applied_sends;
+            best_cnt = std::min<std::uint32_t>(spatial_voices_[k].aux_applied_count, 4u);
+            best_sum = sum;
+        }
+    }
+
+    if (best_sends == nullptr || best_cnt == 0u) {
         for (std::uint32_t i = 0u; i < 4u; ++i) {
             auto_env_active_bus_ids_atomic_[i].store(0u, std::memory_order_release);
             auto_env_active_gains_atomic_[i].store(0.0f, std::memory_order_release);
@@ -695,25 +802,25 @@ void EdmpEngine::RefreshAutoEnvTelemetryLocked() noexcept {
         return;
     }
 
-    const std::uint32_t cnt = std::min<std::uint32_t>(bus_aux_applied_count_[best_slot], 4u);
     for (std::uint32_t i = 0u; i < 4u; ++i) {
-        if (i < cnt) {
-            auto_env_active_bus_ids_atomic_[i].store(bus_aux_applied_sends_[best_slot][i].aux_bus_id,
+        if (i < best_cnt) {
+            auto_env_active_bus_ids_atomic_[i].store(best_sends[i].aux_bus_id,
                                                      std::memory_order_release);
-            auto_env_active_gains_atomic_[i].store(bus_aux_applied_sends_[best_slot][i].gain,
-                                                   std::memory_order_release);
+            auto_env_active_gains_atomic_[i].store(best_sends[i].gain, std::memory_order_release);
         } else {
             auto_env_active_bus_ids_atomic_[i].store(0u, std::memory_order_release);
             auto_env_active_gains_atomic_[i].store(0.0f, std::memory_order_release);
         }
     }
-    auto_env_active_count_atomic_.store(cnt, std::memory_order_release);
-    auto_env_active_bus_id_atomic_.store(bus_aux_applied_sends_[best_slot][0].aux_bus_id,
-                                         std::memory_order_release);
+    auto_env_active_count_atomic_.store(best_cnt, std::memory_order_release);
+    auto_env_active_bus_id_atomic_.store(best_sends[0].aux_bus_id, std::memory_order_release);
     auto_env_active_gain_atomic_.store(best_sum, std::memory_order_release);
 }
 
 void EdmpEngine::StopBusVoiceLocked(RoutingMode mode) {
+    if (mode == RoutingMode::Cockpit) {
+        StopSpatialCockpitVoicesLocked();
+    }
     const std::size_t slot = RoutingModeIndex(mode);
     if (playing_ids_[slot] != wwise::AK_INVALID_PLAYING_ID) {
         if (slot == 0u && api_.StopSourcePlugin) {
@@ -794,8 +901,7 @@ EdmpEngine::LoadedBankResult EdmpEngine::LoadRoutingBankWithFailOpen(
     return LoadRoutingBankWithFailOpenLocked(params);
 }
 
-bool EdmpEngine::UnloadRoutingBank(wwise::AkBankID bank_id) {
-    std::lock_guard<std::mutex> lk(mutex_);
+bool EdmpEngine::UnloadRoutingBankLocked(wwise::AkBankID bank_id) {
     if (!initialized_ || bank_id == wwise::AK_INVALID_BANK_ID) {
         return false;
     }
@@ -808,6 +914,11 @@ bool EdmpEngine::UnloadRoutingBank(wwise::AkBankID bank_id) {
         return false;
     }
     return api_.UnloadBankById(bank_id, nullptr) == wwise::AK_Success;
+}
+
+bool EdmpEngine::UnloadRoutingBank(wwise::AkBankID bank_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return UnloadRoutingBankLocked(bank_id);
 }
 
 EdmpEngine::LoadedBankResult EdmpEngine::LoadRoutingBankWithFailOpenLocked(
@@ -890,10 +1001,185 @@ EdmpEngine::LoadedBankResult EdmpEngine::LoadRoutingBankWithFailOpenLocked(
     return result;
 }
 
+void EdmpEngine::StopSpatialCockpitVoicesLocked() {
+    for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+        auto& sv = spatial_voices_[k];
+        if (sv.playing_id != wwise::AK_INVALID_PLAYING_ID) {
+            if (api_.StopPlayingID) {
+                api_.StopPlayingID(sv.playing_id, 0, wwise::AkCurveInterpolation_Linear);
+            }
+            sv.playing_id = wwise::AK_INVALID_PLAYING_ID;
+        }
+        ClearSpatialAuxSendsLocked(k);
+        if (sv.bank_id != wwise::AK_INVALID_BANK_ID) {
+            (void)UnloadRoutingBankLocked(sv.bank_id);
+            sv.bank_id = wwise::AK_INVALID_BANK_ID;
+        }
+        sv = SpatialVoiceSlot{};
+    }
+    spatial_voice_count_ = 0u;
+    active_spatial_mode_ = CockpitSpatialMode::Off;
+    active_cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(CockpitSpatialMode::Off),
+                                              std::memory_order_release);
+    spatial_voice_count_atomic_.store(0u, std::memory_order_release);
+}
+
+bool EdmpEngine::StartSpatialCockpitVoicesLocked(CockpitSpatialMode mode) {
+    if (mode == CockpitSpatialMode::Off) {
+        return false;
+    }
+    const std::size_t cockpit_slot = RoutingModeIndex(RoutingMode::Cockpit);
+    const std::uint32_t bus_id = ResolveBusIdForMode(RoutingMode::Cockpit);
+    const std::uint32_t bank_ver = EffectiveBankVersionLocked();
+    if (bus_id == 0u || bank_ver == 0u || !api_.LoadBankMemoryCopy || !api_.PostEventById) {
+        return false;
+    }
+
+    // Mutual exclusion: stop any active base 2D Cockpit voice and any previous spatial voices.
+    if (playing_ids_[cockpit_slot] != wwise::AK_INVALID_PLAYING_ID ||
+        loaded_banks_[cockpit_slot] != wwise::AK_INVALID_BANK_ID) {
+        if (playing_ids_[cockpit_slot] != wwise::AK_INVALID_PLAYING_ID && api_.StopPlayingID) {
+            api_.StopPlayingID(playing_ids_[cockpit_slot], 0, wwise::AkCurveInterpolation_Linear);
+            playing_ids_[cockpit_slot] = wwise::AK_INVALID_PLAYING_ID;
+        }
+        if (loaded_banks_[cockpit_slot] != wwise::AK_INVALID_BANK_ID && api_.UnloadBankById) {
+            api_.UnloadBankById(loaded_banks_[cockpit_slot], nullptr);
+            loaded_banks_[cockpit_slot] = wwise::AK_INVALID_BANK_ID;
+        }
+        ClearBusAuxSendsLocked(cockpit_slot);
+    }
+    StopSpatialCockpitVoicesLocked();
+
+    const ShipClass eff_ship = ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_);
+    effective_ship_class_atomic_.store(static_cast<std::uint8_t>(eff_ship),
+                                       std::memory_order_release);
+
+    std::array<CockpitSpeakerSpec, kVirtualSurroundSpeakerCount> specs{};
+    std::size_t count = 0u;
+    if (mode == CockpitSpatialMode::CockpitStereoLR) {
+        const auto lr = GetCockpitStereoLrLayout(eff_ship);
+        count = lr.size();
+        for (std::size_t i = 0u; i < count; ++i) {
+            specs[i] = lr[i];
+        }
+    } else {
+        const auto sur = GetVirtualSurround6Layout(eff_ship);
+        count = sur.size();
+        for (std::size_t i = 0u; i < count; ++i) {
+            specs[i] = sur[i];
+        }
+    }
+
+    const auto listener_tf = WwiseRecon::GetCapturedListenerTransform();
+    if (listener_tf.valid) {
+        const auto candidates = WwiseRecon::GetShipFrameCandidates(WwiseRecon::NowMonotonicMs(), 8u);
+        UpdateCockpitFrameAnchor(cockpit_anchor_, listener_tf.transform, candidates);
+        cockpit_anchor_kind_atomic_.store(static_cast<std::uint8_t>(cockpit_anchor_.kind),
+                                          std::memory_order_release);
+        cockpit_anchor_go_atomic_.store(cockpit_anchor_.locked_anchor_go,
+                                        std::memory_order_release);
+    }
+
+    // Ensure bus_target_gain[Cockpit] is ready before Wwise invokes Init() on the new voices.
+    UpdateBusGainsLocked();
+
+    const AttenuationParams atten = BuildCockpitAttenuationParams();
+    for (std::size_t k = 0u; k < count; ++k) {
+        const CockpitSpeakerSpec& spec = specs[k];
+        BankBuildParams params{};
+        params.bank_generator_version = bank_ver;
+        params.override_bus_id = bus_id;
+        params.enable_game_aux_sends = spec.is_spatial_3d;
+        params.param_bus_slot = static_cast<std::uint32_t>(cockpit_slot);
+        params.channel_mode = spec.channel_mode;
+        params.spatial_3d = spec.is_spatial_3d;
+        params.spatial_orientation = true;
+        params.enable_attenuation = spec.is_spatial_3d;
+        params.attenuation_id = WwiseFnv1_32("EDMP_Cockpit_Atten");
+        params.attenuation = atten;
+
+        const std::uint32_t gen = ++bank_generation_;
+        const std::uint32_t salt = gen * 0x9E3779B1u;
+        params.bank_id ^= salt;
+        params.fx_custom_id ^= salt;
+        params.sound_id ^= salt;
+        params.play_action_id ^= salt;
+        params.stop_action_id ^= salt;
+        params.play_event_id ^= salt;
+        params.stop_event_id ^= salt;
+        params.attenuation_id ^= salt;
+
+        const LoadedBankResult loaded = LoadRoutingBankWithFailOpenLocked(params);
+        if (!loaded.ok) {
+            std::ostringstream oss;
+            oss << "EdmpEngine: spatial cockpit bank load failed for " << spec.name
+                << " AKRESULT=" << static_cast<int>(loaded.final_result)
+                << " -> rolling back to 2D Cockpit";
+            WwiseRecon::LogLine(oss.str());
+            StopSpatialCockpitVoicesLocked();
+            return false;
+        }
+
+        spatial_voices_[k].spec = spec;
+        spatial_voices_[k].bank_id = loaded.bank_id;
+        spatial_voices_[k].used_spatial_3d = loaded.used_spatial_3d;
+
+        if (spec.is_spatial_3d && api_.SetPosition && cockpit_anchor_.valid) {
+            const wwise::AkTransform world_tf =
+                ComputeSpeakerWorldTransform(cockpit_anchor_.basis, spec);
+            if (api_.SetPosition(spec.game_obj, world_tf) == wwise::AK_Success) {
+                spatial_voices_[k].last_pos = world_tf;
+                spatial_voices_[k].has_last_pos = true;
+            }
+        }
+
+        const wwise::AkPlayingID pid = api_.PostEventById(
+            params.play_event_id, spec.game_obj, 0u, nullptr, nullptr, 0u, nullptr,
+            wwise::AK_INVALID_PLAYING_ID);
+        if (pid == wwise::AK_INVALID_PLAYING_ID) {
+            std::ostringstream oss;
+            oss << "EdmpEngine: spatial cockpit PostEvent failed for " << spec.name
+                << " -> rolling back to 2D Cockpit";
+            WwiseRecon::LogLine(oss.str());
+            StopSpatialCockpitVoicesLocked();
+            return false;
+        }
+        spatial_voices_[k].playing_id = pid;
+        spatial_voice_count_ = k + 1u;
+    }
+
+    active_spatial_mode_ = mode;
+    active_cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(mode),
+                                              std::memory_order_release);
+    spatial_voice_count_atomic_.store(static_cast<std::uint32_t>(spatial_voice_count_),
+                                      std::memory_order_release);
+
+    std::ostringstream oss;
+    oss << "EdmpEngine: started cockpit spatial mode=" << CockpitSpatialModeToString(mode)
+        << " voices=" << spatial_voice_count_ << " shipClass=" << ShipClassToString(eff_ship)
+        << " anchor=" << CockpitAnchorKindToString(cockpit_anchor_.kind);
+    WwiseRecon::LogLine(oss.str());
+    return true;
+}
+
 bool EdmpEngine::StartBusVoiceLocked(RoutingMode mode) {
     if (mode == RoutingMode::Direct) {
         return StartDirectPlaybackLocked();
     }
+    if (mode == RoutingMode::Cockpit && cfg_.cockpit_spatial_mode != CockpitSpatialMode::Off &&
+        cfg_.cockpit_game_object_id == 0u) {
+        if (active_spatial_mode_ == cfg_.cockpit_spatial_mode && spatial_voice_count_ > 0u) {
+            return true;
+        }
+        if (StartSpatialCockpitVoicesLocked(cfg_.cockpit_spatial_mode)) {
+            return true;
+        }
+        // Fail-open fallback to legacy 2D Cockpit stereo voice.
+    }
+    return StartBase2DBusVoiceLocked(mode);
+}
+
+bool EdmpEngine::StartBase2DBusVoiceLocked(RoutingMode mode) {
     const std::size_t slot = RoutingModeIndex(mode);
     if (playing_ids_[slot] != wwise::AK_INVALID_PLAYING_ID) {
         return true;
@@ -1076,7 +1362,7 @@ bool EdmpEngine::SetBusEnabled(RoutingMode mode, bool enabled) {
         if (!ok) {
             cfg_.bus_enabled[slot] = false;
             // Fail-open to Direct only if no other bus is active.
-            bool any_active = false;
+            bool any_active = (spatial_voice_count_ > 0u);
             for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
                 if (playing_ids_[i] != wwise::AK_INVALID_PLAYING_ID) {
                     any_active = true;
@@ -1128,6 +1414,11 @@ void EdmpEngine::SetBusReverb(RoutingMode mode, float wet) {
     bus_reverb_atomic_[slot].store(clamped, std::memory_order_release);
     if (clamped <= 0.001f && !aux_send_enabled_atomic_.load(std::memory_order_acquire)) {
         ClearBusAuxSendsLocked(slot);
+        if (mode == RoutingMode::Cockpit) {
+            for (std::size_t k = 0u; k < kVirtualSurroundSpeakerCount; ++k) {
+                ClearSpatialAuxSendsLocked(k);
+            }
+        }
         if (!HasReverbEligibleBusActiveLocked()) {
             ClearAllAutoEnvSendsLocked();
         } else {
@@ -1227,6 +1518,12 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
                     res = r;
                 }
             }
+            for (std::size_t k = 0u; k < kTotalCockpitSpatialGameObjects; ++k) {
+                if (spatial_game_obj_registered_[k]) {
+                    (void)api_.SetGameObjectAuxSendValues(kAllCockpitSpatialGameObjects[k], nullptr,
+                                                          0u);
+                }
+            }
         }
         cfg_.aux_send_enabled = false;
         aux_send_enabled_atomic_.store(false, std::memory_order_release);
@@ -1250,6 +1547,19 @@ bool EdmpEngine::SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, 
             if (playing_ids_[s] != wwise::AK_INVALID_PLAYING_ID) {
                 const wwise::AKRESULT r =
                     api_.SetGameObjectAuxSendValues(GameObjectIdForSlot(s), &send, 1u);
+                if (r != wwise::AK_Success) {
+                    res = r;
+                }
+                applied_any = true;
+            }
+        }
+        for (std::size_t k = 0u; k < spatial_voice_count_; ++k) {
+            const auto& sv = spatial_voices_[k];
+            if (sv.playing_id != wwise::AK_INVALID_PLAYING_ID && sv.spec.reverb_weight > 0.001f) {
+                wwise::AkAuxSendValue sp_send = send;
+                sp_send.fControlValue = std::clamp(clamped_gain * sv.spec.reverb_weight, 0.0f, 1.0f);
+                const wwise::AKRESULT r =
+                    api_.SetGameObjectAuxSendValues(sv.spec.game_obj, &sp_send, 1u);
                 if (r != wwise::AK_Success) {
                     res = r;
                 }
@@ -1569,6 +1879,68 @@ void EdmpEngine::SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t
                 ClearBusAuxSendsLocked(s);
             }
         }
+
+        const float cockpit_wet_base =
+            std::clamp(cfg_.bus_reverb[RoutingModeIndex(RoutingMode::Cockpit)] * env_scale, 0.0f,
+                       1.0f);
+        for (std::size_t k = 0u; k < spatial_voice_count_; ++k) {
+            auto& sv = spatial_voices_[k];
+            const float sp_wet =
+                (sv.playing_id != wwise::AK_INVALID_PLAYING_ID && sv.spec.reverb_weight > 0.001f)
+                    ? std::clamp(cockpit_wet_base * sv.spec.reverb_weight, 0.0f, 1.0f)
+                    : 0.0f;
+            if (sp_wet <= 0.001f) {
+                ClearSpatialAuxSendsLocked(k);
+                continue;
+            }
+            bool should_apply = (next_count != sv.aux_applied_count);
+            if (!should_apply) {
+                for (std::uint32_t i = 0u; i < next_count; ++i) {
+                    float prev_gain = 0.0f;
+                    bool found = false;
+                    for (std::uint32_t j = 0u; j < sv.aux_applied_count && j < 4u; ++j) {
+                        if (sv.aux_applied_sends[j].aux_bus_id == active_slots[i].bus_id) {
+                            prev_gain = sv.aux_applied_sends[j].gain;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        should_apply = true;
+                        break;
+                    }
+                    const float desired = active_slots[i].next * sp_wet;
+                    const float target = active_slots[i].target * sp_wet;
+                    const float delta = std::fabs(desired - prev_gain);
+                    if (delta >= 0.008f ||
+                        (std::fabs(desired - target) < 1e-5f && delta >= 0.002f)) {
+                        should_apply = true;
+                        break;
+                    }
+                }
+            }
+            if (!should_apply) {
+                continue;
+            }
+            wwise::AkAuxSendValue ak_sends[4]{};
+            for (std::uint32_t i = 0u; i < next_count; ++i) {
+                ak_sends[i].listenerID = listener_id;
+                ak_sends[i].auxBusID = active_slots[i].bus_id;
+                ak_sends[i].fControlValue = active_slots[i].next * sp_wet;
+            }
+            if (api_.SetGameObjectAuxSendValues(sv.spec.game_obj, ak_sends, next_count) ==
+                wwise::AK_Success) {
+                sv.aux_applied_count = next_count;
+                for (std::uint32_t i = 0u; i < 4u; ++i) {
+                    sv.aux_applied_sends[i] =
+                        (i < next_count)
+                            ? CapturedAuxSend{active_slots[i].bus_id, ak_sends[i].fControlValue}
+                            : CapturedAuxSend{};
+                }
+            } else {
+                ClearSpatialAuxSendsLocked(k);
+            }
+        }
     }
 
     RefreshAutoEnvTelemetryLocked();
@@ -1599,6 +1971,80 @@ void EdmpEngine::SetSpatial3D(bool enabled, float offset_x, float offset_y, floa
     emitter_offset_y_atomic_.store(cfg_.emitter_offset_y, std::memory_order_release);
     emitter_offset_z_atomic_.store(cfg_.emitter_offset_z, std::memory_order_release);
     MarkConfigDirtyLocked();
+}
+
+bool EdmpEngine::SetCockpitSpatialMode(CockpitSpatialMode mode) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    const bool changed = (cfg_.cockpit_spatial_mode != mode);
+    cfg_.cockpit_spatial_mode = mode;
+    cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(mode), std::memory_order_release);
+    if (changed) {
+        MarkConfigDirtyLocked();
+    }
+    if (!initialized_) {
+        return true;
+    }
+    const std::size_t cockpit_slot = RoutingModeIndex(RoutingMode::Cockpit);
+    if (cfg_.bus_enabled[0] || !cfg_.bus_enabled[cockpit_slot]) {
+        return true;
+    }
+    if (!changed && active_spatial_mode_ == mode &&
+        ((mode == CockpitSpatialMode::Off &&
+          playing_ids_[cockpit_slot] != wwise::AK_INVALID_PLAYING_ID) ||
+         (mode != CockpitSpatialMode::Off && spatial_voice_count_ > 0u))) {
+        return true;
+    }
+    StopBusVoiceLocked(RoutingMode::Cockpit);
+    if (!aux_send_enabled_atomic_.load(std::memory_order_acquire)) {
+        ClearBusAuxSendsLocked(cockpit_slot);
+    }
+    const bool ok = StartBusVoiceLocked(RoutingMode::Cockpit);
+    UpdateBusGainsLocked();
+    SyncSummaryAtomicsLocked();
+    return ok;
+}
+
+void EdmpEngine::SetCockpitShipClass(ShipClassSetting setting) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (cfg_.cockpit_ship_class == setting) {
+        return;
+    }
+    cfg_.cockpit_ship_class = setting;
+    cockpit_ship_class_setting_atomic_.store(static_cast<std::uint8_t>(setting),
+                                             std::memory_order_release);
+    const ShipClass eff = ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_);
+    effective_ship_class_atomic_.store(static_cast<std::uint8_t>(eff), std::memory_order_release);
+    for (std::size_t k = 0u; k < spatial_voice_count_; ++k) {
+        spatial_voices_[k].has_last_pos = false;
+    }
+    MarkConfigDirtyLocked();
+}
+
+void EdmpEngine::SyncShipName(std::string_view ship_name) {
+    if (ship_name.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (detected_ship_name_ == ship_name) {
+        return;
+    }
+    detected_ship_name_.assign(ship_name.data(), ship_name.size());
+    const ShipClass prev_eff =
+        ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_);
+    detected_ship_class_ = ClassifyEliteShip(ship_name);
+    const ShipClass next_eff =
+        ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_);
+    effective_ship_class_atomic_.store(static_cast<std::uint8_t>(next_eff),
+                                       std::memory_order_release);
+    if (next_eff != prev_eff) {
+        for (std::size_t k = 0u; k < spatial_voice_count_; ++k) {
+            spatial_voices_[k].has_last_pos = false;
+        }
+        std::ostringstream oss;
+        oss << "EdmpEngine: Journal ship='" << detected_ship_name_
+            << "' -> ShipClass=" << ShipClassToString(next_eff);
+        WwiseRecon::LogLine(oss.str());
+    }
 }
 
 void EdmpEngine::SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::uint64_t now_ms) {
@@ -1660,11 +2106,78 @@ void EdmpEngine::SyncGameAudioContext(const CapturedGameAudioContext& ctx, std::
     shared.target_duck_gain.store(duck_gain, std::memory_order_relaxed);
 }
 
+void EdmpEngine::SyncCockpitSpatialPositionsLocked(
+    const CapturedListenerTransformState& listener_tf,
+    const std::vector<ShipFrameCandidate>& candidates) {
+    if (!initialized_ || !api_.SetPosition || !listener_tf.valid || spatial_voice_count_ == 0u ||
+        active_spatial_mode_ == CockpitSpatialMode::Off || cfg_.cockpit_game_object_id != 0u) {
+        return;
+    }
+    UpdateCockpitFrameAnchor(cockpit_anchor_, listener_tf.transform, candidates);
+    cockpit_anchor_kind_atomic_.store(static_cast<std::uint8_t>(cockpit_anchor_.kind),
+                                      std::memory_order_release);
+    cockpit_anchor_go_atomic_.store(cockpit_anchor_.locked_anchor_go, std::memory_order_release);
+    if (!cockpit_anchor_.valid) {
+        return;
+    }
+
+    const ShipClass eff_ship = ResolveEffectiveShipClass(cfg_.cockpit_ship_class, detected_ship_class_);
+    if (active_spatial_mode_ == CockpitSpatialMode::CockpitStereoLR) {
+        const auto layout = GetCockpitStereoLrLayout(eff_ship);
+        const std::size_t n = std::min(spatial_voice_count_, layout.size());
+        for (std::size_t k = 0u; k < n; ++k) {
+            auto& sv = spatial_voices_[k];
+            if (!layout[k].is_spatial_3d || sv.playing_id == wwise::AK_INVALID_PLAYING_ID) {
+                continue;
+            }
+            const wwise::AkTransform world_tf =
+                ComputeSpeakerWorldTransform(cockpit_anchor_.basis, layout[k]);
+            if (sv.has_last_pos && TransformApproxEqual(sv.last_pos, world_tf, 0.01f)) {
+                continue;
+            }
+            if (api_.SetPosition(layout[k].game_obj, world_tf) == wwise::AK_Success) {
+                sv.last_pos = world_tf;
+                sv.has_last_pos = true;
+            }
+        }
+    } else if (active_spatial_mode_ == CockpitSpatialMode::VirtualSurround6) {
+        const auto layout = GetVirtualSurround6Layout(eff_ship);
+        const std::size_t n = std::min(spatial_voice_count_, layout.size());
+        for (std::size_t k = 0u; k < n; ++k) {
+            auto& sv = spatial_voices_[k];
+            // Never call SetPosition on 2D Mono LFE subwoofer.
+            if (!layout[k].is_spatial_3d || sv.playing_id == wwise::AK_INVALID_PLAYING_ID) {
+                continue;
+            }
+            const wwise::AkTransform world_tf =
+                ComputeSpeakerWorldTransform(cockpit_anchor_.basis, layout[k]);
+            if (sv.has_last_pos && TransformApproxEqual(sv.last_pos, world_tf, 0.01f)) {
+                continue;
+            }
+            if (api_.SetPosition(layout[k].game_obj, world_tf) == wwise::AK_Success) {
+                sv.last_pos = world_tf;
+                sv.has_last_pos = true;
+            }
+        }
+    }
+}
+
+void EdmpEngine::SyncCockpitSpatialPositions(const CapturedListenerTransformState& listener_tf,
+                                             const std::vector<ShipFrameCandidate>& candidates) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    SyncCockpitSpatialPositionsLocked(listener_tf, candidates);
+}
+
 void EdmpEngine::SyncListenerPosition(const CapturedListenerTransformState& listener_tf) {
     std::lock_guard<std::mutex> lk(mutex_);
     if (!initialized_ || !api_.SetPosition || !listener_tf.valid ||
         cfg_.cockpit_game_object_id != 0u) {
         return;
+    }
+
+    if (spatial_voice_count_ > 0u) {
+        SyncCockpitSpatialPositionsLocked(
+            listener_tf, WwiseRecon::GetShipFrameCandidates(WwiseRecon::NowMonotonicMs(), 8u));
     }
 
     auto apply_pos_to_active = [&](const wwise::AkTransform& tf) -> bool {
@@ -1777,6 +2290,12 @@ void EdmpEngine::Shutdown() {
     extra_loaded_banks_.clear();
 
     if (api_.UnregisterGameObj) {
+        for (std::size_t i = 0u; i < kTotalCockpitSpatialGameObjects; ++i) {
+            if (spatial_game_obj_registered_[i]) {
+                api_.UnregisterGameObj(kAllCockpitSpatialGameObjects[i]);
+                spatial_game_obj_registered_[i] = false;
+            }
+        }
         for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
             if (bus_game_obj_registered_[i]) {
                 api_.UnregisterGameObj(GameObjectIdForSlot(i));
@@ -1821,6 +2340,15 @@ void EdmpEngine::Shutdown() {
     active_duck_gain_atomic_.store(1.0f, std::memory_order_release);
     active_lpf_cutoff_hz_atomic_.store(20000.0f, std::memory_order_release);
     helmet_on_atomic_.store(false, std::memory_order_release);
+    cockpit_anchor_ = CockpitFrameAnchorState{};
+    detected_ship_class_ = ShipClass::Medium;
+    detected_ship_name_.clear();
+    active_cockpit_spatial_mode_atomic_.store(static_cast<std::uint8_t>(CockpitSpatialMode::Off),
+                                              std::memory_order_release);
+    cockpit_anchor_kind_atomic_.store(static_cast<std::uint8_t>(CockpitAnchorKind::None),
+                                      std::memory_order_release);
+    cockpit_anchor_go_atomic_.store(wwise::AK_INVALID_GAME_OBJECT, std::memory_order_release);
+    spatial_voice_count_atomic_.store(0u, std::memory_order_release);
     shared.target_duck_gain.store(1.0f, std::memory_order_relaxed);
     shared.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_relaxed);
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
@@ -2003,6 +2531,18 @@ TelemetrySnapshot EdmpEngine::GetTelemetrySnapshot(bool ipc_connected) const noe
     snap.emitter_offset_x = emitter_offset_x_atomic_.load(std::memory_order_acquire);
     snap.emitter_offset_y = emitter_offset_y_atomic_.load(std::memory_order_acquire);
     snap.emitter_offset_z = emitter_offset_z_atomic_.load(std::memory_order_acquire);
+    snap.cockpit_spatial_mode = static_cast<CockpitSpatialMode>(
+        cockpit_spatial_mode_atomic_.load(std::memory_order_acquire));
+    snap.active_cockpit_spatial_mode = static_cast<CockpitSpatialMode>(
+        active_cockpit_spatial_mode_atomic_.load(std::memory_order_acquire));
+    snap.cockpit_ship_class_setting = static_cast<ShipClassSetting>(
+        cockpit_ship_class_setting_atomic_.load(std::memory_order_acquire));
+    snap.effective_ship_class =
+        static_cast<ShipClass>(effective_ship_class_atomic_.load(std::memory_order_acquire));
+    snap.cockpit_anchor_kind = static_cast<CockpitAnchorKind>(
+        cockpit_anchor_kind_atomic_.load(std::memory_order_acquire));
+    snap.cockpit_anchor_go = cockpit_anchor_go_atomic_.load(std::memory_order_acquire);
+    snap.spatial_voice_count = spatial_voice_count_atomic_.load(std::memory_order_acquire);
     snap.active_vacuum_depth = active_vacuum_depth_atomic_.load(std::memory_order_acquire);
     snap.active_duck_gain = active_duck_gain_atomic_.load(std::memory_order_acquire);
     snap.active_lpf_cutoff_hz = active_lpf_cutoff_hz_atomic_.load(std::memory_order_acquire);

@@ -349,22 +349,24 @@ void TestEngineRoutingAndFailOpen() {
     EDMP_CHECK(engine.BindListener(kListenerA, /*force=*/false));
     EDMP_CHECK(engine.IsListenerBound());
     EDMP_CHECK(engine.BoundListenerId() == kListenerA);
-    EDMP_CHECK(g_mock.set_listeners_calls == static_cast<int>(edmp::kRoutingModeCount));
+    constexpr int kExpectedOwnedGos =
+        static_cast<int>(edmp::kRoutingModeCount + edmp::kTotalCockpitSpatialGameObjects);
+    EDMP_CHECK(g_mock.set_listeners_calls == kExpectedOwnedGos);
     EDMP_CHECK(g_mock.last_bound_emitter == edmp::EdmpEngine::kEdmpGameObjectId);
     EDMP_CHECK(g_mock.last_bound_listener == kListenerA);
 
     EDMP_CHECK(engine.BindListener(kListenerA, /*force=*/false));
-    EDMP_CHECK(g_mock.set_listeners_calls == static_cast<int>(edmp::kRoutingModeCount));  // idempotent
+    EDMP_CHECK(g_mock.set_listeners_calls == kExpectedOwnedGos);  // idempotent
 
     // RebindAndRestartVoice forces re-bind and restarts active voice cleanly
     EDMP_CHECK(engine.RebindAndRestartVoice(kListenerA));
-    EDMP_CHECK(g_mock.set_listeners_calls == static_cast<int>(edmp::kRoutingModeCount) * 2);
+    EDMP_CHECK(g_mock.set_listeners_calls == kExpectedOwnedGos * 2);
     EDMP_CHECK(g_mock.stop_source_calls == 1);
     EDMP_CHECK(g_mock.play_source_calls == 2);
 
     // Fallback to ResetListenersToDefault when no explicit listener ID is known
     EDMP_CHECK(engine.BindListener(edmp::wwise::AK_INVALID_GAME_OBJECT, /*force=*/true));
-    EDMP_CHECK(g_mock.reset_listeners_calls == static_cast<int>(edmp::kRoutingModeCount));
+    EDMP_CHECK(g_mock.reset_listeners_calls == kExpectedOwnedGos);
 
     // Case 2: Bank load succeeds -> routes to Music bus via LoadBankMemoryCopy + PostEvent
     g_mock.next_load_bank_result = edmp::wwise::AK_Success;
@@ -389,7 +391,7 @@ void TestEngineRoutingAndFailOpen() {
     engine.Shutdown();
     EDMP_CHECK(g_mock.stop_playing_calls == 1);
     EDMP_CHECK(g_mock.unload_bank_calls == 1);
-    EDMP_CHECK(g_mock.unregister_go_calls == static_cast<int>(edmp::kRoutingModeCount));
+    EDMP_CHECK(g_mock.unregister_go_calls == kExpectedOwnedGos);
     EDMP_CHECK(!engine.IsInitialized());
     EDMP_CHECK(!engine.IsListenerBound());
 }
