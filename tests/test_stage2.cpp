@@ -498,8 +498,9 @@ int main() {
         EDMP_CHECK(buf.uValidFrames == 256u);
         EDMP_CHECK(std::isfinite(state.last_peak_abs.load()));
 
-        // NaN volume must not produce NaN output (reset LPF state first to verify exact 0.0f)
+        // NaN volume must not produce NaN output (reset LPF state via rt_reset_epoch to verify exact 0.0f)
         state.target_lpf_cutoff_hz.store(20000.0f, std::memory_order_release);
+        state.rt_reset_epoch.fetch_add(1u, std::memory_order_release);
         EDMP_CHECK(plugin.Reset() == edmp::wwise::AK_Success);
         state.volume.store(std::numeric_limits<float>::quiet_NaN(), std::memory_order_release);
         owned.Header()->producer_sample_rate.store(48000u, std::memory_order_release);

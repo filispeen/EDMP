@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace edmp {
 
@@ -29,6 +30,10 @@ enum class AudioRenderState : std::uint32_t {
 // SPSC ring pop per Wwise render tick with zero locks and zero heap allocations.
 struct RtBroadcastCache {
     static constexpr std::uint32_t kMaxFrames = 4096u;
+    static constexpr std::uint32_t kSurroundChannelCount = 6u;
+    static constexpr std::uint32_t kMaxHaasBuffer = 8192u;
+    static_assert((kMaxHaasBuffer & (kMaxHaasBuffer - 1u)) == 0u,
+                  "kMaxHaasBuffer must be a power of two");
 
     LinearStereoResampler resampler{};
     std::uint32_t last_generation = 0u;
@@ -43,11 +48,25 @@ struct RtBroadcastCache {
     float lpf_r1 = 0.0f;
     float lpf_r2 = 0.0f;
 
+    // 5.1 surround upmix filter & Haas delay state (RT-safe, statically embedded)
+    float c_hpf_prev_in = 0.0f;
+    float c_hpf_prev_out = 0.0f;
+    float rl_lpf_z1 = 0.0f;
+    float rr_lpf_z1 = 0.0f;
+    double lfe_z1 = 0.0;
+    double lfe_z2 = 0.0;
+    std::uint32_t haas_write_idx = 0u;
+    float haas_rl[kMaxHaasBuffer]{};
+    float haas_rr[kMaxHaasBuffer]{};
+
     std::uint32_t applied_reset_epoch = 0u;
-    std::uint32_t served_mask = 0u;
+    std::uint64_t served_mask = 0ULL;
     std::uint32_t cached_frames = 0u;
+    bool surround_computed_this_tick = false;
     float cached_l[kMaxFrames]{};
     float cached_r[kMaxFrames]{};
+    // 0=FL, 1=FR, 2=C, 3=RL, 4=RR, 5=LFE
+    float cached_surround[kSurroundChannelCount][kMaxFrames]{};
 
     void Reset() noexcept {
         resampler.Reset();
@@ -61,8 +80,18 @@ struct RtBroadcastCache {
         lpf_l2 = 0.0f;
         lpf_r1 = 0.0f;
         lpf_r2 = 0.0f;
-        served_mask = 0u;
+        c_hpf_prev_in = 0.0f;
+        c_hpf_prev_out = 0.0f;
+        rl_lpf_z1 = 0.0f;
+        rr_lpf_z1 = 0.0f;
+        lfe_z1 = 0.0;
+        lfe_z2 = 0.0;
+        haas_write_idx = 0u;
+        std::memset(haas_rl, 0, sizeof(haas_rl));
+        std::memset(haas_rr, 0, sizeof(haas_rr));
+        served_mask = 0ULL;
         cached_frames = 0u;
+        surround_computed_this_tick = false;
     }
 };
 
@@ -87,6 +116,10 @@ struct AudioEngineSharedState {
     std::atomic<std::uint32_t> rt_reset_epoch{0u};
     // Lock-free 64-bit allocation bitmap for active EdmpSourcePlugin voice slots (0..63).
     std::atomic<std::uint64_t> active_voice_slots{0ULL};
+    // RT thread guard: latches first Execute() thread ID per rt_reset_epoch via CAS.
+    std::atomic<std::uint64_t> rt_thread_owner{0ULL};
+    std::atomic<std::uint32_t> rt_thread_id{0u};
+    std::atomic<std::uint64_t> unexpected_rt_thread_calls{0u};
     // Monotonic wall/epoch clock (ms) refreshed by control/heartbeat thread so Execute()
     // never invokes Win32 time syscalls on the Wwise audio thread.
     std::atomic<std::uint64_t> current_time_ms{0u};
@@ -179,6 +212,8 @@ private:
     void ApplyDspEffects(RtBroadcastCache& cache, float* out_l, float* out_r,
                          std::uint32_t frames) noexcept;
     void PumpSharedTick(RtBroadcastCache& cache, std::uint32_t frames) noexcept;
+    static void ComputeSurroundMatrixTick(RtBroadcastCache& cache, std::uint32_t frames,
+                                          std::uint32_t sample_rate) noexcept;
 
     AudioEngineSharedState* state_ = nullptr;
     std::uint32_t output_sample_rate_ = 48000u;

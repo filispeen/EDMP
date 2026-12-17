@@ -1,5 +1,15 @@
 #include "audio_source_plugin.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -10,6 +20,7 @@ namespace edmp {
 namespace {
 
 constexpr double kTwoPi = 6.28318530717958647692;
+constexpr double kSqrt2 = 1.41421356237309504880;
 constexpr double kTestToneHz = 440.0;
 constexpr float kTestToneAmplitude = 0.2f;
 constexpr std::uint32_t kMinValidSampleRate = 8000u;
@@ -17,11 +28,51 @@ constexpr std::uint32_t kMaxValidSampleRate = 384000u;
 
 AudioEngineSharedState g_shared_audio_state{};
 
+std::uint32_t CurrentThreadIdU32() noexcept {
+#ifdef _WIN32
+    const std::uint32_t tid = static_cast<std::uint32_t>(::GetCurrentThreadId());
+    return (tid != 0u) ? tid : 1u;
+#else
+    static std::atomic<std::uint32_t> next_tid{1u};
+    thread_local const std::uint32_t tl_tid = []() noexcept {
+        std::uint32_t id = next_tid.fetch_add(1u, std::memory_order_relaxed);
+        while (id == 0u) {
+            id = next_tid.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return id;
+    }();
+    return tl_tid;
+#endif
+}
+
+float FlushDenorm(float v) noexcept {
+    return (!std::isfinite(v) || std::fabs(v) < 1e-20f) ? 0.0f : v;
+}
+
+double FlushDenormDouble(double v) noexcept {
+    return (!std::isfinite(v) || std::fabs(v) < 1e-20) ? 0.0 : v;
+}
+
 float SanitizeSample(float v) noexcept {
     if (!std::isfinite(v) || std::fabs(v) < 1e-20f) {
         return 0.0f;
     }
     return std::clamp(v, -1.0f, 1.0f);
+}
+
+void ZeroAllChannels(wwise::AkAudioBuffer* io_pBuffer, std::uint32_t frames) noexcept {
+    const std::uint32_t num_ch = io_pBuffer->NumChannels();
+    for (std::uint32_t ch = 0u; ch < num_ch; ++ch) {
+        if (float* dst = io_pBuffer->GetChannel(ch)) {
+            std::memset(dst, 0, static_cast<std::size_t>(frames) * sizeof(float));
+        }
+    }
+}
+
+bool IsSurroundChannelMode(VoiceChannelMode mode) noexcept {
+    const auto raw = static_cast<std::uint8_t>(mode);
+    return raw >= static_cast<std::uint8_t>(VoiceChannelMode::SurroundFL) &&
+           raw <= static_cast<std::uint8_t>(VoiceChannelMode::SurroundLFE);
 }
 
 void SanitizeBuffer(float* out_l, float* out_r, std::uint32_t frames) noexcept {
@@ -181,8 +232,12 @@ bool EdmpSourcePlugin::AcquireVoiceSlot() noexcept {
 void EdmpSourcePlugin::ReleaseVoiceSlot() noexcept {
     if (state_ && voice_slot_ < AudioEngineSharedState::kMaxVoiceSlots) {
         const std::uint64_t clear_mask = ~(1ULL << voice_slot_);
-        state_->active_voice_slots.fetch_and(clear_mask, std::memory_order_acq_rel);
+        const std::uint64_t prev =
+            state_->active_voice_slots.fetch_and(clear_mask, std::memory_order_acq_rel);
         voice_slot_ = kInvalidVoiceSlot;
+        if ((prev & clear_mask) == 0ULL) {
+            state_->rt_reset_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        }
     }
 }
 
@@ -238,13 +293,6 @@ wwise::AKRESULT EdmpSourcePlugin::Term(wwise::IAkPluginMemAlloc* in_pAllocator) 
 
 wwise::AKRESULT EdmpSourcePlugin::Reset() {
     current_bus_gain_ = LoadClampedBusTargetGain(state_, bus_slot_);
-    if (state_) {
-        if (bus_slot_ == 0u) {
-            state_->rt_cache.Reset();
-        } else {
-            state_->rt_cache.served_mask &= ~(1u << bus_slot_);
-        }
-    }
     return wwise::AK_Success;
 }
 
@@ -524,6 +572,97 @@ void EdmpSourcePlugin::PumpSharedTick(RtBroadcastCache& cache, std::uint32_t fra
                                     std::memory_order_relaxed);
 }
 
+void EdmpSourcePlugin::ComputeSurroundMatrixTick(RtBroadcastCache& cache, std::uint32_t frames,
+                                                 std::uint32_t sample_rate) noexcept {
+    const std::uint32_t n = std::min(frames, RtBroadcastCache::kMaxFrames);
+    if (n == 0u) {
+        return;
+    }
+
+    const std::uint32_t clamped_sr =
+        (sample_rate >= kMinValidSampleRate && sample_rate <= kMaxValidSampleRate) ? sample_rate
+                                                                                   : 48000u;
+    const double sr_d = static_cast<double>(clamped_sr);
+    const float sr_f = static_cast<float>(clamped_sr);
+
+    // 1-pole HPF at 120 Hz for Center channel
+    const float a_hpf =
+        static_cast<float>(1.0 / (1.0 + (kTwoPi * 120.0) / sr_d));
+
+    // Haas delay lengths clamped safely within [1, kMaxHaasBuffer - 1] (<= 8191 @ 384 kHz)
+    constexpr std::uint32_t kHaasMask = RtBroadcastCache::kMaxHaasBuffer - 1u;
+    const auto compute_delay = [sr_d](double seconds) noexcept -> std::uint32_t {
+        const long long raw = std::llround(seconds * sr_d);
+        const long long clamped =
+            std::clamp<long long>(raw, 1LL, static_cast<long long>(kHaasMask));
+        return static_cast<std::uint32_t>(clamped);
+    };
+    const std::uint32_t delay_rl = compute_delay(0.0110);
+    const std::uint32_t delay_rr = compute_delay(0.0155);
+
+    // 1-pole LPF at 7 kHz for Rear Left / Rear Right
+    const float alpha_7k = std::clamp(
+        1.0f - std::exp((-static_cast<float>(kTwoPi) * 7000.0f) / sr_f), 0.001f, 0.999f);
+
+    // 2-pole Butterworth biquad LPF at 95 Hz (Direct Form II Transposed) for LFE
+    const double fc_lfe = std::min(95.0, 0.45 * sr_d);
+    const double w0 = (kTwoPi * fc_lfe) / sr_d;
+    const double cos_w0 = std::cos(w0);
+    const double sin_w0 = std::sin(w0);
+    const double alpha_lfe = sin_w0 / kSqrt2;
+    const double a0 = 1.0 + alpha_lfe;
+    const double lfe_b0 = ((1.0 - cos_w0) * 0.5) / a0;
+    const double lfe_b1 = (1.0 - cos_w0) / a0;
+    const double lfe_b2 = lfe_b0;
+    const double lfe_a1 = (-2.0 * cos_w0) / a0;
+    const double lfe_a2 = (1.0 - alpha_lfe) / a0;
+
+    float* fl = cache.cached_surround[0];
+    float* fr = cache.cached_surround[1];
+    float* c = cache.cached_surround[2];
+    float* rl = cache.cached_surround[3];
+    float* rr = cache.cached_surround[4];
+    float* lfe = cache.cached_surround[5];
+
+    for (std::uint32_t i = 0u; i < n; ++i) {
+        const float l = cache.cached_l[i];
+        const float r = cache.cached_r[i];
+        const float mid = 0.5f * (l + r);
+        const float side = 0.5f * (l - r);
+
+        // FL / FR
+        fl[i] = SanitizeSample(0.78f * l - 0.18f * r);
+        fr[i] = SanitizeSample(0.78f * r - 0.18f * l);
+
+        // C: 1-pole HPF 120 Hz on 0.55 * M
+        const float c_in = 0.55f * mid;
+        const float c_out = FlushDenorm(a_hpf * (cache.c_hpf_prev_out + c_in - cache.c_hpf_prev_in));
+        cache.c_hpf_prev_in = FlushDenorm(c_in);
+        cache.c_hpf_prev_out = c_out;
+        c[i] = SanitizeSample(c_out);
+
+        // RL / RR: Haas delay + 1-pole LPF 7 kHz on +/-0.42 * S
+        const std::uint32_t w_idx = cache.haas_write_idx & kHaasMask;
+        cache.haas_rl[w_idx] = 0.42f * side;
+        cache.haas_rr[w_idx] = -0.42f * side;
+        const float delayed_rl = cache.haas_rl[(w_idx - delay_rl) & kHaasMask];
+        const float delayed_rr = cache.haas_rr[(w_idx - delay_rr) & kHaasMask];
+        cache.haas_write_idx = (w_idx + 1u) & kHaasMask;
+
+        cache.rl_lpf_z1 = FlushDenorm(cache.rl_lpf_z1 + alpha_7k * (delayed_rl - cache.rl_lpf_z1));
+        cache.rr_lpf_z1 = FlushDenorm(cache.rr_lpf_z1 + alpha_7k * (delayed_rr - cache.rr_lpf_z1));
+        rl[i] = SanitizeSample(cache.rl_lpf_z1);
+        rr[i] = SanitizeSample(cache.rr_lpf_z1);
+
+        // LFE: 2-pole Butterworth LPF 95 Hz (DF2T, double-precision state) on 0.65 * M
+        const double lfe_in = 0.65 * static_cast<double>(mid);
+        const double lfe_out = lfe_b0 * lfe_in + cache.lfe_z1;
+        cache.lfe_z1 = FlushDenormDouble(lfe_b1 * lfe_in - lfe_a1 * lfe_out + cache.lfe_z2);
+        cache.lfe_z2 = FlushDenormDouble(lfe_b2 * lfe_in - lfe_a2 * lfe_out);
+        lfe[i] = SanitizeSample(static_cast<float>(lfe_out));
+    }
+}
+
 void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
     // STRICT RT-SAFETY: no heap allocs, no mutexes, no logging, no syscalls.
     if (!io_pBuffer || !io_pBuffer->LooksSane()) {
@@ -542,85 +681,227 @@ void EdmpSourcePlugin::Execute(wwise::AkAudioBuffer* io_pBuffer) {
         return;
     }
 
+    if (voice_slot_ >= AudioEngineSharedState::kMaxVoiceSlots) {
+        ZeroAllChannels(io_pBuffer, max_frames);
+        io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+        io_pBuffer->eState = wwise::AK_DataReady;
+        return;
+    }
+
+    // RT thread guard: latch first Execute() thread per rt_reset_epoch via lock-free CAS.
+    // Any foreign thread skips rt_cache and the SPSC ring and outputs clean silence.
+    std::uint32_t reset_epoch = state_->rt_reset_epoch.load(std::memory_order_acquire);
+    const std::uint32_t cur_tid = CurrentThreadIdU32();
+    std::uint64_t owner = state_->rt_thread_owner.load(std::memory_order_acquire);
+    for (;;) {
+        const std::uint32_t owner_epoch = static_cast<std::uint32_t>(owner >> 32u);
+        const std::uint32_t owner_tid = static_cast<std::uint32_t>(owner & 0xFFFFFFFFu);
+        if (owner_tid != 0u) {
+            const std::int32_t epoch_diff = static_cast<std::int32_t>(owner_epoch - reset_epoch);
+            if (epoch_diff > 0) {
+                // rt_reset_epoch advanced while we were preempted; never roll owner backwards.
+                reset_epoch = state_->rt_reset_epoch.load(std::memory_order_acquire);
+                owner = state_->rt_thread_owner.load(std::memory_order_acquire);
+                continue;
+            }
+            if (epoch_diff == 0) {
+                if (owner_tid != cur_tid) {
+                    state_->unexpected_rt_thread_calls.fetch_add(1u, std::memory_order_relaxed);
+                    ZeroAllChannels(io_pBuffer, max_frames);
+                    io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
+                    io_pBuffer->eState = wwise::AK_DataReady;
+                    return;
+                }
+                break;
+            }
+        }
+        const std::uint64_t desired_owner =
+            (static_cast<std::uint64_t>(reset_epoch) << 32u) | static_cast<std::uint64_t>(cur_tid);
+        if (state_->rt_thread_owner.compare_exchange_weak(
+                owner, desired_owner, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            state_->rt_thread_id.store(cur_tid, std::memory_order_release);
+            break;
+        }
+    }
+
     ZeroExtraChannels(io_pBuffer, max_frames);
 
     const std::uint32_t frames = std::min(max_frames, RtBroadcastCache::kMaxFrames);
     RtBroadcastCache& cache = state_->rt_cache;
 
-    const std::uint32_t reset_epoch = state_->rt_reset_epoch.load(std::memory_order_acquire);
     if (reset_epoch != cache.applied_reset_epoch) {
         cache.Reset();
         cache.applied_reset_epoch = reset_epoch;
     }
 
-    const std::uint32_t slot_bit = 1u << bus_slot_;
-    const bool need_pump = (cache.served_mask == 0u) || ((cache.served_mask & slot_bit) != 0u) ||
-                           (cache.cached_frames != frames);
+    const std::uint64_t slot_bit = 1ULL << voice_slot_;
+    const bool need_pump = (cache.served_mask == 0ULL) || ((cache.served_mask & slot_bit) != 0ULL);
     if (need_pump) {
-        cache.served_mask = 0u;
+        cache.served_mask = 0ULL;
+        cache.surround_computed_this_tick = false;
         PumpSharedTick(cache, frames);
         cache.cached_frames = frames;
     }
     cache.served_mask |= slot_bit;
 
+    const std::uint32_t avail_frames = std::min(frames, cache.cached_frames);
+
+    // Lazily compute 5.1 surround upmix once per tick when the first Surround* voice executes.
+    const bool is_surround = IsSurroundChannelMode(channel_mode_);
+    if (is_surround && !cache.surround_computed_this_tick) {
+        ComputeSurroundMatrixTick(cache, cache.cached_frames, output_sample_rate_);
+        cache.surround_computed_this_tick = true;
+    }
+
     // Apply per-bus gain with smooth exponential crossfade ramping (~250 ms to 95%)
     // so multi-bus volume changes and Cockpit <-> Suit transitions are click-free.
     const float target_bus = LoadClampedBusTargetGain(state_, bus_slot_);
     const bool steady = (std::fabs(target_bus - current_bus_gain_) < 1e-5f);
-    if (steady) {
-        current_bus_gain_ = target_bus;
-        if (current_bus_gain_ <= 0.0f) {
-            std::memset(out_l, 0, static_cast<std::size_t>(frames) * sizeof(float));
-            if (out_r) {
-                std::memset(out_r, 0, static_cast<std::size_t>(frames) * sizeof(float));
-            }
-        } else if (current_bus_gain_ >= 0.9999f) {
-            if (out_r) {
-                std::memcpy(out_l, cache.cached_l, static_cast<std::size_t>(frames) * sizeof(float));
-                std::memcpy(out_r, cache.cached_r, static_cast<std::size_t>(frames) * sizeof(float));
+    const float sr =
+        static_cast<float>(output_sample_rate_ > 0u ? output_sample_rate_ : 48000u);
+    const float ramp_coeff = steady ? 0.0f : (1.0f - std::exp(-1.0f / (0.085f * sr)));
+
+    if (channel_mode_ == VoiceChannelMode::Stereo) {
+        if (steady) {
+            current_bus_gain_ = target_bus;
+            if (current_bus_gain_ <= 0.0f) {
+                std::memset(out_l, 0, static_cast<std::size_t>(avail_frames) * sizeof(float));
+                if (out_r) {
+                    std::memset(out_r, 0, static_cast<std::size_t>(avail_frames) * sizeof(float));
+                }
+            } else if (current_bus_gain_ >= 0.9999f) {
+                if (out_r) {
+                    std::memcpy(out_l, cache.cached_l,
+                                static_cast<std::size_t>(avail_frames) * sizeof(float));
+                    std::memcpy(out_r, cache.cached_r,
+                                static_cast<std::size_t>(avail_frames) * sizeof(float));
+                } else {
+                    for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                        out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]);
+                    }
+                }
             } else {
-                for (std::uint32_t i = 0u; i < frames; ++i) {
-                    out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]);
+                const float g = current_bus_gain_;
+                if (out_r) {
+                    for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                        out_l[i] = cache.cached_l[i] * g;
+                        out_r[i] = cache.cached_r[i] * g;
+                    }
+                } else {
+                    for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                        out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * g;
+                    }
                 }
             }
         } else {
-            const float g = current_bus_gain_;
+            for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                current_bus_gain_ += (target_bus - current_bus_gain_) * ramp_coeff;
+                if (std::fabs(target_bus - current_bus_gain_) < 1e-5f) {
+                    current_bus_gain_ = target_bus;
+                }
+                if (out_r) {
+                    out_l[i] = cache.cached_l[i] * current_bus_gain_;
+                    out_r[i] = cache.cached_r[i] * current_bus_gain_;
+                } else {
+                    out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * current_bus_gain_;
+                }
+            }
+        }
+
+        if (avail_frames < max_frames) {
+            const std::size_t tail =
+                static_cast<std::size_t>(max_frames - avail_frames) * sizeof(float);
+            std::memset(out_l + avail_frames, 0, tail);
             if (out_r) {
-                for (std::uint32_t i = 0u; i < frames; ++i) {
-                    out_l[i] = cache.cached_l[i] * g;
-                    out_r[i] = cache.cached_r[i] * g;
-                }
-            } else {
-                for (std::uint32_t i = 0u; i < frames; ++i) {
-                    out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * g;
-                }
+                std::memset(out_r + avail_frames, 0, tail);
             }
         }
     } else {
-        const float sr =
-            static_cast<float>(output_sample_rate_ > 0u ? output_sample_rate_ : 48000u);
-        const float coeff = 1.0f - std::exp(-1.0f / (0.085f * sr));
-        for (std::uint32_t i = 0u; i < frames; ++i) {
-            current_bus_gain_ += (target_bus - current_bus_gain_) * coeff;
-            if (std::fabs(target_bus - current_bus_gain_) < 1e-5f) {
-                current_bus_gain_ = target_bus;
-            }
-            if (out_r) {
-                out_l[i] = cache.cached_l[i] * current_bus_gain_;
-                out_r[i] = cache.cached_r[i] * current_bus_gain_;
+        // Mono modes (MonoL, MonoR, MonoSum, SurroundFL..SurroundLFE): write channel 0, zero out_r if present.
+        const float* mono_src = nullptr;
+        bool mono_sum = false;
+        switch (channel_mode_) {
+            case VoiceChannelMode::MonoL:
+                mono_src = cache.cached_l;
+                break;
+            case VoiceChannelMode::MonoR:
+                mono_src = cache.cached_r;
+                break;
+            case VoiceChannelMode::MonoSum:
+                mono_sum = true;
+                break;
+            case VoiceChannelMode::SurroundFL:
+                mono_src = cache.cached_surround[0];
+                break;
+            case VoiceChannelMode::SurroundFR:
+                mono_src = cache.cached_surround[1];
+                break;
+            case VoiceChannelMode::SurroundC:
+                mono_src = cache.cached_surround[2];
+                break;
+            case VoiceChannelMode::SurroundRL:
+                mono_src = cache.cached_surround[3];
+                break;
+            case VoiceChannelMode::SurroundRR:
+                mono_src = cache.cached_surround[4];
+                break;
+            case VoiceChannelMode::SurroundLFE:
+                mono_src = cache.cached_surround[5];
+                break;
+            case VoiceChannelMode::Stereo:
+            default:
+                mono_sum = true;
+                break;
+        }
+
+        if (steady) {
+            current_bus_gain_ = target_bus;
+            if (current_bus_gain_ <= 0.0f) {
+                std::memset(out_l, 0, static_cast<std::size_t>(avail_frames) * sizeof(float));
+            } else if (current_bus_gain_ >= 0.9999f) {
+                if (mono_sum) {
+                    for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                        out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]);
+                    }
+                } else {
+                    std::memcpy(out_l, mono_src,
+                                static_cast<std::size_t>(avail_frames) * sizeof(float));
+                }
             } else {
-                out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * current_bus_gain_;
+                const float g = current_bus_gain_;
+                if (mono_sum) {
+                    for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                        out_l[i] = 0.5f * (cache.cached_l[i] + cache.cached_r[i]) * g;
+                    }
+                } else {
+                    for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                        out_l[i] = mono_src[i] * g;
+                    }
+                }
             }
+        } else {
+            for (std::uint32_t i = 0u; i < avail_frames; ++i) {
+                current_bus_gain_ += (target_bus - current_bus_gain_) * ramp_coeff;
+                if (std::fabs(target_bus - current_bus_gain_) < 1e-5f) {
+                    current_bus_gain_ = target_bus;
+                }
+                const float sample =
+                    mono_sum ? (0.5f * (cache.cached_l[i] + cache.cached_r[i])) : mono_src[i];
+                out_l[i] = sample * current_bus_gain_;
+            }
+        }
+
+        if (avail_frames < max_frames) {
+            std::memset(out_l + avail_frames, 0,
+                        static_cast<std::size_t>(max_frames - avail_frames) * sizeof(float));
+        }
+        if (out_r) {
+            std::memset(out_r, 0, static_cast<std::size_t>(max_frames) * sizeof(float));
         }
     }
 
-    if (frames < max_frames) {
-        const std::size_t tail = static_cast<std::size_t>(max_frames - frames) * sizeof(float);
-        std::memset(out_l + frames, 0, tail);
-        if (out_r) {
-            std::memset(out_r + frames, 0, tail);
-        }
-    }
+    SanitizeBuffer(out_l, (channel_mode_ == VoiceChannelMode::Stereo) ? out_r : nullptr,
+                   avail_frames);
 
     io_pBuffer->uValidFrames = static_cast<wwise::AkUInt16>(max_frames);
     io_pBuffer->eState = wwise::AK_DataReady;
