@@ -68,6 +68,7 @@ struct TelemetrySnapshot {
     std::uint32_t active_bus_count = 0u;
     bool bus_enabled[kRoutingModeCount]{};
     float bus_volume[kRoutingModeCount]{};
+    float bus_reverb[kRoutingModeCount]{};
     float bus_effective_gain[kRoutingModeCount]{};
     SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
     wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
@@ -99,6 +100,10 @@ struct TelemetrySnapshot {
 class EdmpEngine {
 public:
     static constexpr wwise::AkGameObjectID kEdmpGameObjectId = 0x45444D5000000001ULL;
+    [[nodiscard]] static constexpr wwise::AkGameObjectID GameObjectIdForSlot(
+        std::size_t slot) noexcept {
+        return kEdmpGameObjectId + static_cast<wwise::AkGameObjectID>(slot);
+    }
     // Verified from Elite Dangerous 4.5.0.0 Init.bnk (0x50c63a23, BKHD v135)
     static constexpr std::uint32_t kDefaultMusicBusId = 0xEDF036D6u;      // "Music"
     static constexpr std::uint32_t kDefaultGalNetBusId = 0xD4FC004Au;     // "Voice_Ship"
@@ -128,6 +133,9 @@ public:
     // Sets per-bus mix volume [0.0..1.0] (applied smoothly on the Wwise RT thread).
     void SetBusVolume(RoutingMode mode, float volume);
 
+    // Sets per-bus reverberation wet send [0.0..1.0] for non-Direct buses.
+    void SetBusReverb(RoutingMode mode, float wet);
+
     // Enables/disables automatic Cockpit <-> Suit crossfade transitions based on player context.
     void SetAutoContextTransitions(bool enabled);
 
@@ -151,8 +159,9 @@ public:
     // On error or missing API, clears aux send cleanly and preserves playback.
     bool SetExperimentalAuxSend(bool enabled, std::uint32_t aux_bus_id, float gain);
 
-    // Mirrors live in-game environment AuxBus sends onto EDMP's GameObject in non-Direct modes.
+    // Mirrors live in-game environment AuxBus sends onto each bus's GameObject in non-Direct modes.
     void SetAutoEnvReverb(bool enabled, float wet_scale);
+    void SetAutoEnvReverbEnabled(bool enabled);
     void SyncAutoEnvReverb(const CapturedEnvAuxState& env, std::uint64_t now_ms);
 
     // Coordinates vacuum filter, COVAS voice ducking, and optional listener-relative 3D positioning.
@@ -205,12 +214,17 @@ public:
 
 private:
     wwise::AkGameObjectID TargetGameObjectLocked() const noexcept;
+    wwise::AkGameObjectID GameObjectForSlotLocked(std::size_t slot) const noexcept;
     std::uint32_t ResolveBusIdForMode(RoutingMode mode) const;
     std::uint32_t EffectiveBankVersionLocked() const noexcept;
     bool BindListenerLocked(wwise::AkGameObjectID listener_id, bool force);
     void MarkConfigDirtyLocked() noexcept;
     void ResetAutoEnvStateLocked() noexcept;
+    void ClearBusAuxSendsLocked(std::size_t slot) noexcept;
+    void ClearAllAutoEnvSendsLocked() noexcept;
+    void RefreshAutoEnvTelemetryLocked() noexcept;
     bool HasSpatialReverbBusActiveLocked() const noexcept;
+    bool HasReverbEligibleBusActiveLocked() const noexcept;
     void UpdateBusGainsLocked() noexcept;
     void SyncSummaryAtomicsLocked() noexcept;
     void StopBusVoiceLocked(RoutingMode mode);
@@ -227,15 +241,15 @@ private:
 
     bool initialized_ = false;
     bool plugin_registered_ = false;
-    bool game_obj_registered_ = false;
+    bool bus_game_obj_registered_[kRoutingModeCount]{};
     bool using_direct_source_ = false;
     RoutingMode active_mode_ = RoutingMode::Direct;
     SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
     wwise::AkBankID loaded_banks_[kRoutingModeCount]{};
     wwise::AkPlayingID playing_ids_[kRoutingModeCount]{};
     std::uint32_t bank_generation_ = 0u;
-    std::uint32_t auto_env_applied_count_ = 0u;
-    CapturedAuxSend auto_env_applied_sends_[4]{};
+    std::uint32_t bus_aux_applied_count_[kRoutingModeCount]{};
+    CapturedAuxSend bus_aux_applied_sends_[kRoutingModeCount][4]{};
     std::uint32_t auto_env_current_count_ = 0u;
     CapturedAuxSend auto_env_current_sends_[4]{};
     std::uint64_t auto_env_last_tick_ms_ = 0u;
@@ -257,6 +271,9 @@ private:
     std::atomic<bool> bus_enabled_atomic_[kRoutingModeCount]{};
     std::atomic<float> bus_volume_atomic_[kRoutingModeCount]{
         1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    };
+    std::atomic<float> bus_reverb_atomic_[kRoutingModeCount]{
+        0.00f, 0.00f, 0.15f, 0.15f, 0.15f, 0.15f, 0.15f, 0.15f,
     };
     std::atomic<float> bus_effective_gain_atomic_[kRoutingModeCount]{};
     std::atomic<std::uint8_t> source_arg_order_atomic_{

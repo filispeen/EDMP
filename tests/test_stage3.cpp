@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -32,6 +33,7 @@ struct MockWwiseState {
     edmp::wwise::AkAuxBusID last_aux_bus = 0u;
     float last_aux_gain = 0.0f;
     edmp::wwise::AkAuxSendValue last_aux_sends[4]{};
+    std::unordered_map<edmp::wwise::AkGameObjectID, float> aux_gain_by_go;
     edmp::wwise::AKRESULT next_aux_result = edmp::wwise::AK_Success;
     edmp::wwise::AkGameObjectID last_bound_emitter = 0u;
     edmp::wwise::AkGameObjectID last_bound_listener = edmp::wwise::AK_INVALID_GAME_OBJECT;
@@ -136,17 +138,22 @@ edmp::wwise::AKRESULT MockSetPosition(edmp::wwise::AkGameObjectID emitter,
     return edmp::wwise::AK_Success;
 }
 
-edmp::wwise::AKRESULT MockSetGameObjectAuxSendValues(edmp::wwise::AkGameObjectID,
+edmp::wwise::AKRESULT MockSetGameObjectAuxSendValues(edmp::wwise::AkGameObjectID go,
                                                      edmp::wwise::AkAuxSendValue* sends,
                                                      edmp::wwise::AkUInt32 count) {
     ++g_mock.set_aux_calls;
     g_mock.last_aux_count = count;
     g_mock.last_aux_bus = (sends && count > 0u) ? sends[0].auxBusID : 0u;
     g_mock.last_aux_gain = (sends && count > 0u) ? sends[0].fControlValue : 0.0f;
+    float sum = 0.0f;
     for (edmp::wwise::AkUInt32 i = 0u; i < 4u; ++i) {
         g_mock.last_aux_sends[i] =
             (sends && i < count) ? sends[i] : edmp::wwise::AkAuxSendValue{};
+        if (sends && i < count) {
+            sum += sends[i].fControlValue;
+        }
     }
+    g_mock.aux_gain_by_go[go] = sum;
     return (count > 0u) ? g_mock.next_aux_result : edmp::wwise::AK_Success;
 }
 
@@ -332,22 +339,22 @@ void TestEngineRoutingAndFailOpen() {
     EDMP_CHECK(engine.BindListener(kListenerA, /*force=*/false));
     EDMP_CHECK(engine.IsListenerBound());
     EDMP_CHECK(engine.BoundListenerId() == kListenerA);
-    EDMP_CHECK(g_mock.set_listeners_calls == 1);
+    EDMP_CHECK(g_mock.set_listeners_calls == static_cast<int>(edmp::kRoutingModeCount));
     EDMP_CHECK(g_mock.last_bound_emitter == edmp::EdmpEngine::kEdmpGameObjectId);
     EDMP_CHECK(g_mock.last_bound_listener == kListenerA);
 
     EDMP_CHECK(engine.BindListener(kListenerA, /*force=*/false));
-    EDMP_CHECK(g_mock.set_listeners_calls == 1);  // idempotent
+    EDMP_CHECK(g_mock.set_listeners_calls == static_cast<int>(edmp::kRoutingModeCount));  // idempotent
 
     // RebindAndRestartVoice forces re-bind and restarts active voice cleanly
     EDMP_CHECK(engine.RebindAndRestartVoice(kListenerA));
-    EDMP_CHECK(g_mock.set_listeners_calls == 2);
+    EDMP_CHECK(g_mock.set_listeners_calls == static_cast<int>(edmp::kRoutingModeCount) * 2);
     EDMP_CHECK(g_mock.stop_source_calls == 1);
     EDMP_CHECK(g_mock.play_source_calls == 2);
 
     // Fallback to ResetListenersToDefault when no explicit listener ID is known
     EDMP_CHECK(engine.BindListener(edmp::wwise::AK_INVALID_GAME_OBJECT, /*force=*/true));
-    EDMP_CHECK(g_mock.reset_listeners_calls == 1);
+    EDMP_CHECK(g_mock.reset_listeners_calls == static_cast<int>(edmp::kRoutingModeCount));
 
     // Case 2: Bank load succeeds -> routes to Music bus via LoadBankMemoryCopy + PostEvent
     g_mock.next_load_bank_result = edmp::wwise::AK_Success;
@@ -372,7 +379,7 @@ void TestEngineRoutingAndFailOpen() {
     engine.Shutdown();
     EDMP_CHECK(g_mock.stop_playing_calls == 1);
     EDMP_CHECK(g_mock.unload_bank_calls == 1);
-    EDMP_CHECK(g_mock.unregister_go_calls == 1);
+    EDMP_CHECK(g_mock.unregister_go_calls == static_cast<int>(edmp::kRoutingModeCount));
     EDMP_CHECK(!engine.IsInitialized());
     EDMP_CHECK(!engine.IsListenerBound());
 }
@@ -844,13 +851,58 @@ void TestMultiBusMixerAndContextTransitions() {
     snap = engine.GetTelemetrySnapshot(false);
     EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
 
-    // Enabling Direct disables all non-Direct buses and unloads remaining bank
+    // Independent per-bus Reverberation: re-enable SuitHelmet + Music alongside Cockpit
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::SuitHelmet, true));
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Music, true));
+    engine.SetAutoContextTransitions(false);
+    engine.SetBusReverb(edmp::RoutingMode::Cockpit, 0.60f);
+    engine.SetBusReverb(edmp::RoutingMode::SuitHelmet, 0.20f);
+    engine.SetBusReverb(edmp::RoutingMode::Music, 0.00f);
+
+    edmp::CapturedEnvAuxState multi_env{};
+    multi_env.count = 1u;
+    multi_env.sends[0] = {0x64F359CCu, 1.0f};
+    std::uint64_t rev_t = 20000u;
+    for (int i = 0; i < 45; ++i) {
+        rev_t += 25u;
+        multi_env.updated_ms = rev_t;
+        engine.SyncAutoEnvReverb(multi_env, rev_t);
+    }
+    const auto go_cockpit =
+        edmp::EdmpEngine::GameObjectIdForSlot(edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit));
+    const auto go_suit =
+        edmp::EdmpEngine::GameObjectIdForSlot(edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet));
+    const auto go_music =
+        edmp::EdmpEngine::GameObjectIdForSlot(edmp::RoutingModeIndex(edmp::RoutingMode::Music));
+    EDMP_CHECK(std::fabs(g_mock.aux_gain_by_go[go_cockpit] - 0.60f) < 0.02f);
+    EDMP_CHECK(std::fabs(g_mock.aux_gain_by_go[go_suit] - 0.20f) < 0.02f);
+    EDMP_CHECK(g_mock.aux_gain_by_go[go_music] < 0.001f);
+
+    // Raising Music reverb applies wet send specifically to Music's GameObject
+    engine.SetBusReverb(edmp::RoutingMode::Music, 0.45f);
+    rev_t += 25u;
+    multi_env.updated_ms = rev_t;
+    engine.SyncAutoEnvReverb(multi_env, rev_t);
+    EDMP_CHECK(std::fabs(g_mock.aux_gain_by_go[go_music] - 0.45f) < 0.02f);
+
+    // Enabling Direct stops non-Direct voices while PRESERVING their enabled checkboxes & reverb settings
     EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Direct, true));
     snap = engine.GetTelemetrySnapshot(false);
     EDMP_CHECK(snap.bus_enabled[0]);
-    EDMP_CHECK(!snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)]);
+    EDMP_CHECK(snap.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Music)]);
     EDMP_CHECK(snap.active_bus_count == 1u);
-    EDMP_CHECK(g_mock.unload_bank_calls == 3);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]) < 1e-4f);
+    EDMP_CHECK(g_mock.aux_gain_by_go[go_cockpit] < 0.001f);
+
+    // Disabling Direct automatically restores all preserved non-Direct buses
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Direct, false));
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(!snap.bus_enabled[0]);
+    EDMP_CHECK(snap.active_bus_count == 3u);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.60f) < 1e-4f);
 
     engine.Shutdown();
     edmp::WwiseRecon::ResetCapturedBankGeneratorVersion();

@@ -59,11 +59,11 @@ struct Config {
     float emitter_offset_z = 0.80f;
 
     // [BusMixer]
-    // Allows simultaneous multi-bus routing when Direct is disabled, with per-bus volume
-    // and automatic Cockpit <-> Suit context crossfades.
+    // Allows simultaneous multi-bus routing when Direct is disabled, with per-bus volume,
+    // per-bus reverberation wet send, and automatic Cockpit <-> Suit context crossfades.
     bool auto_context_transitions = true;
     bool bus_enabled[kRoutingModeCount] = {
-        true,   // Direct (exclusive)
+        true,   // Direct (exclusive override; preserves non-Direct selections when toggled)
         false,  // Music
         false,  // GalNet
         false,  // Cockpit
@@ -74,6 +74,16 @@ struct Config {
     };
     float bus_volume[kRoutingModeCount] = {
         1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    };
+    float bus_reverb[kRoutingModeCount] = {
+        0.00f,  // Direct (always dry)
+        0.00f,  // Music (dry by default)
+        0.15f,  // GalNet
+        0.15f,  // Cockpit
+        0.15f,  // RadioAtc
+        0.15f,  // AudioLogs
+        0.15f,  // StationPa
+        0.15f,  // SuitHelmet
     };
 
     // [IPC]

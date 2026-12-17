@@ -161,9 +161,24 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         "Suit (Voice_Suit)",
     };
 
+    if (snap.bus_enabled[0]) {
+        ui->textDisabled("Direct active: bus selections below are preserved and greyed out.");
+    }
+
     for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
         const auto mode = static_cast<RoutingMode>(i);
-        const bool standby = !snap.bus_enabled[0] && snap.bus_enabled[i] &&
+        if (snap.bus_enabled[0]) {
+            ui->textDisabled(kBusLabels[i]);
+            std::snprintf(line, sizeof(line),
+                          "  [%c] Enable | Volume: %.2f | Reverberation: %.2f",
+                          snap.bus_enabled[i] ? 'x' : ' ',
+                          static_cast<double>(snap.bus_volume[i]),
+                          static_cast<double>(snap.bus_reverb[i]));
+            ui->textDisabled(line);
+            continue;
+        }
+
+        const bool standby = snap.bus_enabled[i] &&
                              snap.bus_volume[i] > 0.001f && snap.bus_effective_gain[i] < 0.001f;
         if (standby) {
             std::snprintf(line, sizeof(line), "%s (standby)", kBusLabels[i]);
@@ -187,26 +202,25 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         if (ui->sliderFloat(sl_label, &bus_vol, 0.0f, 1.0f, "%.2f")) {
             engine.SetBusVolume(mode, bus_vol);
         }
+
+        float bus_rev = snap.bus_reverb[i];
+        char rev_label[56]{};
+        std::snprintf(rev_label, sizeof(rev_label), "Reverberation##edmp_bus_rev_%zu", i);
+        if (ui->sliderFloat(rev_label, &bus_rev, 0.0f, 1.0f, "%.2f")) {
+            engine.SetBusReverb(mode, bus_rev);
+        }
     }
 
     ui->separator();
     bool auto_env = snap.auto_env_reverb_enabled;
-    float auto_scale = snap.auto_env_reverb_scale;
-    bool auto_changed = false;
     if (ui->checkbox("Auto Game Reverb (AuxBus)##edmp_auto_env", &auto_env)) {
-        auto_changed = true;
-    }
-    if (ui->sliderFloat("Reverb Wet Scale##edmp_auto_scale", &auto_scale, 0.0f, 0.50f, "%.2f")) {
-        auto_changed = true;
-    }
-    if (auto_changed) {
-        engine.SetAutoEnvReverb(auto_env, auto_scale);
+        engine.SetAutoEnvReverbEnabled(auto_env);
     }
 
     bool has_spatial_bus = false;
     if (!snap.bus_enabled[0]) {
-        for (std::size_t i = 2u; i < kRoutingModeCount; ++i) {
-            if (snap.bus_enabled[i]) {
+        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+            if (snap.bus_enabled[i] && snap.bus_reverb[i] > 0.001f) {
                 has_spatial_bus = true;
                 break;
             }

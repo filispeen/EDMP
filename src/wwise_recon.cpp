@@ -238,6 +238,10 @@ std::string g_last_log_message;
 std::uint64_t g_last_log_repeat_count = 0u;
 std::atomic<wwise::AkGameObjectID> g_captured_listener_id{wwise::AK_INVALID_GAME_OBJECT};
 constexpr wwise::AkGameObjectID kEdmpOwnGameObjectId = 0x45444D5000000001ULL;
+constexpr bool IsEdmpOwnGameObject(wwise::AkGameObjectID game_obj) noexcept {
+    return game_obj >= kEdmpOwnGameObjectId &&
+           game_obj < (kEdmpOwnGameObjectId + kRoutingModeCount);
+}
 std::atomic<bool> g_observed_game_event{false};
 std::atomic<std::uint32_t> g_captured_bank_version{0u};
 std::mutex g_bus_set_mutex;
@@ -641,12 +645,12 @@ wwise::AKRESULT Hook_SetGameObjectAuxSendValues(wwise::AkGameObjectID gameObj,
                                                 wwise::AkUInt32 count) {
     const auto res = g_orig_set_aux_sends(gameObj, sends, count);
     WwiseRecon::RecordCapturedEnvAuxSends(gameObj, sends, count, NowMs());
-    if (gameObj != kEdmpOwnGameObjectId && !g_verbose_hooks.load(std::memory_order_relaxed)) {
+    if (!IsEdmpOwnGameObject(gameObj) && !g_verbose_hooks.load(std::memory_order_relaxed)) {
         return res;
     }
     std::lock_guard<std::mutex> lk(g_log_mutex);
     const std::uint32_t first_bus = (sends && count > 0) ? sends[0].auxBusID : 0u;
-    const std::uint64_t dedup_obj = (gameObj == kEdmpOwnGameObjectId) ? gameObj : 0u;
+    const std::uint64_t dedup_obj = (IsEdmpOwnGameObject(gameObj)) ? gameObj : 0u;
     const auto d = g_dedup.Check({kSetAuxSends, first_bus, count, dedup_obj}, NowMs());
     if (d.should_log) {
         std::ostringstream oss;
@@ -843,7 +847,7 @@ wwise::AKRESULT Hook_AddListener(wwise::AkGameObjectID emitterId,
 wwise::AKRESULT Hook_SetPosition(wwise::AkGameObjectID gameObj,
                                  const wwise::AkTransform& position) {
     const auto res = g_orig_set_position(gameObj, position);
-    if (res == wwise::AK_Success && gameObj != kEdmpOwnGameObjectId) {
+    if (res == wwise::AK_Success && !IsEdmpOwnGameObject(gameObj)) {
         const std::uint64_t now_ms = NowMs();
         const wwise::AkGameObjectID listener =
             g_captured_listener_id.load(std::memory_order_acquire);
@@ -863,7 +867,7 @@ wwise::AKRESULT Hook_SetMultiplePositions(wwise::AkGameObjectID gameObj,
     const auto res =
         g_orig_set_multiple_positions(gameObj, positions, numPositions, multiPosType);
     if (res == wwise::AK_Success && positions && numPositions > 0u &&
-        gameObj != kEdmpOwnGameObjectId) {
+        !IsEdmpOwnGameObject(gameObj)) {
         const std::uint64_t now_ms = NowMs();
         const auto listener_tf = WwiseRecon::GetCapturedListenerTransform();
         wwise::AkVector best_pos = positions[0].position;
@@ -1191,7 +1195,7 @@ void WwiseRecon::ResetCapturedListener() noexcept {
 
 void WwiseRecon::RecordObservedPostEvent(wwise::AkGameObjectID game_obj,
                                          wwise::AkPlayingID playing_id) noexcept {
-    if (game_obj != kEdmpOwnGameObjectId && playing_id != wwise::AK_INVALID_PLAYING_ID) {
+    if (!IsEdmpOwnGameObject(game_obj) && playing_id != wwise::AK_INVALID_PLAYING_ID) {
         g_observed_game_event.store(true, std::memory_order_release);
     }
 }
@@ -1241,7 +1245,7 @@ void WwiseRecon::ResetCapturedBusIds() {
 void WwiseRecon::RecordCapturedEmitterPosition(wwise::AkGameObjectID game_obj,
                                                const wwise::AkVector& pos,
                                                std::uint64_t now_ms) {
-    if (game_obj == kEdmpOwnGameObjectId || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
+    if (IsEdmpOwnGameObject(game_obj) || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
         return;
     }
     if (!std::isfinite(pos.X) || !std::isfinite(pos.Y) || !std::isfinite(pos.Z)) {
@@ -1281,7 +1285,7 @@ void WwiseRecon::ResetCapturedEmitterPositions() {
 void WwiseRecon::RecordCapturedEnvAuxSends(wwise::AkGameObjectID game_obj,
                                           const wwise::AkAuxSendValue* sends,
                                           wwise::AkUInt32 count, std::uint64_t now_ms) {
-    if (game_obj == kEdmpOwnGameObjectId || !sends || count == 0u) {
+    if (IsEdmpOwnGameObject(game_obj) || !sends || count == 0u) {
         return;
     }
 
@@ -1568,7 +1572,7 @@ void WwiseRecon::RecordObservedSwitch(std::uint32_t group_id, std::uint32_t swit
 void WwiseRecon::RecordObservedVoiceEvent(const char* event_name,
                                           wwise::AkGameObjectID game_obj,
                                           std::uint64_t now_ms) {
-    if (!event_name || game_obj == kEdmpOwnGameObjectId) {
+    if (!event_name || IsEdmpOwnGameObject(game_obj)) {
         return;
     }
     const bool is_voice = ContainsAsciiInsensitive(event_name, "covas") ||
@@ -1599,7 +1603,7 @@ void WwiseRecon::ResetCapturedGameAudioContext() {
 void WwiseRecon::RecordCapturedListenerTransform(wwise::AkGameObjectID game_obj,
                                                  const wwise::AkTransform& tf,
                                                  std::uint64_t now_ms) {
-    if (game_obj == kEdmpOwnGameObjectId || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
+    if (IsEdmpOwnGameObject(game_obj) || game_obj == wwise::AK_INVALID_GAME_OBJECT) {
         return;
     }
     std::lock_guard<std::mutex> lk(g_listener_tf_mutex);

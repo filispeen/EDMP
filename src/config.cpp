@@ -75,7 +75,13 @@ float ParseFloat(std::string_view sv, float fallback) noexcept {
     return fallback;
 }
 
-bool TryMatchBusKey(std::string_view key, std::size_t& out_idx, bool& out_is_volume) noexcept {
+enum class BusKeyKind : std::uint8_t {
+    Enabled = 0,
+    Volume = 1,
+    Reverb = 2,
+};
+
+bool TryMatchBusKey(std::string_view key, std::size_t& out_idx, BusKeyKind& out_kind) noexcept {
     static constexpr const char* kNames[kRoutingModeCount] = {
         "direct", "music", "galnet", "cockpit", "radio_atc", "audio_logs", "station_pa", "suit_helmet",
     };
@@ -84,13 +90,19 @@ bool TryMatchBusKey(std::string_view key, std::size_t& out_idx, bool& out_is_vol
         if (key.size() == prefix.size() + 8u && key.substr(0u, prefix.size()) == prefix &&
             key.substr(prefix.size()) == "_enabled") {
             out_idx = i;
-            out_is_volume = false;
+            out_kind = BusKeyKind::Enabled;
             return true;
         }
         if (key.size() == prefix.size() + 7u && key.substr(0u, prefix.size()) == prefix &&
             key.substr(prefix.size()) == "_volume") {
             out_idx = i;
-            out_is_volume = true;
+            out_kind = BusKeyKind::Volume;
+            return true;
+        }
+        if (key.size() == prefix.size() + 7u && key.substr(0u, prefix.size()) == prefix &&
+            key.substr(prefix.size()) == "_reverb") {
+            out_idx = i;
+            out_kind = BusKeyKind::Reverb;
             return true;
         }
     }
@@ -156,6 +168,8 @@ Config ParseConfigString(std::string_view ini_text) {
     Config cfg{};
     std::string current_section;
     bool saw_bus_mixer_enabled = false;
+    bool saw_auto_env_scale = false;
+    bool saw_bus_reverb[kRoutingModeCount]{};
 
     std::size_t pos = 0;
     while (pos <= ini_text.size()) {
@@ -233,6 +247,7 @@ Config ParseConfigString(std::string_view ini_text) {
             } else if (key == "auto_env_reverb_scale") {
                 cfg.auto_env_reverb_scale =
                     std::clamp(ParseFloat(val, cfg.auto_env_reverb_scale), 0.0f, 1.0f);
+                saw_auto_env_scale = true;
             } else if (key == "aux_send_enabled") {
                 cfg.aux_send_enabled = ParseBool(val, cfg.aux_send_enabled);
             } else if (key == "aux_bus_id") {
@@ -269,13 +284,19 @@ Config ParseConfigString(std::string_view ini_text) {
             }
         } else if (current_section == "busmixer") {
             std::size_t bus_idx = 0u;
-            bool is_volume = false;
+            BusKeyKind key_kind = BusKeyKind::Enabled;
             if (key == "auto_context_transitions") {
                 cfg.auto_context_transitions = ParseBool(val, cfg.auto_context_transitions);
-            } else if (TryMatchBusKey(key, bus_idx, is_volume)) {
-                if (is_volume) {
+            } else if (TryMatchBusKey(key, bus_idx, key_kind)) {
+                if (key_kind == BusKeyKind::Volume) {
                     cfg.bus_volume[bus_idx] =
                         std::clamp(ParseFloat(val, cfg.bus_volume[bus_idx]), 0.0f, 1.0f);
+                } else if (key_kind == BusKeyKind::Reverb) {
+                    cfg.bus_reverb[bus_idx] =
+                        (bus_idx == 0u)
+                            ? 0.0f
+                            : std::clamp(ParseFloat(val, cfg.bus_reverb[bus_idx]), 0.0f, 1.0f);
+                    saw_bus_reverb[bus_idx] = true;
                 } else {
                     if (!saw_bus_mixer_enabled) {
                         for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
@@ -296,16 +317,23 @@ Config ParseConfigString(std::string_view ini_text) {
         }
     }
 
-    // Reconcile legacy [Routing].mode with [BusMixer] flags while enforcing Direct exclusivity.
+    // Migrate legacy global auto_env_reverb_scale into spatial buses when per-bus reverb keys are absent.
+    if (saw_auto_env_scale) {
+        for (std::size_t i = 2u; i < kRoutingModeCount; ++i) {
+            if (!saw_bus_reverb[i]) {
+                cfg.bus_reverb[i] = cfg.auto_env_reverb_scale;
+            }
+        }
+    }
+    cfg.bus_reverb[0] = 0.0f;
+
+    // Reconcile legacy [Routing].mode with [BusMixer] flags while preserving non-Direct selections when Direct is active.
     if (!saw_bus_mixer_enabled) {
         for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
             cfg.bus_enabled[i] = false;
         }
         cfg.bus_enabled[RoutingModeIndex(cfg.routing_mode)] = true;
     } else if (cfg.bus_enabled[0]) {
-        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
-            cfg.bus_enabled[i] = false;
-        }
         cfg.routing_mode = RoutingMode::Direct;
     } else {
         bool any_non_direct = false;
@@ -393,10 +421,6 @@ std::string SerializeConfig(const Config& cfg) {
     if (cfg.routing_mode != RoutingMode::Direct && eff_enabled[0] && !any_non_direct) {
         eff_enabled[0] = false;
         eff_enabled[RoutingModeIndex(cfg.routing_mode)] = true;
-    } else if (eff_enabled[0]) {
-        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
-            eff_enabled[i] = false;
-        }
     }
 
     std::ostringstream oss;
@@ -449,6 +473,9 @@ std::string SerializeConfig(const Config& cfg) {
         oss << name << "_enabled = " << (eff_enabled[i] ? "true" : "false") << "\n";
         if (i > 0u) {
             oss << name << "_volume = " << safe_float(cfg.bus_volume[i], 0.0f, 1.0f, 1.0f) << "\n";
+            const float default_rev = (i == 1u) ? 0.0f : 0.15f;
+            oss << name << "_reverb = " << safe_float(cfg.bus_reverb[i], 0.0f, 1.0f, default_rev)
+                << "\n";
         }
     }
     oss << "\n";

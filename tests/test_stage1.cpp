@@ -316,6 +316,8 @@ void TestParseBankBusEntriesAndCapturedVersion() {
     edmp::WwiseRecon::ResetCapturedEnvAuxState();
     edmp::wwise::AkAuxSendValue own_send{1u, 0x31E1F146u, 0.8f};
     edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x45444D5000000001ULL, &own_send, 1u, 100u);
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x45444D5000000004ULL, &own_send, 1u, 100u);
+    edmp::WwiseRecon::RecordCapturedEnvAuxSends(0x45444D5000000008ULL, &own_send, 1u, 100u);
     EDMP_CHECK(edmp::WwiseRecon::CapturedEnvAuxState().count == 0u);
 
     edmp::wwise::AkAuxSendValue mixed_sends[2]{

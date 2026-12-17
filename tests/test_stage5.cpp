@@ -37,10 +37,13 @@ namespace {
 
 struct MockUiLog {
     std::vector<std::string> lines;
+    std::vector<std::string> disabled_lines;
     bool toggle_tone_on_render = false;
     bool click_restart_on_render = false;
     int button_count = 0;
     int checkbox_count = 0;
+    int slider_count = 0;
+    int reverb_slider_count = 0;
 };
 
 MockUiLog* g_mock_ui = nullptr;
@@ -48,6 +51,13 @@ MockUiLog* g_mock_ui = nullptr;
 void MockText(const char* text) {
     if (g_mock_ui && text) {
         g_mock_ui->lines.emplace_back(text);
+    }
+}
+
+void MockTextDisabled(const char* text) {
+    if (g_mock_ui && text) {
+        g_mock_ui->lines.emplace_back(text);
+        g_mock_ui->disabled_lines.emplace_back(text);
     }
 }
 
@@ -77,7 +87,15 @@ bool MockCheckbox(const char* label, bool* value) {
     return false;
 }
 
-bool MockSliderFloat(const char*, float*, float, float, const char*) { return false; }
+bool MockSliderFloat(const char* label, float*, float, float, const char*) {
+    if (g_mock_ui) {
+        ++g_mock_ui->slider_count;
+        if (label && std::strstr(label, "Reverberation##edmp_bus_rev_") != nullptr) {
+            ++g_mock_ui->reverb_slider_count;
+        }
+    }
+    return false;
+}
 bool MockCombo(const char*, int*, const char* const*, int) { return false; }
 
 void TestPluginInfoAndAbiValidation() {
@@ -114,7 +132,7 @@ void TestDiagnosticUiRendering() {
     g_mock_ui = &log;
 
     EdpeUiApi ui{
-        EDPE_UI_API_VERSION, &MockText, &MockText, &MockSep, &MockSameLine,
+        EDPE_UI_API_VERSION, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
         &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
     };
     EDMP_CHECK(edmp::ValidateUiApi(&ui));
@@ -142,8 +160,44 @@ void TestDiagnosticUiRendering() {
     }
     EDMP_CHECK(saw_rt_line);
     EDMP_CHECK(saw_dsp_line);
-    // Multi-bus mixer exposes Direct + Auto Context + 7 bus Enable checkboxes
+    // Multi-bus mixer exposes Direct + Auto Context + 7 bus Enable checkboxes + 7 per-bus Reverberation sliders
     EDMP_CHECK(log.checkbox_count >= 10);
+    EDMP_CHECK(log.reverb_slider_count == 7);
+
+    // When Direct is active, non-Direct bus rows render greyed out via textDisabled with preserved state
+    edmp::WwiseApi mock_api{};
+    mock_api.RegisterPlugin = [](edmp::wwise::AkPluginType, edmp::wwise::AkUInt32,
+                                 edmp::wwise::AkUInt32, edmp::wwise::AkCreatePluginCallback,
+                                 edmp::wwise::AkCreateParamCallback,
+                                 edmp::wwise::AkGetDeviceListCallbackFunc) {
+        return edmp::wwise::AK_Success;
+    };
+    mock_api.PlaySourcePlugin = [](edmp::wwise::AkUInt32, edmp::wwise::AkUInt32,
+                                   edmp::wwise::AkGameObjectID) -> edmp::wwise::AkPlayingID {
+        return 101u;
+    };
+    mock_api.StopSourcePlugin = [](edmp::wwise::AkUInt32, edmp::wwise::AkUInt32,
+                                   edmp::wwise::AkPlayingID) { return edmp::wwise::AK_Success; };
+    edmp::Config direct_cfg{};
+    direct_cfg.ipc_enabled = false;
+    direct_cfg.bus_enabled[0] = true;
+    direct_cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = true;
+    direct_cfg.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = 0.35f;
+    EDMP_CHECK(engine.Initialize(mock_api, direct_cfg));
+
+    MockUiLog direct_log{};
+    g_mock_ui = &direct_log;
+    edmp::RenderEdmpUi(&ui, engine, control);
+    EDMP_CHECK(direct_log.reverb_slider_count == 0);
+    bool saw_preserved_cockpit = false;
+    for (const auto& dl : direct_log.disabled_lines) {
+        if (dl.find("[x] Enable") != std::string::npos &&
+            dl.find("Reverberation: 0.35") != std::string::npos) {
+            saw_preserved_cockpit = true;
+        }
+    }
+    EDMP_CHECK(saw_preserved_cockpit);
+    engine.Shutdown();
 
     edmp::GetGlobalAudioState().debug_test_tone.store(false, std::memory_order_release);
     g_mock_ui = nullptr;
@@ -290,7 +344,7 @@ void TestConfigParsingValidationAndAtomicSave() {
     EDMP_CHECK(std::fabs(loaded.emitter_offset_z - 1.25f) < 1e-3f);
     std::filesystem::remove(save_path, ec);
 
-    // [BusMixer] roundtrip and Direct exclusivity
+    // [BusMixer] roundtrip with per-bus volume & reverberation
     edmp::Config mixer_cfg{};
     mixer_cfg.auto_context_transitions = false;
     mixer_cfg.bus_enabled[0] = false;
@@ -298,6 +352,9 @@ void TestConfigParsingValidationAndAtomicSave() {
     mixer_cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = true;
     mixer_cfg.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = 0.65f;
     mixer_cfg.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = 0.80f;
+    mixer_cfg.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = 0.42f;
+    mixer_cfg.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] = 0.12f;
+    mixer_cfg.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] = 0.25f;
     const std::string mixer_ini = edmp::SerializeConfig(mixer_cfg);
     const edmp::Config mixer_parsed = edmp::ParseConfigString(mixer_ini);
     EDMP_CHECK(!mixer_parsed.auto_context_transitions);
@@ -306,13 +363,18 @@ void TestConfigParsingValidationAndAtomicSave() {
     EDMP_CHECK(mixer_parsed.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)]);
     EDMP_CHECK(std::fabs(mixer_parsed.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-3f);
     EDMP_CHECK(std::fabs(mixer_parsed.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-3f);
+    EDMP_CHECK(std::fabs(mixer_parsed.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.42f) < 1e-3f);
+    EDMP_CHECK(std::fabs(mixer_parsed.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.12f) < 1e-3f);
+    EDMP_CHECK(std::fabs(mixer_parsed.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.25f) < 1e-3f);
 
-    // Conflicting Direct + Cockpit in [BusMixer] enforces Direct exclusivity
-    const edmp::Config direct_wins = edmp::ParseConfigString(
-        "[BusMixer]\ndirect_enabled = true\ncockpit_enabled = true\ncockpit_volume = 0.5\n");
-    EDMP_CHECK(direct_wins.bus_enabled[0]);
-    EDMP_CHECK(!direct_wins.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
-    EDMP_CHECK(std::fabs(direct_wins.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.5f) < 1e-3f);
+    // Direct + Cockpit in [BusMixer] keeps Direct active while preserving Cockpit checkbox/volume/reverb
+    const edmp::Config direct_preserves = edmp::ParseConfigString(
+        "[BusMixer]\ndirect_enabled = true\ncockpit_enabled = true\ncockpit_volume = 0.5\ncockpit_reverb = 0.35\n");
+    EDMP_CHECK(direct_preserves.routing_mode == edmp::RoutingMode::Direct);
+    EDMP_CHECK(direct_preserves.bus_enabled[0]);
+    EDMP_CHECK(direct_preserves.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]);
+    EDMP_CHECK(std::fabs(direct_preserves.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.5f) < 1e-3f);
+    EDMP_CHECK(std::fabs(direct_preserves.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.35f) < 1e-3f);
 }
 
 void TestUiApiPartialNullAndVersionGuards() {
