@@ -58,11 +58,17 @@ std::vector<std::uint8_t> BuildFxCustomPayload(const BankBuildParams& params) {
     const std::uint32_t fx_id = wwise::MakeWwisePluginId(
         wwise::AkPluginTypeSource, params.plugin_company_id, params.plugin_id);
     w.WriteU32(fx_id);  // fxID (CAkEffectsMgr::AllocParams)
-    if (params.param_bus_slot != 0u) {
-        w.WriteU32(4u);                     // uSize = 4 (serialized bus slot index)
-        w.WriteU32(params.param_bus_slot);  // EdmpSourcePluginParam bus_slot_
+    const VoiceChannelMode mode =
+        SanitizeVoiceChannelMode(static_cast<std::uint8_t>(params.channel_mode));
+    if (params.param_bus_slot != 0u || mode != VoiceChannelMode::Stereo) {
+        w.WriteU32(static_cast<std::uint32_t>(sizeof(EdmpVoiceParamBlock)));  // uSize = 8
+        w.WriteU32(params.param_bus_slot);
+        w.WriteU8(static_cast<std::uint8_t>(mode));
+        w.WriteU8(0u);
+        w.WriteU8(0u);
+        w.WriteU8(0u);
     } else {
-        w.WriteU32(0u);  // uSize = 0 (default slot 0, preserves 193-byte bank layout)
+        w.WriteU32(0u);  // uSize = 0 (default slot 0 + Stereo, preserves 193-byte bank layout)
     }
     w.WriteU8(0u);      // uNumBankData = 0
     w.WriteU16(0u);     // uNumRTPC = 0

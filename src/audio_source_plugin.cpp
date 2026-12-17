@@ -1,6 +1,7 @@
 #include "audio_source_plugin.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -107,6 +108,7 @@ wwise::IAkPluginParam* EdmpSourcePluginParam::Clone(wwise::IAkPluginMemAlloc* in
     }
     auto* cloned = new (mem) EdmpSourcePluginParam();
     cloned->bus_slot_ = bus_slot_;
+    cloned->channel_mode_ = channel_mode_;
     return cloned;
 }
 
@@ -126,12 +128,19 @@ wwise::AKRESULT EdmpSourcePluginParam::Term(wwise::IAkPluginMemAlloc* in_pAlloca
 
 wwise::AKRESULT EdmpSourcePluginParam::SetParamsBlock(const void* in_pParamsBlock,
                                                       wwise::AkUInt32 in_uBlockSize) {
-    if (in_pParamsBlock && in_uBlockSize >= sizeof(std::uint32_t)) {
+    if (in_pParamsBlock && in_uBlockSize >= sizeof(EdmpVoiceParamBlock)) {
+        EdmpVoiceParamBlock block{};
+        std::memcpy(&block, in_pParamsBlock, sizeof(block));
+        bus_slot_ = (block.bus_slot < AudioEngineSharedState::kBusSlotCount) ? block.bus_slot : 0u;
+        channel_mode_ = SanitizeVoiceChannelMode(block.channel_mode);
+    } else if (in_pParamsBlock && in_uBlockSize >= sizeof(std::uint32_t)) {
         std::uint32_t raw_slot = 0u;
         std::memcpy(&raw_slot, in_pParamsBlock, sizeof(raw_slot));
         bus_slot_ = (raw_slot < AudioEngineSharedState::kBusSlotCount) ? raw_slot : 0u;
+        channel_mode_ = VoiceChannelMode::Stereo;
     } else {
         bus_slot_ = 0u;
+        channel_mode_ = VoiceChannelMode::Stereo;
     }
     return wwise::AK_Success;
 }
@@ -144,9 +153,46 @@ wwise::AKRESULT EdmpSourcePluginParam::SetParam(wwise::AkPluginParamID, const vo
 EdmpSourcePlugin::EdmpSourcePlugin(AudioEngineSharedState* state) noexcept
     : state_(state ? state : &g_shared_audio_state) {}
 
+EdmpSourcePlugin::~EdmpSourcePlugin() { ReleaseVoiceSlot(); }
+
+bool EdmpSourcePlugin::AcquireVoiceSlot() noexcept {
+    if (!state_) {
+        return false;
+    }
+    if (voice_slot_ < AudioEngineSharedState::kMaxVoiceSlots) {
+        return true;
+    }
+    std::uint64_t mask = state_->active_voice_slots.load(std::memory_order_acquire);
+    while (mask != ~0ULL) {
+        const std::uint32_t bit = static_cast<std::uint32_t>(std::countr_one(mask));
+        if (bit >= AudioEngineSharedState::kMaxVoiceSlots) {
+            return false;
+        }
+        const std::uint64_t desired = mask | (1ULL << bit);
+        if (state_->active_voice_slots.compare_exchange_weak(
+                mask, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            voice_slot_ = bit;
+            return true;
+        }
+    }
+    return false;
+}
+
+void EdmpSourcePlugin::ReleaseVoiceSlot() noexcept {
+    if (state_ && voice_slot_ < AudioEngineSharedState::kMaxVoiceSlots) {
+        const std::uint64_t clear_mask = ~(1ULL << voice_slot_);
+        state_->active_voice_slots.fetch_and(clear_mask, std::memory_order_acq_rel);
+        voice_slot_ = kInvalidVoiceSlot;
+    }
+}
+
 wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSourcePluginContext*,
                                        wwise::IAkPluginParam* in_pParams,
                                        wwise::AkAudioFormat& io_rFormat) {
+    if (!AcquireVoiceSlot()) {
+        return wwise::AK_Fail;
+    }
+
     if (io_rFormat.uSampleRate >= kMinValidSampleRate &&
         io_rFormat.uSampleRate <= kMaxValidSampleRate) {
         output_sample_rate_ = io_rFormat.uSampleRate;
@@ -157,13 +203,20 @@ wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSour
         const auto* edmp_params = static_cast<const EdmpSourcePluginParam*>(in_pParams);
         const std::uint32_t slot = edmp_params->BusSlot();
         bus_slot_ = (slot < AudioEngineSharedState::kBusSlotCount) ? slot : 0u;
+        channel_mode_ =
+            SanitizeVoiceChannelMode(static_cast<std::uint8_t>(edmp_params->ChannelMode()));
     } else {
         bus_slot_ = 0u;
+        channel_mode_ = VoiceChannelMode::Stereo;
     }
 
-    wwise::AkChannelConfig stereo{};
-    stereo.SetStandard(wwise::AK_SPEAKER_SETUP_STEREO);
-    io_rFormat.SetAll(output_sample_rate_, stereo, 32u, 4u, wwise::AK_FLOAT,
+    wwise::AkChannelConfig channel_cfg{};
+    if (channel_mode_ == VoiceChannelMode::Stereo) {
+        channel_cfg.SetStandard(wwise::AK_SPEAKER_SETUP_STEREO);
+    } else {
+        channel_cfg.SetStandard(wwise::AK_SPEAKER_SETUP_MONO);
+    }
+    io_rFormat.SetAll(output_sample_rate_, channel_cfg, 32u, 4u, wwise::AK_FLOAT,
                       wwise::AK_NONINTERLEAVED);
     state_->init_calls.fetch_add(1u, std::memory_order_relaxed);
     state_->output_sample_rate.store(output_sample_rate_, std::memory_order_relaxed);
@@ -172,6 +225,7 @@ wwise::AKRESULT EdmpSourcePlugin::Init(wwise::IAkPluginMemAlloc*, wwise::IAkSour
 }
 
 wwise::AKRESULT EdmpSourcePlugin::Term(wwise::IAkPluginMemAlloc* in_pAllocator) {
+    ReleaseVoiceSlot();
     if (state_) {
         state_->term_calls.fetch_add(1u, std::memory_order_relaxed);
     }

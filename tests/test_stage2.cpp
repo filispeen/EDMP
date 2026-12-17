@@ -648,6 +648,140 @@ int main() {
         EDMP_CHECK(cloned_cockpit->Term(&alloc) == edmp::wwise::AK_Success);
     }
 
+    // Stage 1 (Phase B): EdmpVoiceParamBlock (0B/4B/8B/invalid + Clone), 64-slot CAS allocation, Mono/Stereo io_rFormat.
+    {
+        class LocalAlloc final : public edmp::wwise::IAkPluginMemAlloc {
+        public:
+            void* Malloc(std::size_t sz, const char*, edmp::wwise::AkUInt32) override {
+                return std::malloc(sz);
+            }
+            void Free(void* ptr) override { std::free(ptr); }
+            void* Malign(std::size_t sz, std::size_t, const char*, edmp::wwise::AkUInt32) override {
+                return std::malloc(sz);
+            }
+            void* Realloc(void* ptr, std::size_t sz, const char*, edmp::wwise::AkUInt32) override {
+                return std::realloc(ptr, sz);
+            }
+            void* ReallocAligned(void* ptr, std::size_t sz, std::size_t, const char*,
+                                 edmp::wwise::AkUInt32) override {
+                return std::realloc(ptr, sz);
+            }
+        };
+        LocalAlloc alloc;
+
+        // 0-byte block -> defaults
+        edmp::EdmpSourcePluginParam p0;
+        EDMP_CHECK(p0.Init(&alloc, nullptr, 0u) == edmp::wwise::AK_Success);
+        EDMP_CHECK(p0.BusSlot() == 0u);
+        EDMP_CHECK(p0.ChannelMode() == edmp::VoiceChannelMode::Stereo);
+
+        // 4-byte legacy block -> bus_slot only, channel_mode = Stereo
+        std::uint32_t legacy_slot = 5u;
+        edmp::EdmpSourcePluginParam p4;
+        EDMP_CHECK(p4.Init(&alloc, &legacy_slot, sizeof(legacy_slot)) == edmp::wwise::AK_Success);
+        EDMP_CHECK(p4.BusSlot() == 5u);
+        EDMP_CHECK(p4.ChannelMode() == edmp::VoiceChannelMode::Stereo);
+
+        // 8-byte EdmpVoiceParamBlock -> bus_slot + channel_mode preserved across Clone()
+        edmp::EdmpVoiceParamBlock block8{};
+        block8.bus_slot = 3u;
+        block8.channel_mode = static_cast<std::uint8_t>(edmp::VoiceChannelMode::SurroundLFE);
+        edmp::EdmpSourcePluginParam p8;
+        EDMP_CHECK(p8.Init(&alloc, &block8, sizeof(block8)) == edmp::wwise::AK_Success);
+        EDMP_CHECK(p8.BusSlot() == 3u);
+        EDMP_CHECK(p8.ChannelMode() == edmp::VoiceChannelMode::SurroundLFE);
+        auto* p8_clone = static_cast<edmp::EdmpSourcePluginParam*>(p8.Clone(&alloc));
+        EDMP_CHECK(p8_clone != nullptr);
+        EDMP_CHECK(p8_clone->BusSlot() == 3u);
+        EDMP_CHECK(p8_clone->ChannelMode() == edmp::VoiceChannelMode::SurroundLFE);
+
+        // Invalid channel_mode -> normalized to Stereo; out-of-range bus_slot -> 0
+        edmp::EdmpVoiceParamBlock bad_block{};
+        bad_block.bus_slot = 99u;
+        bad_block.channel_mode = 250u;
+        edmp::EdmpSourcePluginParam p_bad;
+        EDMP_CHECK(p_bad.Init(&alloc, &bad_block, sizeof(bad_block)) == edmp::wwise::AK_Success);
+        EDMP_CHECK(p_bad.BusSlot() == 0u);
+        EDMP_CHECK(p_bad.ChannelMode() == edmp::VoiceChannelMode::Stereo);
+
+        // io_rFormat verification: Stereo vs MonoL vs SurroundLFE
+        edmp::AudioEngineSharedState state{};
+        {
+            edmp::EdmpSourcePlugin v_stereo(&state);
+            edmp::wwise::AkAudioFormat fmt_stereo{};
+            fmt_stereo.uSampleRate = 48000u;
+            EDMP_CHECK(v_stereo.Init(nullptr, nullptr, &p0, fmt_stereo) == edmp::wwise::AK_Success);
+            EDMP_CHECK(fmt_stereo.channelConfig.uNumChannels == 2u);
+            EDMP_CHECK(fmt_stereo.channelConfig.uChannelMask == edmp::wwise::AK_SPEAKER_SETUP_STEREO);
+            EDMP_CHECK(fmt_stereo.uBlockAlign == 4u);
+
+            edmp::EdmpVoiceParamBlock mono_l_blk{};
+            mono_l_blk.bus_slot = 3u;
+            mono_l_blk.channel_mode = static_cast<std::uint8_t>(edmp::VoiceChannelMode::MonoL);
+            edmp::EdmpSourcePluginParam p_mono_l;
+            EDMP_CHECK(p_mono_l.Init(&alloc, &mono_l_blk, sizeof(mono_l_blk)) ==
+                       edmp::wwise::AK_Success);
+
+            edmp::EdmpSourcePlugin v_mono(&state);
+            edmp::wwise::AkAudioFormat fmt_mono{};
+            fmt_mono.uSampleRate = 48000u;
+            EDMP_CHECK(v_mono.Init(nullptr, nullptr, &p_mono_l, fmt_mono) ==
+                       edmp::wwise::AK_Success);
+            EDMP_CHECK(fmt_mono.channelConfig.uNumChannels == 1u);
+            EDMP_CHECK(fmt_mono.channelConfig.uChannelMask == edmp::wwise::AK_SPEAKER_SETUP_MONO);
+            EDMP_CHECK(fmt_mono.uBlockAlign == 4u);
+
+            edmp::EdmpSourcePlugin v_lfe(&state);
+            edmp::wwise::AkAudioFormat fmt_lfe{};
+            fmt_lfe.uSampleRate = 48000u;
+            EDMP_CHECK(v_lfe.Init(nullptr, nullptr, p8_clone, fmt_lfe) == edmp::wwise::AK_Success);
+            EDMP_CHECK(fmt_lfe.channelConfig.uNumChannels == 1u);
+            EDMP_CHECK(fmt_lfe.channelConfig.uChannelMask == edmp::wwise::AK_SPEAKER_SETUP_MONO);
+            EDMP_CHECK(fmt_lfe.uBlockAlign == 4u);
+        }
+        EDMP_CHECK(state.active_voice_slots.load() == 0ULL);
+
+        // Dynamic 64-slot allocation: 64 voices succeed, 65th fails, freeing slot 17 allows reuse
+        std::vector<edmp::EdmpSourcePlugin*> voices;
+        voices.reserve(64u);
+        std::uint64_t seen_slots = 0ULL;
+        for (std::uint32_t i = 0u; i < 64u; ++i) {
+            auto* v = new edmp::EdmpSourcePlugin(&state);
+            edmp::wwise::AkAudioFormat fmt{};
+            fmt.uSampleRate = 48000u;
+            EDMP_CHECK(v->Init(nullptr, nullptr, nullptr, fmt) == edmp::wwise::AK_Success);
+            EDMP_CHECK(v->VoiceSlot() < 64u);
+            const std::uint64_t bit = 1ULL << v->VoiceSlot();
+            EDMP_CHECK((seen_slots & bit) == 0ULL);
+            seen_slots |= bit;
+            voices.push_back(v);
+        }
+        EDMP_CHECK(state.active_voice_slots.load() == ~0ULL);
+
+        edmp::EdmpSourcePlugin voice65(&state);
+        edmp::wwise::AkAudioFormat fmt65{};
+        fmt65.uSampleRate = 48000u;
+        EDMP_CHECK(voice65.Init(nullptr, nullptr, nullptr, fmt65) == edmp::wwise::AK_Fail);
+        EDMP_CHECK(voice65.VoiceSlot() == edmp::EdmpSourcePlugin::kInvalidVoiceSlot);
+
+        // Release slot 17 (and verify double-Term is safe)
+        const std::uint32_t freed_slot = voices[17]->VoiceSlot();
+        EDMP_CHECK(voices[17]->Term(nullptr) == edmp::wwise::AK_Success);
+        EDMP_CHECK(voices[17]->Term(nullptr) == edmp::wwise::AK_Success);
+        EDMP_CHECK(voices[17]->VoiceSlot() == edmp::EdmpSourcePlugin::kInvalidVoiceSlot);
+
+        // 65th voice now succeeds and claims the freed slot
+        EDMP_CHECK(voice65.Init(nullptr, nullptr, nullptr, fmt65) == edmp::wwise::AK_Success);
+        EDMP_CHECK(voice65.VoiceSlot() == freed_slot);
+        EDMP_CHECK(voice65.Term(nullptr) == edmp::wwise::AK_Success);
+
+        for (auto* v : voices) {
+            delete v;
+        }
+        EDMP_CHECK(state.active_voice_slots.load() == 0ULL);
+        EDMP_CHECK(p8_clone->Term(&alloc) == edmp::wwise::AK_Success);
+    }
+
     std::cout << "[PASS] Stage 2 tests (SPSC ring wrap/1M+ stress, 44.1->48k resampler, NaN/Inf/clipping, underrun phase, RT fade-out, telemetry, 440Hz tone)\n";
     return 0;
 }

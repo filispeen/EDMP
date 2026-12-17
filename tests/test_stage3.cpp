@@ -267,22 +267,32 @@ void TestSoundBankBuilder() {
     const auto dry_bytes = edmp::BuildRoutingSoundBank(no_aux);
     EDMP_CHECK(dry_bytes[obj1 + 5u + 37u] == 0x00u);
 
-    // Verify optional 4-byte param_bus_slot payload in CAkFxCustom
+    // Verify optional 8-byte EdmpVoiceParamBlock payload in CAkFxCustom
     edmp::BankBuildParams slotted = good;
     slotted.param_bus_slot = 3u;
     const auto slotted_bytes = edmp::BuildRoutingSoundBank(slotted);
     const auto slotted_summary = edmp::ValidateSoundBankStructure(slotted_bytes);
     EDMP_CHECK(slotted_summary.valid);
-    EDMP_CHECK(slotted_bytes.size() == bytes.size() + 4u);
+    EDMP_CHECK(slotted_bytes.size() == bytes.size() + 8u);
     auto read_slotted_u32 = [&](std::size_t off) -> std::uint32_t {
         return static_cast<std::uint32_t>(slotted_bytes[off]) |
                (static_cast<std::uint32_t>(slotted_bytes[off + 1u]) << 8u) |
                (static_cast<std::uint32_t>(slotted_bytes[off + 2u]) << 16u) |
                (static_cast<std::uint32_t>(slotted_bytes[off + 3u]) << 24u);
     };
-    EDMP_CHECK(read_slotted_u32(obj0 + 1u) == 23u);      // 19 + 4 bytes
-    EDMP_CHECK(read_slotted_u32(obj0 + 5u + 8u) == 4u);  // uSize = 4
+    EDMP_CHECK(read_slotted_u32(obj0 + 1u) == 27u);      // 19 + 8 bytes
+    EDMP_CHECK(read_slotted_u32(obj0 + 5u + 8u) == 8u);  // uSize = 8
     EDMP_CHECK(read_slotted_u32(obj0 + 5u + 12u) == 3u); // bus_slot = 3
+    EDMP_CHECK(slotted_bytes[obj0 + 5u + 16u] == 0u);    // channel_mode = Stereo
+
+    // Non-Stereo channel_mode with bus_slot == 0 also emits 8-byte EdmpVoiceParamBlock
+    edmp::BankBuildParams mono_params = good;
+    mono_params.channel_mode = edmp::VoiceChannelMode::SurroundLFE;
+    const auto mono_bytes = edmp::BuildRoutingSoundBank(mono_params);
+    EDMP_CHECK(edmp::ValidateSoundBankStructure(mono_bytes).valid);
+    EDMP_CHECK(mono_bytes.size() == bytes.size() + 8u);
+    EDMP_CHECK(mono_bytes[obj0 + 5u + 16u] ==
+               static_cast<std::uint8_t>(edmp::VoiceChannelMode::SurroundLFE));
 
     // Reject zero IDs in BuildRoutingSoundBank
     edmp::BankBuildParams zero_id = good;

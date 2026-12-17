@@ -69,6 +69,7 @@ struct RtBroadcastCache {
 // Shared atomic runtime state read/written by EdmpSourcePlugin::Execute() without locks.
 struct AudioEngineSharedState {
     static constexpr std::size_t kBusSlotCount = 8u;
+    static constexpr std::uint32_t kMaxVoiceSlots = 64u;
 
     std::atomic<float> volume{0.85f};
     std::atomic<bool> ipc_volume_controlled{false};
@@ -84,6 +85,8 @@ struct AudioEngineSharedState {
     };
     // Incremented by EdmpEngine when all playback stops to trigger a clean RT cache reset.
     std::atomic<std::uint32_t> rt_reset_epoch{0u};
+    // Lock-free 64-bit allocation bitmap for active EdmpSourcePlugin voice slots (0..63).
+    std::atomic<std::uint64_t> active_voice_slots{0ULL};
     // Monotonic wall/epoch clock (ms) refreshed by control/heartbeat thread so Execute()
     // never invokes Win32 time syscalls on the Wwise audio thread.
     std::atomic<std::uint64_t> current_time_ms{0u};
@@ -126,9 +129,11 @@ public:
                                    wwise::AkUInt32 in_uBlockSize) override;
 
     [[nodiscard]] std::uint32_t BusSlot() const noexcept { return bus_slot_; }
+    [[nodiscard]] VoiceChannelMode ChannelMode() const noexcept { return channel_mode_; }
 
 private:
     std::uint32_t bus_slot_ = 0u;
+    VoiceChannelMode channel_mode_ = VoiceChannelMode::Stereo;
 };
 
 // Real-time safe Wwise IAkSourcePlugin implementation.
@@ -137,8 +142,15 @@ private:
 class EdmpSourcePlugin final : public wwise::IAkSourcePlugin {
 public:
     static constexpr std::uint32_t kFadeOutSamples = 256u;
+    static constexpr std::uint32_t kInvalidVoiceSlot = AudioEngineSharedState::kMaxVoiceSlots;
 
     explicit EdmpSourcePlugin(AudioEngineSharedState* state = nullptr) noexcept;
+    ~EdmpSourcePlugin() override;
+
+    EdmpSourcePlugin(const EdmpSourcePlugin&) = delete;
+    EdmpSourcePlugin& operator=(const EdmpSourcePlugin&) = delete;
+    EdmpSourcePlugin(EdmpSourcePlugin&&) = delete;
+    EdmpSourcePlugin& operator=(EdmpSourcePlugin&&) = delete;
 
     wwise::AKRESULT Term(wwise::IAkPluginMemAlloc* in_pAllocator) override;
     wwise::AKRESULT Reset() override;
@@ -156,8 +168,12 @@ public:
     void Execute(wwise::AkAudioBuffer* io_pBuffer) override;
 
     [[nodiscard]] std::uint32_t BusSlot() const noexcept { return bus_slot_; }
+    [[nodiscard]] std::uint32_t VoiceSlot() const noexcept { return voice_slot_; }
+    [[nodiscard]] VoiceChannelMode ChannelMode() const noexcept { return channel_mode_; }
 
 private:
+    bool AcquireVoiceSlot() noexcept;
+    void ReleaseVoiceSlot() noexcept;
     void FillFadeOutOrSilence(RtBroadcastCache& cache, float* out_l, float* out_r,
                               std::uint32_t start_idx, std::uint32_t total_frames) noexcept;
     void ApplyDspEffects(RtBroadcastCache& cache, float* out_l, float* out_r,
@@ -167,6 +183,8 @@ private:
     AudioEngineSharedState* state_ = nullptr;
     std::uint32_t output_sample_rate_ = 48000u;
     std::uint32_t bus_slot_ = 0u;
+    std::uint32_t voice_slot_ = kInvalidVoiceSlot;
+    VoiceChannelMode channel_mode_ = VoiceChannelMode::Stereo;
     float current_bus_gain_ = 1.0f;
 };
 

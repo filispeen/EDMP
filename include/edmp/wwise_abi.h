@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace edmp::wwise {
 
@@ -409,3 +410,44 @@ inline constexpr AkGameObjectID kEdmpGameObjectPrefixMask = 0xFFFFFFFF00000000UL
 }
 
 }  // namespace edmp::wwise
+
+namespace edmp {
+
+enum class VoiceChannelMode : std::uint8_t {
+    Stereo = 0,
+    MonoL = 1,
+    MonoR = 2,
+    MonoSum = 3,
+    SurroundFL = 4,
+    SurroundFR = 5,
+    SurroundC = 6,
+    SurroundRL = 7,
+    SurroundRR = 8,
+    SurroundLFE = 9,
+};
+
+[[nodiscard]] constexpr bool IsValidVoiceChannelMode(std::uint8_t raw) noexcept {
+    return raw <= static_cast<std::uint8_t>(VoiceChannelMode::SurroundLFE);
+}
+
+[[nodiscard]] constexpr VoiceChannelMode SanitizeVoiceChannelMode(std::uint8_t raw) noexcept {
+    return IsValidVoiceChannelMode(raw) ? static_cast<VoiceChannelMode>(raw)
+                                        : VoiceChannelMode::Stereo;
+}
+
+// 8-byte serialized voice parameter payload carried in HIRC CAkFxCustom (type 0x11)
+// and parsed by EdmpSourcePluginParam::Init / SetParamsBlock.
+struct EdmpVoiceParamBlock {
+    std::uint32_t bus_slot = 0u;
+    std::uint8_t channel_mode = static_cast<std::uint8_t>(VoiceChannelMode::Stereo);
+    std::uint8_t reserved[3] = {0u, 0u, 0u};
+};
+static_assert(sizeof(EdmpVoiceParamBlock) == 8, "EdmpVoiceParamBlock must be 8 bytes");
+static_assert(offsetof(EdmpVoiceParamBlock, bus_slot) == 0,
+              "EdmpVoiceParamBlock::bus_slot offset");
+static_assert(offsetof(EdmpVoiceParamBlock, channel_mode) == 4,
+              "EdmpVoiceParamBlock::channel_mode offset");
+static_assert(std::is_trivially_copyable_v<EdmpVoiceParamBlock>,
+              "EdmpVoiceParamBlock must be trivially copyable");
+
+}  // namespace edmp
