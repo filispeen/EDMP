@@ -799,6 +799,108 @@ bool EdmpEngine::StartDirectWithArgOrder(SourcePluginArgOrder order) {
     return StartDirectPlaybackLocked(order);
 }
 
+EdmpEngine::LoadedBankResult EdmpEngine::LoadRoutingBankWithFailOpen(
+    const BankBuildParams& params) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return LoadRoutingBankWithFailOpenLocked(params);
+}
+
+bool EdmpEngine::UnloadRoutingBank(wwise::AkBankID bank_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (!initialized_ || bank_id == wwise::AK_INVALID_BANK_ID) {
+        return false;
+    }
+    const auto it = std::find(extra_loaded_banks_.begin(), extra_loaded_banks_.end(), bank_id);
+    if (it == extra_loaded_banks_.end()) {
+        return false;
+    }
+    extra_loaded_banks_.erase(it);
+    if (!api_.UnloadBankById) {
+        return false;
+    }
+    return api_.UnloadBankById(bank_id, nullptr) == wwise::AK_Success;
+}
+
+EdmpEngine::LoadedBankResult EdmpEngine::LoadRoutingBankWithFailOpenLocked(
+    const BankBuildParams& params) {
+    LoadedBankResult result{};
+    if (!initialized_) {
+        result.final_result = wwise::AK_NotInitialized;
+        if (params.spatial_3d) {
+            result.last_3d_result = wwise::AK_NotInitialized;
+        }
+        WwiseRecon::LogLine("EdmpEngine: LoadRoutingBankWithFailOpen called while uninitialized");
+        return result;
+    }
+    if (!api_.LoadBankMemoryCopy) {
+        result.final_result = wwise::AK_Fail;
+        if (params.spatial_3d) {
+            result.last_3d_result = wwise::AK_Fail;
+        }
+        WwiseRecon::LogLine("EdmpEngine: LoadRoutingBankWithFailOpen missing LoadBankMemoryCopy");
+        return result;
+    }
+
+    if (params.spatial_3d) {
+        const std::vector<std::uint8_t> bank_3d = BuildRoutingSoundBank(params);
+        if (!bank_3d.empty()) {
+            wwise::AkBankID out_id = wwise::AK_INVALID_BANK_ID;
+            const wwise::AKRESULT res_3d = api_.LoadBankMemoryCopy(
+                bank_3d.data(), static_cast<wwise::AkUInt32>(bank_3d.size()), out_id);
+            result.last_3d_result = res_3d;
+            if (res_3d == wwise::AK_Success) {
+                result.ok = true;
+                result.used_spatial_3d = true;
+                result.bank_id = (out_id != wwise::AK_INVALID_BANK_ID) ? out_id : params.bank_id;
+                result.final_result = wwise::AK_Success;
+                if (result.bank_id != wwise::AK_INVALID_BANK_ID) {
+                    extra_loaded_banks_.push_back(result.bank_id);
+                }
+                return result;
+            }
+            std::ostringstream oss;
+            oss << "EdmpEngine: 3D bank LoadBankMemoryCopy(bankId=0x" << std::hex << params.bank_id
+                << ") failed AKRESULT=" << std::dec << static_cast<int>(res_3d)
+                << " -> fail-open fallback to 2D bank";
+            WwiseRecon::LogLine(oss.str());
+        } else {
+            result.last_3d_result = wwise::AK_InvalidParameter;
+            WwiseRecon::LogLine(
+                "EdmpEngine: failed to build 3D routing SoundBank -> fail-open fallback to 2D bank");
+        }
+    }
+
+    BankBuildParams fallback = params;
+    fallback.spatial_3d = false;
+    fallback.enable_attenuation = false;
+    fallback.attenuation_id = 0u;
+    const std::vector<std::uint8_t> bank_2d = BuildRoutingSoundBank(fallback);
+    if (bank_2d.empty()) {
+        result.final_result = wwise::AK_InvalidParameter;
+        WwiseRecon::LogLine("EdmpEngine: failed to build 2D routing SoundBank");
+        return result;
+    }
+
+    wwise::AkBankID out_id = wwise::AK_INVALID_BANK_ID;
+    const wwise::AKRESULT res_2d = api_.LoadBankMemoryCopy(
+        bank_2d.data(), static_cast<wwise::AkUInt32>(bank_2d.size()), out_id);
+    result.final_result = res_2d;
+    if (res_2d == wwise::AK_Success) {
+        result.ok = true;
+        result.used_spatial_3d = false;
+        result.bank_id = (out_id != wwise::AK_INVALID_BANK_ID) ? out_id : fallback.bank_id;
+        if (result.bank_id != wwise::AK_INVALID_BANK_ID) {
+            extra_loaded_banks_.push_back(result.bank_id);
+        }
+    } else {
+        std::ostringstream oss;
+        oss << "EdmpEngine: 2D fallback LoadBankMemoryCopy(bankId=0x" << std::hex
+            << fallback.bank_id << ") failed AKRESULT=" << std::dec << static_cast<int>(res_2d);
+        WwiseRecon::LogLine(oss.str());
+    }
+    return result;
+}
+
 bool EdmpEngine::StartBusVoiceLocked(RoutingMode mode) {
     if (mode == RoutingMode::Direct) {
         return StartDirectPlaybackLocked();
@@ -1676,6 +1778,14 @@ void EdmpEngine::Shutdown() {
         return;
     }
     StopCurrentPlaybackLocked();
+    if (api_.UnloadBankById) {
+        for (auto it = extra_loaded_banks_.rbegin(); it != extra_loaded_banks_.rend(); ++it) {
+            if (*it != wwise::AK_INVALID_BANK_ID) {
+                api_.UnloadBankById(*it, nullptr);
+            }
+        }
+    }
+    extra_loaded_banks_.clear();
 
     if (api_.UnregisterGameObj) {
         for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {

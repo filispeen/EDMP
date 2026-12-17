@@ -4,6 +4,7 @@
 #include "config.h"
 #include "ipc_audio_receiver.h"
 #include "wwise_api.h"
+#include "wwise_bank_builder.h"
 #include "source_auditor.h"
 #include "wwise_recon.h"
 
@@ -12,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace edmp {
 
@@ -120,8 +122,23 @@ public:
     EdmpEngine(const EdmpEngine&) = delete;
     EdmpEngine& operator=(const EdmpEngine&) = delete;
 
+    struct LoadedBankResult {
+        bool ok = false;
+        bool used_spatial_3d = false;
+        wwise::AkBankID bank_id = wwise::AK_INVALID_BANK_ID;
+        wwise::AKRESULT last_3d_result = wwise::AK_Success;
+        wwise::AKRESULT final_result = wwise::AK_Fail;
+    };
+
     // Initializes shared memory receiver, registers IAkSourcePlugin, and starts routing.
     bool Initialize(const WwiseApi& api, const Config& cfg);
+
+    // Builds and loads a routing SoundBank via LoadBankMemoryCopy.
+    // Fail-open contract: when params.spatial_3d == true and building or loading the 3D bank
+    // returns != AK_Success, logs the AKRESULT and falls back to the 2D bank without crashing.
+    [[nodiscard]] LoadedBankResult LoadRoutingBankWithFailOpen(const BankBuildParams& params);
+    // Unloads a bank previously loaded via LoadRoutingBankWithFailOpen.
+    bool UnloadRoutingBank(wwise::AkBankID bank_id);
 
     // Switches exclusively to a single routing mode (backward-compatible helper).
     // Automatically fails open to Direct (PlaySourcePlugin) if BKHD/Bus ID is unverified or bank load fails.
@@ -244,6 +261,7 @@ private:
     void StopCurrentPlaybackLocked();
     bool StartDirectPlaybackLocked();
     bool StartDirectPlaybackLocked(SourcePluginArgOrder order);
+    LoadedBankResult LoadRoutingBankWithFailOpenLocked(const BankBuildParams& params);
     bool StartBusVoiceLocked(RoutingMode mode);
     bool RestartActiveVoicesLocked();
 
@@ -259,6 +277,7 @@ private:
     RoutingMode active_mode_ = RoutingMode::Direct;
     SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
     wwise::AkBankID loaded_banks_[kRoutingModeCount]{};
+    std::vector<wwise::AkBankID> extra_loaded_banks_;
     wwise::AkPlayingID playing_ids_[kRoutingModeCount]{};
     std::uint32_t bank_generation_ = 0u;
     std::uint32_t bus_aux_applied_count_[kRoutingModeCount]{};
