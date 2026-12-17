@@ -506,6 +506,15 @@ void EdmpSourcePlugin::PumpSharedTick(RtBroadcastCache& cache, std::uint32_t fra
     }
 
     if (inactive_reason != AudioRenderState::PlayingPcm) {
+        if (inactive_reason == AudioRenderState::RingInactive ||
+            inactive_reason == AudioRenderState::NoHeartbeat) {
+            const std::uint32_t gen = hdr->stream_generation.load(std::memory_order_acquire);
+            if (gen != cache.last_generation) {
+                cache.last_generation = gen;
+                cache.resampler.Reset();
+                ring.FlushConsumer();
+            }
+        }
         FillFadeOutOrSilence(cache, out_l, out_r, 0u, frames);
         state_->last_peak_abs.store(ComputePeakAbs(out_l, out_r, frames),
                                     std::memory_order_relaxed);

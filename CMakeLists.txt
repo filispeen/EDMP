@@ -25,6 +25,7 @@ add_library(edmp_core STATIC
     src/wwise_hirc_inspector.cpp
     src/source_auditor.cpp
     src/wwise_recon.cpp
+    src/audio_source.cpp
     src/ipc_audio_receiver.cpp
     src/audio_source_plugin.cpp
     src/wwise_bank_builder.cpp
@@ -172,4 +173,5 @@ if(EDMP_BUILD_TESTS)
     edmp_add_test(test_bank_builder_3d stage10_bank_builder_3d tests/test_bank_builder_3d.cpp)
     edmp_add_test(test_cockpit_spatial stage11_cockpit_spatial tests/test_cockpit_spatial.cpp)
     edmp_add_test(test_hijack_manager stage12_hijack_manager tests/test_hijack_manager.cpp)
+    edmp_add_test(test_provider_abi stage13_provider_abi tests/test_provider_abi.cpp)
 endif()

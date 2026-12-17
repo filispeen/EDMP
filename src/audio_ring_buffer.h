@@ -152,6 +152,7 @@ public:
     }
 
     [[nodiscard]] ipc::AudioRingHeader* Header() const noexcept { return header_; }
+    [[nodiscard]] float* Samples() const noexcept { return samples_; }
 
 private:
     ipc::AudioRingHeader* header_ = nullptr;
@@ -171,8 +172,12 @@ public:
         SpscAudioRingView::InitializeHeader(header_, sample_rate, capacity_frames);
     }
 
-    [[nodiscard]] SpscAudioRingView View() noexcept { return SpscAudioRingView(header_, samples_); }
-    [[nodiscard]] ipc::AudioRingHeader* Header() noexcept { return header_; }
+    OwnedSpscAudioRing(const OwnedSpscAudioRing&) = delete;
+    OwnedSpscAudioRing& operator=(const OwnedSpscAudioRing&) = delete;
+
+    [[nodiscard]] SpscAudioRingView View() const noexcept { return SpscAudioRingView(header_, samples_); }
+    [[nodiscard]] ipc::AudioRingHeader* Header() const noexcept { return header_; }
+    [[nodiscard]] float* Samples() const noexcept { return samples_; }
 
 private:
     std::vector<std::uint8_t> storage_;
