@@ -1,0 +1,6 @@
+[package]
+name = "edmp-provider-abi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Versioned C-ABI v1 types, SPSC audio ring writer, and FFI panic guard for EDMP providers"

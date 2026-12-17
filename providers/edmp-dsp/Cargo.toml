@@ -1,0 +1,6 @@
+[package]
+name = "edmp-dsp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared pre-ring DSP (ReplayGain normalization, parametric EQ, -0.3 dBFS brickwall limiter) for EDMP providers"

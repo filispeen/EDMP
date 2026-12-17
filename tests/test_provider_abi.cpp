@@ -632,12 +632,53 @@ void TestDetachTimeoutQuarantinePanicAndFastPathShutdown() {
 
 }  // namespace
 
+
+#ifdef EDMP_HAS_PROVIDER_YTM
+void TestEmbeddedYtmStaticlibSmoke() {
+    const EdmpProviderVTable* vt = edmp_provider_ytm_get_vtable();
+    EDMP_CHECK(vt != nullptr);
+    auto adapter = edmp::CAbiProviderAdapter::Create(vt);
+    EDMP_CHECK(adapter != nullptr);
+    EDMP_CHECK(adapter->ProviderId() == "ytm");
+    EDMP_CHECK((adapter->Capabilities() & EDMP_CAP_SUPPORTS_SEARCH) != 0u);
+    EDMP_CHECK((adapter->Capabilities() & EDMP_CAP_SUPPORTS_SPONSORBLOCK) != 0u);
+
+    edmp::ProviderInitConfig cfg{};
+    cfg.data_dir_utf8 = "/tmp/edmp_ytm_cpp_smoke";
+    cfg.locale_utf8 = "en-US";
+    EDMP_CHECK(adapter->Initialize(cfg));
+
+    std::vector<edmp::ProviderSettingDesc> settings;
+    std::uint64_t sgen = 0u;
+    EDMP_CHECK(adapter->CopySettingsSchema(settings, sgen));
+    EDMP_CHECK(settings.size() >= 4u);
+
+    edmp::InProcessAudioSource ring;
+    EDMP_CHECK(ring.Open(48000u, 256u));
+    const auto view = ring.View();
+    EdmpSpscRingDesc desc{};
+    desc.struct_size = static_cast<std::uint32_t>(sizeof(EdmpSpscRingDesc));
+    desc.abi_version = EDMP_PROVIDER_ABI_VERSION;
+    desc.header = view.Header();
+    desc.samples = view.Samples();
+    desc.capacity_frames = view.CapacityFrames();
+    desc.channels = 2u;
+    desc.initial_sample_rate = 48000u;
+    EDMP_CHECK(adapter->AttachAudioRing(desc) == EDMP_PROVIDER_OK);
+    EDMP_CHECK(adapter->DetachAudioRing() == EDMP_PROVIDER_OK);
+    adapter->Shutdown(false);
+}
+#endif
+
 int main() {
     TestInProcessAudioSourceAndInactiveGenReset();
     TestVTableValidationAndInvalidArgs();
     TestStrideIterationLogSanitizationAndCallbackGate();
     TestProviderSwitchAndExecutePlayback();
     TestDetachTimeoutQuarantinePanicAndFastPathShutdown();
+#ifdef EDMP_HAS_PROVIDER_YTM
+    TestEmbeddedYtmStaticlibSmoke();
+#endif
     std::cout << "[PASS] Stage 13 (Phase 5.1): C-ABI v1, CAbiProviderAdapter & ProviderRegistry\n";
     return 0;
 }

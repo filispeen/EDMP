@@ -19,3 +19,6 @@
 # Runtime logs & dumps
 *.log
 wwise_exports_current.txt
+
+providers/target/
+build-ytm/

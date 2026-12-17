@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "edmp-provider-abi",
+    "edmp-dsp",
+    "edmp-provider-ytm",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+# Mandatory (Invariant 4): panic = "unwind" so ffi_guard (catch_unwind) isolates panics at the FFI boundary.
+panic = "unwind"

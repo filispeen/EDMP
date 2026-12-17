@@ -18,6 +18,9 @@ option(EDMP_BUILD_TESTS "Build offline unit tests" ON)
 option(EDMP_FETCH_MINHOOK "Fetch MinHook via FetchContent on Windows" ON)
 option(EDMP_BUILD_VERSION_PROXY "Build standalone version.dll proxy fallback on Windows" ON)
 option(EDMP_ENABLE_LTCG "Enable MSVC Whole Program Optimization (/GL + /LTCG) for release DLLs" OFF)
+option(EDMP_ENABLE_PROVIDER_YTM "Build and link embedded YouTube Music (ytm-rs) Rust staticlib provider" OFF)
+option(EDMP_ENABLE_PROVIDER_SPOTIFY "Reserved: embedded Spotify Rust provider (Phase 6)" OFF)
+option(EDMP_ENABLE_PROVIDER_APPLE "Reserved: embedded Apple Music Rust provider (Phase 6)" OFF)
 
 add_library(edmp_core STATIC
     src/config.cpp
@@ -45,6 +48,43 @@ if(MSVC)
     target_compile_options(edmp_core PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
 else()
     target_compile_options(edmp_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(EDMP_ENABLE_PROVIDER_YTM)
+    find_program(EDMP_CARGO_EXECUTABLE cargo REQUIRED)
+    set(EDMP_RUST_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/providers/Cargo.toml")
+    set(EDMP_RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
+    if(MSVC)
+        set(EDMP_YTM_STATICLIB "${EDMP_RUST_TARGET_DIR}/release/edmp_provider_ytm.lib")
+    else()
+        set(EDMP_YTM_STATICLIB "${EDMP_RUST_TARGET_DIR}/release/libedmp_provider_ytm.a")
+    endif()
+
+    add_custom_command(
+        OUTPUT "${EDMP_YTM_STATICLIB}"
+        COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${EDMP_RUST_TARGET_DIR}"
+            "${EDMP_CARGO_EXECUTABLE}" build --release --manifest-path "${EDMP_RUST_MANIFEST}" -p edmp-provider-ytm
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Building embedded Rust provider edmp-provider-ytm (staticlib)"
+        VERBATIM
+    )
+    add_custom_target(edmp_provider_ytm_build DEPENDS "${EDMP_YTM_STATICLIB}")
+
+    add_library(edmp_provider_ytm_lib STATIC IMPORTED GLOBAL)
+    set_target_properties(edmp_provider_ytm_lib PROPERTIES
+        IMPORTED_LOCATION "${EDMP_YTM_STATICLIB}"
+    )
+    add_dependencies(edmp_provider_ytm_lib edmp_provider_ytm_build)
+
+    target_compile_definitions(edmp_core PUBLIC EDMP_HAS_PROVIDER_YTM=1)
+    target_link_libraries(edmp_core PUBLIC edmp_provider_ytm_lib)
+    if(WIN32)
+        target_link_libraries(edmp_core PUBLIC
+            ws2_32 bcrypt userenv ntdll crypt32 advapi32 secur32 ole32 shell32
+        )
+    else()
+        target_link_libraries(edmp_core PUBLIC pthread dl m)
+    endif()
 endif()
 
 if(WIN32)

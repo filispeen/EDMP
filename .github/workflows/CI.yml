@@ -82,6 +82,25 @@ jobs:
           path: build/stage/
           retention-days: 1
 
+  rust-providers:
+    name: Rust Providers (cargo test + C++ YTM staticlib)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test Rust provider workspace
+        run: cargo test --manifest-path providers/Cargo.toml
+
+      - name: Build and Test C++ with EDMP_ENABLE_PROVIDER_YTM=ON
+        run: |
+          cmake -B build-ytm -G Ninja -DEDMP_ENABLE_PROVIDER_YTM=ON -DEDMP_BUILD_TESTS=ON
+          cmake --build build-ytm --parallel
+          ctest --test-dir build-ytm --output-on-failure
+
   release:
     name: Publish Release
     needs: CI

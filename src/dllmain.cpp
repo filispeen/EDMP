@@ -4,6 +4,8 @@
 #include "imgui_overlay.h"
 #include "ipc_control_server.h"
 #include "ipc_legacy_provider.h"
+#include "c_abi_provider_adapter.h"
+#include "edmp/provider_abi.h"
 #include "provider_registry.h"
 #include "wwise_api.h"
 #include "wwise_recon.h"
@@ -272,6 +274,11 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         g_provider_registry.SetActiveChangedCallback([](std::string_view provider_id) {
             g_engine.SetActiveProvider(provider_id);
         });
+#ifdef EDMP_HAS_PROVIDER_YTM
+        if (auto ytm = CAbiProviderAdapter::Create(edmp_provider_ytm_get_vtable())) {
+            g_provider_registry.RegisterProvider(std::move(ytm));
+        }
+#endif
         if (cfg.ipc_enabled && g_provider_registry.ProviderCount() == 0u) {
             auto legacy = std::make_unique<IpcLegacyProvider>(
                 g_control_server, [](float remote_vol) {
