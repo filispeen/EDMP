@@ -433,6 +433,38 @@ fn emit_artwork(
     unsafe { f(cb.user_data, &payload) };
 }
 
+#[inline]
+fn frames_to_ms(frames: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0 {
+        return 0;
+    }
+    ((frames as u128).saturating_mul(1000) / (sample_rate as u128)) as u64
+}
+
+#[inline]
+fn ms_to_frames(ms: u64, sample_rate: u32) -> u64 {
+    ((ms as u128).saturating_mul(sample_rate as u128) / 1000) as u64
+}
+
+fn next_track_index_on_eof(
+    current_index: Option<usize>,
+    queue_len: usize,
+    repeat_mode: u8,
+) -> Option<usize> {
+    if queue_len == 0 {
+        return None;
+    }
+    if repeat_mode == EDMP_REPEAT_ONE {
+        return current_index.filter(|&idx| idx < queue_len);
+    }
+    match current_index {
+        Some(cur) if cur + 1 < queue_len => Some(cur + 1),
+        Some(_) if repeat_mode == EDMP_REPEAT_ALL => Some(0),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_decode_loop(
     audio_bytes: Vec<u8>,
     mime_hint: String,
@@ -445,11 +477,15 @@ fn spawn_decode_loop(
     decode_stop: Arc<AtomicBool>,
     decode_paused: Arc<AtomicBool>,
     decode_seek_ms: Arc<AtomicU64>,
+    decode_position_ms: Arc<AtomicU64>,
+    decode_finished: Arc<AtomicBool>,
     ring_detach_requested: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     decode_stop.store(false, Ordering::Release);
     decode_seek_ms.store(u64::MAX, Ordering::Release);
+    decode_position_ms.store(0, Ordering::Release);
+    decode_finished.store(false, Ordering::Release);
     decoder_running.store(true, Ordering::Release);
 
     std::thread::Builder::new()
@@ -462,6 +498,28 @@ fn spawn_decode_loop(
                 }
             }
             let _guard = Guard(decoder_running);
+
+            let is_adts = audio_bytes.len() >= 7
+                && audio_bytes[0] == 0xFF
+                && (audio_bytes[1] & 0xF6) == 0xF0;
+            if is_adts || mime_hint.contains("aac") {
+                decode_adts_aac_loop(
+                    &audio_bytes,
+                    loudness_db,
+                    &skip_segments,
+                    &ring,
+                    &callbacks,
+                    &settings,
+                    &decode_stop,
+                    &decode_paused,
+                    &decode_seek_ms,
+                    &decode_position_ms,
+                    &decode_finished,
+                    &ring_detach_requested,
+                    &shutdown_requested,
+                );
+                return;
+            }
 
             let mut hint = Hint::new();
             if mime_hint.contains("webm") {
@@ -503,6 +561,7 @@ fn spawn_decode_loop(
             };
             let track_id = track.id;
             let sample_rate = track.codec_params.sample_rate.unwrap_or(48_000);
+            let time_base = track.codec_params.time_base;
             let mut decoder = match symphonia::default::get_codecs()
                 .make(&track.codec_params, &DecoderOptions::default())
             {
@@ -530,6 +589,7 @@ fn spawn_decode_loop(
             let mut sample_buf: Option<SampleBuffer<f32>> = None;
             let mut stereo_buf: Vec<f32> = Vec::with_capacity(4096);
             let mut frames_decoded: u64 = 0;
+            let mut reached_eof = false;
 
             loop {
                 if decode_stop.load(Ordering::Acquire)
@@ -553,16 +613,36 @@ fn spawn_decode_loop(
                 if seek_req != u64::MAX {
                     let target_sec = seek_req / 1000;
                     let target_frac = (seek_req % 1000) as f64 / 1000.0;
-                    let _ = format.seek(
+                    let actual_ms = match format.seek(
                         symphonia::core::formats::SeekMode::Coarse,
                         symphonia::core::formats::SeekTo::Time {
                             time: symphonia::core::units::Time::new(target_sec, target_frac),
                             track_id: Some(track_id),
                         },
-                    );
+                    ) {
+                        Ok(seeked_to) => {
+                            if let Some(tb) = time_base {
+                                let t = tb.calc_time(seeked_to.actual_ts);
+                                t.seconds
+                                    .saturating_mul(1000)
+                                    .saturating_add((t.frac * 1000.0) as u64)
+                            } else {
+                                seek_req
+                            }
+                        }
+                        Err(e) => {
+                            host_log(
+                                &callbacks,
+                                EDMP_LOG_WARN,
+                                &format!("Seek to {seek_req}ms failed: {e}"),
+                            );
+                            frames_to_ms(frames_decoded, sample_rate)
+                        }
+                    };
                     decoder.reset();
                     dsp.reset();
-                    frames_decoded = (seek_req * sample_rate as u64) / 1000;
+                    frames_decoded = ms_to_frames(actual_ms, sample_rate);
+                    decode_position_ms.store(actual_ms, Ordering::Release);
                     if let Ok(guard) = ring.lock() {
                         if let Some(ref handle) = *guard {
                             handle.writer.signal_track_change(sample_rate);
@@ -580,7 +660,10 @@ fn spawn_decode_loop(
 
                 let packet = match format.next_packet() {
                     Ok(p) => p,
-                    Err(_) => break,
+                    Err(_) => {
+                        reached_eof = true;
+                        break;
+                    }
                 };
                 if packet.track_id() != track_id {
                     continue;
@@ -635,6 +718,7 @@ fn spawn_decode_loop(
                     if decode_stop.load(Ordering::Acquire)
                         || ring_detach_requested.load(Ordering::Acquire)
                         || shutdown_requested.load(Ordering::Acquire)
+                        || decode_seek_ms.load(Ordering::Acquire) != u64::MAX
                     {
                         break;
                     }
@@ -653,8 +737,20 @@ fn spawn_decode_loop(
                     } else {
                         offset_frames += written;
                         frames_decoded += written as u64;
+                        decode_position_ms.store(
+                            frames_to_ms(frames_decoded, sample_rate),
+                            Ordering::Release,
+                        );
                     }
                 }
+            }
+
+            if reached_eof
+                && !decode_stop.load(Ordering::Acquire)
+                && !ring_detach_requested.load(Ordering::Acquire)
+                && !shutdown_requested.load(Ordering::Acquire)
+            {
+                decode_finished.store(true, Ordering::Release);
             }
 
             if let Ok(guard) = ring.lock() {
@@ -664,6 +760,283 @@ fn spawn_decode_loop(
             }
         })
         .expect("spawn edmp-ytm-decode thread")
+}
+
+
+const ADTS_SAMPLE_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+const ADTS_SAMPLES_PER_FRAME: u64 = 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+struct AdtsFrame {
+    payload_start: usize,
+    payload_end: usize,
+    sample_rate: u32,
+    channels: u16,
+    next_offset: usize,
+}
+
+fn parse_adts_frame(data: &[u8], off: usize) -> Option<AdtsFrame> {
+    let h = data.get(off..off + 7)?;
+    if h[0] != 0xFF || (h[1] & 0xF6) != 0xF0 {
+        return None;
+    }
+    let header_len = if (h[1] & 1) == 1 { 7 } else { 9 };
+    let sample_rate = *ADTS_SAMPLE_RATES.get(((h[2] >> 2) & 0xF) as usize)?;
+    let channels = (((h[2] & 1) << 2) | (h[3] >> 6)) as u16;
+    let frame_len =
+        (((h[3] & 3) as usize) << 11) | ((h[4] as usize) << 3) | ((h[5] as usize) >> 5);
+    if frame_len < header_len || off + frame_len > data.len() || (h[6] & 3) != 0 {
+        return None;
+    }
+    Some(AdtsFrame {
+        payload_start: off + header_len,
+        payload_end: off + frame_len,
+        sample_rate,
+        channels,
+        next_offset: off + frame_len,
+    })
+}
+
+fn collect_adts_frame_offsets(data: &[u8]) -> Vec<usize> {
+    let mut offsets = Vec::new();
+    let mut off = 0usize;
+    while off + 7 <= data.len() {
+        if let Some(frame) = parse_adts_frame(data, off) {
+            offsets.push(off);
+            off = frame.next_offset;
+        } else if let Some(rel) = (off + 1..data.len().saturating_sub(1))
+            .find(|&i| data[i] == 0xFF && (data[i + 1] & 0xF6) == 0xF0)
+        {
+            off = rel;
+        } else {
+            break;
+        }
+    }
+    offsets
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_adts_aac_loop(
+    audio_bytes: &[u8],
+    loudness_db: Option<f32>,
+    skip_segments: &[SkipSegment],
+    ring: &Arc<Mutex<Option<ActiveRingHandle>>>,
+    callbacks: &Arc<EdmpHostCallbacks>,
+    settings: &Arc<Mutex<YtmSettings>>,
+    decode_stop: &Arc<AtomicBool>,
+    decode_paused: &Arc<AtomicBool>,
+    decode_seek_ms: &Arc<AtomicU64>,
+    decode_position_ms: &Arc<AtomicU64>,
+    decode_finished: &Arc<AtomicBool>,
+    ring_detach_requested: &Arc<AtomicBool>,
+    shutdown_requested: &Arc<AtomicBool>,
+) {
+    use symphonia::core::audio::Channels;
+    use symphonia::core::codecs::{CodecParameters, Decoder, CODEC_TYPE_AAC};
+    use symphonia::core::formats::Packet;
+    use symphonia::default::codecs::AacDecoder;
+
+    let frame_offsets = collect_adts_frame_offsets(audio_bytes);
+    let Some(first) = frame_offsets
+        .first()
+        .and_then(|&off| parse_adts_frame(audio_bytes, off))
+    else {
+        host_log(callbacks, EDMP_LOG_ERROR, "No valid ADTS AAC frames in HLS stream");
+        return;
+    };
+
+    let sample_rate = first.sample_rate;
+    let channel_mask = if first.channels == 1 {
+        Channels::FRONT_LEFT
+    } else {
+        Channels::FRONT_LEFT | Channels::FRONT_RIGHT
+    };
+    let mut params = CodecParameters::new();
+    params
+        .for_codec(CODEC_TYPE_AAC)
+        .with_sample_rate(sample_rate)
+        .with_channels(channel_mask);
+
+    let mut decoder = match AacDecoder::try_new(&params, &DecoderOptions::default()) {
+        Ok(d) => d,
+        Err(e) => {
+            host_log(
+                callbacks,
+                EDMP_LOG_ERROR,
+                &format!("ADTS AAC decoder init failed: {e}"),
+            );
+            return;
+        }
+    };
+
+    let mut dsp = DspChain::new(sample_rate);
+    if let Ok(st) = settings.lock() {
+        dsp.normalize_enabled = st.loudness_norm;
+        dsp.eq.set_preset(st.eq_preset);
+    }
+    dsp.set_track_loudness(loudness_db);
+
+    if let Ok(guard) = ring.lock() {
+        if let Some(ref handle) = *guard {
+            handle.writer.signal_track_change(sample_rate);
+            handle.writer.set_active(true);
+        }
+    }
+
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut stereo_buf: Vec<f32> = Vec::with_capacity(4096);
+    let mut frame_idx: usize = 0;
+    let mut frames_decoded: u64 = 0;
+
+    while frame_idx < frame_offsets.len() {
+        if decode_stop.load(Ordering::Acquire)
+            || ring_detach_requested.load(Ordering::Acquire)
+            || shutdown_requested.load(Ordering::Acquire)
+        {
+            break;
+        }
+
+        if decode_paused.load(Ordering::Acquire) {
+            if let Ok(guard) = ring.lock() {
+                if let Some(ref handle) = *guard {
+                    handle.writer.touch_heartbeat(host_now_epoch_ms(callbacks));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+
+        let seek_req = decode_seek_ms.swap(u64::MAX, Ordering::AcqRel);
+        if seek_req != u64::MAX {
+            let target_samples = ms_to_frames(seek_req, sample_rate);
+            let target_frame = (target_samples / ADTS_SAMPLES_PER_FRAME) as usize;
+            frame_idx = target_frame.min(frame_offsets.len());
+            frames_decoded = (frame_idx as u64).saturating_mul(ADTS_SAMPLES_PER_FRAME);
+            decode_position_ms.store(
+                frames_to_ms(frames_decoded, sample_rate),
+                Ordering::Release,
+            );
+            decoder.reset();
+            dsp.reset();
+            if let Ok(guard) = ring.lock() {
+                if let Some(ref handle) = *guard {
+                    handle.writer.signal_track_change(sample_rate);
+                }
+            }
+            if frame_idx >= frame_offsets.len() {
+                break;
+            }
+        }
+
+        let pos_sec =
+            (frame_idx as f64 * ADTS_SAMPLES_PER_FRAME as f64) / (sample_rate.max(1) as f64);
+        if let Some(end_sec) = sponsorblock::find_skip_target(skip_segments, pos_sec) {
+            let target_ms = (end_sec * 1000.0) as u64;
+            decode_seek_ms.store(target_ms, Ordering::Release);
+            continue;
+        }
+
+        let off = frame_offsets[frame_idx];
+        frame_idx += 1;
+        let Some(adts) = parse_adts_frame(audio_bytes, off) else {
+            continue;
+        };
+        let packet = Packet::new_from_slice(
+            0,
+            0,
+            ADTS_SAMPLES_PER_FRAME,
+            &audio_bytes[adts.payload_start..adts.payload_end],
+        );
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+
+        let spec = *decoded.spec();
+        let ch_count = spec.channels.count().max(1);
+        if sample_buf.is_none()
+            || sample_buf
+                .as_ref()
+                .is_some_and(|b| b.capacity() < decoded.capacity())
+        {
+            sample_buf = Some(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        }
+        let sbuf = sample_buf.as_mut().unwrap();
+        sbuf.copy_interleaved_ref(decoded);
+        let src = sbuf.samples();
+
+        stereo_buf.clear();
+        if ch_count == 1 {
+            for &s in src {
+                stereo_buf.push(s);
+                stereo_buf.push(s);
+            }
+        } else {
+            for frame in src.chunks_exact(ch_count) {
+                stereo_buf.push(frame[0]);
+                stereo_buf.push(frame[1]);
+            }
+        }
+
+        if let Ok(st) = settings.try_lock() {
+            if dsp.normalize_enabled != st.loudness_norm {
+                dsp.normalize_enabled = st.loudness_norm;
+                dsp.set_track_loudness(loudness_db);
+            }
+            dsp.eq.set_preset(st.eq_preset);
+        }
+
+        dsp.process_interleaved_in_place(&mut stereo_buf);
+
+        let total_frames = stereo_buf.len() / 2;
+        let mut offset_frames = 0usize;
+        while offset_frames < total_frames {
+            if decode_stop.load(Ordering::Acquire)
+                || ring_detach_requested.load(Ordering::Acquire)
+                || shutdown_requested.load(Ordering::Acquire)
+                || decode_seek_ms.load(Ordering::Acquire) != u64::MAX
+            {
+                break;
+            }
+            let written = {
+                let guard = ring.lock().ok();
+                match guard.as_deref().and_then(|o| o.as_ref()) {
+                    Some(handle) => handle.writer.push_interleaved(
+                        &stereo_buf[offset_frames * 2..],
+                        host_now_epoch_ms(callbacks),
+                    ),
+                    None => break,
+                }
+            };
+            if written == 0 {
+                std::thread::sleep(Duration::from_millis(4));
+            } else {
+                offset_frames += written;
+                frames_decoded += written as u64;
+                decode_position_ms.store(
+                    frames_to_ms(frames_decoded, sample_rate),
+                    Ordering::Release,
+                );
+            }
+        }
+    }
+
+    if frame_idx >= frame_offsets.len()
+        && !decode_stop.load(Ordering::Acquire)
+        && !ring_detach_requested.load(Ordering::Acquire)
+        && !shutdown_requested.load(Ordering::Acquire)
+    {
+        decode_finished.store(true, Ordering::Release);
+    }
+
+    if let Ok(guard) = ring.lock() {
+        if let Some(ref handle) = *guard {
+            handle.writer.set_active(false);
+        }
+    }
 }
 
 async fn run_command_actor(
@@ -678,6 +1051,8 @@ async fn run_command_actor(
     decode_stop: Arc<AtomicBool>,
     decode_paused: Arc<AtomicBool>,
     decode_seek_ms: Arc<AtomicU64>,
+    decode_position_ms: Arc<AtomicU64>,
+    decode_finished: Arc<AtomicBool>,
     ring_detach_requested: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     worker_done: Arc<AtomicBool>,
@@ -729,8 +1104,80 @@ async fn run_command_actor(
     let ring_slot: Arc<Mutex<Option<ActiveRingHandle>>> = Arc::new(Mutex::new(None));
     let mut pb = PlaybackRuntime::default();
     let mut current_decode_join: Option<std::thread::JoinHandle<()>> = None;
+    let mut progress_tick = tokio::time::interval(Duration::from_millis(250));
+    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    while let Some(cmd) = rx.recv().await {
+    loop {
+        if shutdown_requested.load(Ordering::Acquire) {
+            break;
+        }
+        let cmd = tokio::select! {
+            maybe_cmd = rx.recv() => {
+                match maybe_cmd {
+                    Some(c) => c,
+                    None => break,
+                }
+            }
+            _ = progress_tick.tick() => {
+                if shutdown_requested.load(Ordering::Acquire) {
+                    break;
+                }
+                if pb.is_playing {
+                    let raw_pos = decode_position_ms.load(Ordering::Acquire);
+                    let clamped_pos = if pb.duration_ms > 0 {
+                        raw_pos.min(pb.duration_ms)
+                    } else {
+                        raw_pos
+                    };
+                    if clamped_pos != pb.position_ms {
+                        pb.position_ms = clamped_pos;
+                        emit_playback_state(&callbacks, &mut pb);
+                    }
+                    if decode_finished.swap(false, Ordering::AcqRel) {
+                        if let Some(j) = current_decode_join.take() {
+                            let _ = j.join();
+                        }
+                        if let Some(next_idx) = next_track_index_on_eof(
+                            pb.current_index,
+                            pb.queue.len(),
+                            pb.repeat_mode,
+                        ) {
+                            pb.current_index = Some(next_idx);
+                            let next_id = pb.queue[next_idx].item_id.clone();
+                            start_track(
+                                &next_id,
+                                &client,
+                                &http,
+                                &download_http,
+                                &auth,
+                                &disk_cache,
+                                &callbacks,
+                                &settings,
+                                &ring_slot,
+                                &mut pb,
+                                &mut current_decode_join,
+                                &decoder_running,
+                                &decode_stop,
+                                &decode_paused,
+                                &decode_seek_ms,
+                                &decode_position_ms,
+                                &decode_finished,
+                                &ring_detach_requested,
+                                &shutdown_requested,
+                            )
+                            .await;
+                        } else {
+                            pb.is_playing = false;
+                            if pb.duration_ms > 0 {
+                                pb.position_ms = pb.duration_ms;
+                            }
+                            emit_playback_state(&callbacks, &mut pb);
+                        }
+                    }
+                }
+                continue;
+            }
+        };
         if shutdown_requested.load(Ordering::Acquire) {
             break;
         }
@@ -755,6 +1202,34 @@ async fn run_command_actor(
                 ring_active_ptr.store(std::ptr::null_mut(), Ordering::Release);
             }
             CommandMsg::Play => {
+                if !decoder_running.load(Ordering::Acquire) {
+                    if let Some(idx) = pb.current_index.filter(|&i| i < pb.queue.len()) {
+                        let id = pb.queue[idx].item_id.clone();
+                        start_track(
+                            &id,
+                            &client,
+                            &http,
+                            &download_http,
+                            &auth,
+                            &disk_cache,
+                            &callbacks,
+                            &settings,
+                            &ring_slot,
+                            &mut pb,
+                            &mut current_decode_join,
+                            &decoder_running,
+                            &decode_stop,
+                            &decode_paused,
+                            &decode_seek_ms,
+                            &decode_position_ms,
+                            &decode_finished,
+                            &ring_detach_requested,
+                            &shutdown_requested,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
                 decode_paused.store(false, Ordering::Release);
                 pb.is_playing = true;
                 emit_playback_state(&callbacks, &mut pb);
@@ -766,6 +1241,34 @@ async fn run_command_actor(
             }
             CommandMsg::PlayPause => {
                 let next_play = !pb.is_playing;
+                if next_play && !decoder_running.load(Ordering::Acquire) {
+                    if let Some(idx) = pb.current_index.filter(|&i| i < pb.queue.len()) {
+                        let id = pb.queue[idx].item_id.clone();
+                        start_track(
+                            &id,
+                            &client,
+                            &http,
+                            &download_http,
+                            &auth,
+                            &disk_cache,
+                            &callbacks,
+                            &settings,
+                            &ring_slot,
+                            &mut pb,
+                            &mut current_decode_join,
+                            &decoder_running,
+                            &decode_stop,
+                            &decode_paused,
+                            &decode_seek_ms,
+                            &decode_position_ms,
+                            &decode_finished,
+                            &ring_detach_requested,
+                            &shutdown_requested,
+                        )
+                        .await;
+                        continue;
+                    }
+                }
                 decode_paused.store(!next_play, Ordering::Release);
                 pb.is_playing = next_play;
                 emit_playback_state(&callbacks, &mut pb);
@@ -775,13 +1278,21 @@ async fn run_command_actor(
                 if let Some(j) = current_decode_join.take() {
                     let _ = j.join();
                 }
+                decode_position_ms.store(0, Ordering::Release);
+                decode_finished.store(false, Ordering::Release);
                 pb.is_playing = false;
                 pb.position_ms = 0;
                 emit_playback_state(&callbacks, &mut pb);
             }
             CommandMsg::SeekMs(ms) => {
-                decode_seek_ms.store(ms, Ordering::Release);
-                pb.position_ms = ms;
+                let clamped = if pb.duration_ms > 0 {
+                    ms.min(pb.duration_ms)
+                } else {
+                    ms
+                };
+                decode_position_ms.store(clamped, Ordering::Release);
+                decode_seek_ms.store(clamped, Ordering::Release);
+                pb.position_ms = clamped;
                 emit_playback_state(&callbacks, &mut pb);
             }
             CommandMsg::SetRepeat(mode) => {
@@ -882,6 +1393,8 @@ async fn run_command_actor(
                             &decode_stop,
                             &decode_paused,
                             &decode_seek_ms,
+                            &decode_position_ms,
+                            &decode_finished,
                             &ring_detach_requested,
                             &shutdown_requested,
                         )
@@ -910,6 +1423,8 @@ async fn run_command_actor(
                             &decode_stop,
                             &decode_paused,
                             &decode_seek_ms,
+                            &decode_position_ms,
+                            &decode_finished,
                             &ring_detach_requested,
                             &shutdown_requested,
                         )
@@ -938,6 +1453,8 @@ async fn run_command_actor(
                         &decode_stop,
                         &decode_paused,
                         &decode_seek_ms,
+                        &decode_position_ms,
+                        &decode_finished,
                         &ring_detach_requested,
                         &shutdown_requested,
                     )
@@ -1021,6 +1538,8 @@ async fn run_command_actor(
                     &decode_stop,
                     &decode_paused,
                     &decode_seek_ms,
+                    &decode_position_ms,
+                    &decode_finished,
                     &ring_detach_requested,
                     &shutdown_requested,
                 )
@@ -1173,6 +1692,8 @@ async fn start_track(
     decode_stop: &Arc<AtomicBool>,
     decode_paused: &Arc<AtomicBool>,
     decode_seek_ms: &Arc<AtomicU64>,
+    decode_position_ms: &Arc<AtomicU64>,
+    decode_finished: &Arc<AtomicBool>,
     ring_detach_requested: &Arc<AtomicBool>,
     shutdown_requested: &Arc<AtomicBool>,
 ) {
@@ -1180,12 +1701,80 @@ async fn start_track(
     if let Some(j) = current_decode_join.take() {
         let _ = j.join();
     }
+    decode_position_ms.store(0, Ordering::Release);
+    decode_finished.store(false, Ordering::Release);
 
-    let resolved = match client.resolve_stream(video_id, auth).await {
-        Ok(r) => r,
-        Err(e) => {
-            host_log(callbacks, EDMP_LOG_ERROR, &format!("Resolve track failed: {e}"));
-            return;
+    let (resolved, audio_bytes) = if let Some(cached) = disk_cache.get(video_id) {
+        match client.resolve_stream(video_id, auth).await {
+            Ok(r) => {
+                host_log(
+                    callbacks,
+                    EDMP_LOG_INFO,
+                    &format!(
+                        "Loaded cached track {video_id} via {} (itag={}, mime={}, bytes={})",
+                        r.client_name,
+                        r.itag,
+                        r.mime_type,
+                        cached.len()
+                    ),
+                );
+                (r, cached)
+            }
+            Err(e) => {
+                host_log(
+                    callbacks,
+                    EDMP_LOG_ERROR,
+                    &format!("Resolve cached track metadata failed: {e}"),
+                );
+                pb.is_playing = false;
+                pb.position_ms = 0;
+                emit_playback_state(callbacks, pb);
+                return;
+            }
+        }
+    } else {
+        match client
+            .resolve_and_download_stream(video_id, auth, download_http)
+            .await
+        {
+            Ok((downloaded, warnings)) => {
+                if !warnings.is_empty() {
+                    host_log(
+                        callbacks,
+                        EDMP_LOG_WARN,
+                        &format!(
+                            "Fallback attempts before success for {video_id}: {}",
+                            warnings.join(" | ")
+                        ),
+                    );
+                }
+                let r = downloaded.resolution;
+                let v = downloaded.audio_bytes;
+                host_log(
+                    callbacks,
+                    EDMP_LOG_INFO,
+                    &format!(
+                        "Resolved track {video_id} via {} (itag={}, mime={}, bytes={})",
+                        r.client_name,
+                        r.itag,
+                        r.mime_type,
+                        v.len()
+                    ),
+                );
+                disk_cache.put(video_id, &v);
+                (r, v)
+            }
+            Err(e) => {
+                host_log(
+                    callbacks,
+                    EDMP_LOG_ERROR,
+                    &format!("Resolve/download track failed: {e}"),
+                );
+                pb.is_playing = false;
+                pb.position_ms = 0;
+                emit_playback_state(callbacks, pb);
+                return;
+            }
         }
     };
 
@@ -1212,81 +1801,6 @@ async fn start_track(
         }
         emit_queue(callbacks, pb);
     }
-
-    // Fetch audio bytes from cache or network using the matching client User-Agent.
-    let audio_bytes = if let Some(cached) = disk_cache.get(video_id) {
-        host_log(
-            callbacks,
-            EDMP_LOG_INFO,
-            &format!(
-                "Loaded cached track {video_id} (itag={}, mime={}, bytes={})",
-                resolved.itag,
-                resolved.mime_type,
-                cached.len()
-            ),
-        );
-        cached
-    } else {
-        let dl_req = download_http
-            .get(&resolved.stream_url)
-            .header(reqwest::header::USER_AGENT, &resolved.stream_user_agent)
-            .header(reqwest::header::ACCEPT, "*/*");
-        match dl_req.send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(b) => {
-                    let v = b.to_vec();
-                    host_log(
-                        callbacks,
-                        EDMP_LOG_INFO,
-                        &format!(
-                            "Resolved track {video_id} via {} (itag={}, mime={}, bytes={})",
-                            resolved.client_name,
-                            resolved.itag,
-                            resolved.mime_type,
-                            v.len()
-                        ),
-                    );
-                    disk_cache.put(video_id, &v);
-                    v
-                }
-                Err(e) => {
-                    host_log(
-                        callbacks,
-                        EDMP_LOG_ERROR,
-                        &format!(
-                            "Download stream body failed: {}",
-                            redaction::redact_log_message(&e.to_string())
-                        ),
-                    );
-                    return;
-                }
-            },
-            Ok(resp) => {
-                host_log(
-                    callbacks,
-                    EDMP_LOG_ERROR,
-                    &format!(
-                        "Download stream HTTP {} (client={}, itag={})",
-                        resp.status(),
-                        resolved.client_name,
-                        resolved.itag
-                    ),
-                );
-                return;
-            }
-            Err(e) => {
-                host_log(
-                    callbacks,
-                    EDMP_LOG_ERROR,
-                    &format!(
-                        "Download stream failed: {}",
-                        redaction::redact_log_message(&e.to_string())
-                    ),
-                );
-                return;
-            }
-        }
-    };
 
     let sb_enabled = settings.lock().map(|s| s.sponsorblock).unwrap_or(true);
     let skip_segments = if sb_enabled {
@@ -1315,6 +1829,8 @@ async fn start_track(
         Arc::clone(decode_stop),
         Arc::clone(decode_paused),
         Arc::clone(decode_seek_ms),
+        Arc::clone(decode_position_ms),
+        Arc::clone(decode_finished),
         Arc::clone(ring_detach_requested),
         Arc::clone(shutdown_requested),
     ));
@@ -1430,6 +1946,8 @@ unsafe extern "C" fn ytm_create(
         let decode_stop = Arc::new(AtomicBool::new(false));
         let decode_paused = Arc::new(AtomicBool::new(false));
         let decode_seek_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let decode_position_ms = Arc::new(AtomicU64::new(0));
+        let decode_finished = Arc::new(AtomicBool::new(false));
 
         rt.spawn(run_command_actor(
             cmd_rx,
@@ -1443,6 +1961,8 @@ unsafe extern "C" fn ytm_create(
             Arc::clone(&decode_stop),
             Arc::clone(&decode_paused),
             Arc::clone(&decode_seek_ms),
+            Arc::clone(&decode_position_ms),
+            Arc::clone(&decode_finished),
             Arc::clone(&ring_detach_requested),
             Arc::clone(&shutdown_requested),
             Arc::clone(&worker_done),
@@ -1857,6 +2377,41 @@ mod tests {
         assert_eq!(unsafe { (vt.detach_ring.unwrap())(handle) }, EDMP_PROVIDER_OK);
         assert_eq!(unsafe { (vt.destroy.unwrap())(handle, 0) }, EDMP_PROVIDER_OK);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_adts_aac_frame_headers_and_offsets() {
+        // Minimal 7-byte ADTS header (MPEG-4, AAC-LC, 44100 Hz idx=4, 2 ch, total len=9 bytes -> 2 byte payload).
+        let frame1: [u8; 9] = [0xFF, 0xF1, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0xAA, 0xBB];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&frame1);
+        buf.extend_from_slice(&frame1);
+        let parsed = parse_adts_frame(&buf, 0).expect("valid ADTS header");
+        assert_eq!(parsed.sample_rate, 44_100);
+        assert_eq!(parsed.channels, 2);
+        assert_eq!(parsed.payload_start, 7);
+        assert_eq!(parsed.payload_end, 9);
+        assert_eq!(parsed.next_offset, 9);
+        assert_eq!(collect_adts_frame_offsets(&buf), vec![0, 9]);
+    }
+
+    #[test]
+    fn frame_ms_conversions_roundtrip_without_overflow() {
+        assert_eq!(frames_to_ms(0, 44_100), 0);
+        assert_eq!(frames_to_ms(44_100, 44_100), 1000);
+        assert_eq!(frames_to_ms(48_000 * 3600, 48_000), 3_600_000);
+        assert_eq!(frames_to_ms(1234, 0), 0);
+        assert_eq!(ms_to_frames(95_000, 44_100), 4_189_500);
+        assert_eq!(frames_to_ms(ms_to_frames(95_000, 44_100), 44_100), 95_000);
+    }
+
+    #[test]
+    fn eof_next_track_respects_repeat_modes() {
+        assert_eq!(next_track_index_on_eof(Some(0), 3, EDMP_REPEAT_OFF), Some(1));
+        assert_eq!(next_track_index_on_eof(Some(2), 3, EDMP_REPEAT_OFF), None);
+        assert_eq!(next_track_index_on_eof(Some(2), 3, EDMP_REPEAT_ALL), Some(0));
+        assert_eq!(next_track_index_on_eof(Some(1), 3, EDMP_REPEAT_ONE), Some(1));
+        assert_eq!(next_track_index_on_eof(Some(0), 0, EDMP_REPEAT_ALL), None);
     }
 
     #[test]
