@@ -6,6 +6,8 @@
 #endif
 
 #include <cstdio>
+#include <string>
+#include <vector>
 
 namespace edmp {
 
@@ -23,6 +25,8 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     if (!ValidateUiApi(ui)) {
         return;
     }
+
+    engine.NotifyOverlayVisible(WwiseRecon::NowMonotonicMs());
 
     thread_local TrackMetadata meta{};
     control.CopyLatestMetadata(meta);
@@ -333,6 +337,264 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     if (aux_changed) {
         const std::uint32_t selected_bus = kCapturedAuxBuses[(aux_idx >= 0 && aux_idx < 4) ? aux_idx : 0];
         engine.SetExperimentalAuxSend(aux_enabled, selected_bus, aux_gain);
+    }
+
+    ui->separator();
+    thread_local bool auditor_ui_enabled = false;
+    thread_local int auditor_filter_idx = 0;
+    thread_local wwise::AkGameObjectID auditor_selected_go = wwise::AK_INVALID_GAME_OBJECT;
+    thread_local std::size_t auditor_last_dump_count = 0u;
+    thread_local bool auditor_dump_done = false;
+    thread_local bool auditor_bkhd_armed = false;
+
+    if (ui->checkbox("Enable Live Source Auditor##edmp_auditor_en", &auditor_ui_enabled)) {
+        if (!auditor_ui_enabled && WwiseRecon::Auditor().HasActiveOverrides()) {
+            engine.AuditorResetAll();
+        }
+    }
+    if (!auditor_ui_enabled) {
+        if (WwiseRecon::Auditor().HasActiveOverrides()) {
+            ui->sameLine();
+            if (ui->button("Reset All##edmp_aud_reset_quick")) {
+                engine.AuditorResetAll();
+            }
+        }
+        return;
+    }
+
+    static const char* kFilterLabels[3] = {
+        "Nearby <25m",
+        "Recent Events",
+        "All",
+    };
+    if (auditor_filter_idx < 0 || auditor_filter_idx > 2) {
+        auditor_filter_idx = 0;
+    }
+    (void)ui->combo("Source Filter##edmp_aud_filter", &auditor_filter_idx, kFilterLabels, 3);
+
+    const auto filter_mode = static_cast<AuditorFilterMode>(auditor_filter_idx);
+    const AuditorUiSnapshot aud = engine.GetAuditorSnapshot(filter_mode, 32u);
+
+    if (aud.solo_active || aud.muted_count > 0u || aud.bring_active || aud.ping_active) {
+        std::snprintf(line, sizeof(line),
+                      "Auditor: reg=%zu shown=%zu | ACTIVE:%s%s%s%s | Watchdog: %.0fs",
+                      aud.total_registered, aud.items.size(),
+                      aud.solo_active ? " SOLO" : "",
+                      aud.muted_count > 0u ? " MUTE" : "",
+                      aud.bring_active ? " BRING" : "",
+                      aud.ping_active ? " PING" : "",
+                      static_cast<double>(aud.watchdog_remaining_sec));
+        ui->text(line);
+    } else {
+        std::snprintf(line, sizeof(line),
+                      "Auditor: reg=%zu shown=%zu | Listener=0x%llx (%s)",
+                      aud.total_registered, aud.items.size(),
+                      static_cast<unsigned long long>(aud.listener_id),
+                      aud.listener_valid ? "valid" : "waiting");
+        ui->textDisabled(line);
+    }
+
+    int sel_idx = 0;
+    const bool has_items = !aud.items.empty();
+    if (has_items) {
+        bool found_prev = false;
+        for (std::size_t i = 0u; i < aud.items.size(); ++i) {
+            if (aud.items[i].game_obj == auditor_selected_go) {
+                sel_idx = static_cast<int>(i);
+                found_prev = true;
+                break;
+            }
+        }
+        if (!found_prev) {
+            auditor_selected_go = aud.items[0].game_obj;
+            sel_idx = 0;
+        }
+
+        std::vector<std::string> item_labels;
+        item_labels.reserve(aud.items.size());
+        std::vector<const char*> item_ptrs;
+        item_ptrs.reserve(aud.items.size());
+        for (const auto& it : aud.items) {
+            char buf[160]{};
+            char prefix[12]{};
+            {
+                char flags[4]{};
+                int fpos = 0;
+                if (it.is_solo) flags[fpos++] = 'S';
+                if (it.is_muted) flags[fpos++] = 'M';
+                if (it.is_brought) flags[fpos++] = 'B';
+                flags[fpos] = '\0';
+                if (fpos > 0) {
+                    std::snprintf(prefix, sizeof(prefix), "[%s] ", flags);
+                }
+            }
+
+            char dist_buf[24]{};
+            if (it.has_position && it.dist_to_listener >= 0.0f) {
+                std::snprintf(dist_buf, sizeof(dist_buf), "%.1fm",
+                              static_cast<double>(it.dist_to_listener));
+            } else {
+                std::snprintf(dist_buf, sizeof(dist_buf), "n/a");
+            }
+
+            if (!it.name.empty()) {
+                std::snprintf(buf, sizeof(buf), "%s[%s] 0x%llx | %.40s",
+                              prefix,
+                              dist_buf, static_cast<unsigned long long>(it.game_obj),
+                              it.name.c_str());
+            } else if (it.last_event_id != 0u) {
+                std::snprintf(buf, sizeof(buf), "%s[%s] 0x%llx | Ev 0x%08x",
+                              prefix,
+                              dist_buf, static_cast<unsigned long long>(it.game_obj),
+                              it.last_event_id);
+            } else {
+                std::snprintf(buf, sizeof(buf), "%s[%s] 0x%llx",
+                              prefix,
+                              dist_buf, static_cast<unsigned long long>(it.game_obj));
+            }
+            item_labels.emplace_back(buf);
+        }
+        for (const auto& lbl : item_labels) {
+            item_ptrs.push_back(lbl.c_str());
+        }
+
+        if (ui->combo("Emitter##edmp_aud_list", &sel_idx, item_ptrs.data(),
+                      static_cast<int>(item_ptrs.size()))) {
+            if (sel_idx >= 0 && static_cast<std::size_t>(sel_idx) < aud.items.size()) {
+                auditor_selected_go = aud.items[static_cast<std::size_t>(sel_idx)].game_obj;
+            }
+        }
+
+        if (ui->button("Prev##edmp_aud_prev")) {
+            sel_idx = (sel_idx > 0) ? (sel_idx - 1) : static_cast<int>(aud.items.size() - 1u);
+            auditor_selected_go = aud.items[static_cast<std::size_t>(sel_idx)].game_obj;
+        }
+        ui->sameLine();
+        if (ui->button("Next##edmp_aud_next")) {
+            sel_idx = (sel_idx + 1) % static_cast<int>(aud.items.size());
+            auditor_selected_go = aud.items[static_cast<std::size_t>(sel_idx)].game_obj;
+        }
+
+        const auto& cur = aud.items[static_cast<std::size_t>(sel_idx)];
+        if (cur.has_position) {
+            std::snprintf(line, sizeof(line),
+                          "Pos: (%.2f, %.2f, %.2f) | Dist: %.2fm | MultiPos: %s(%u)",
+                          static_cast<double>(cur.position.X),
+                          static_cast<double>(cur.position.Y),
+                          static_cast<double>(cur.position.Z),
+                          static_cast<double>(cur.dist_to_listener),
+                          cur.is_multi_pos ? "Yes" : "No",
+                          static_cast<unsigned>(cur.multi_pos_count));
+        } else {
+            std::snprintf(line, sizeof(line), "Pos: none | Dist: n/a | MultiPos: No(0)");
+        }
+        ui->text(line);
+
+        if (cur.ship_frame_yaw_delta_deg >= 0.0f) {
+            std::snprintf(line, sizeof(line),
+                          "Obs/Occ: %.2f/%.2f | Listeners: %u | ShipFrame dYaw: %.1f deg",
+                          static_cast<double>(cur.obstruction),
+                          static_cast<double>(cur.occlusion), cur.listener_count,
+                          static_cast<double>(cur.ship_frame_yaw_delta_deg));
+        } else {
+            std::snprintf(line, sizeof(line),
+                          "Obs/Occ: %.2f/%.2f | Listeners: %u | ShipFrame dYaw: n/a",
+                          static_cast<double>(cur.obstruction),
+                          static_cast<double>(cur.occlusion), cur.listener_count);
+        }
+        ui->text(line);
+
+        {
+            int pos = std::snprintf(line, sizeof(line), "Ev: ");
+            if (cur.recent_event_count == 0u) {
+                pos += std::snprintf(line + pos, sizeof(line) - static_cast<std::size_t>(pos), "none");
+            } else {
+                for (std::uint32_t e = 0u;
+                     e < cur.recent_event_count && pos > 0 &&
+                     static_cast<std::size_t>(pos) < sizeof(line);
+                     ++e) {
+                    const int n = std::snprintf(
+                        line + pos, sizeof(line) - static_cast<std::size_t>(pos), "%s0x%08x",
+                        (e > 0u) ? "," : "", cur.recent_events[e]);
+                    if (n < 0) break;
+                    pos += n;
+                }
+            }
+            if (pos > 0 && static_cast<std::size_t>(pos) < sizeof(line)) {
+                const int n = std::snprintf(line + pos, sizeof(line) - static_cast<std::size_t>(pos),
+                                            " | Aux: ");
+                if (n > 0) pos += n;
+            }
+            if (cur.aux_send_count == 0u && pos > 0 &&
+                static_cast<std::size_t>(pos) < sizeof(line)) {
+                std::snprintf(line + pos, sizeof(line) - static_cast<std::size_t>(pos), "none");
+            } else {
+                for (std::uint32_t a = 0u;
+                     a < cur.aux_send_count && pos > 0 &&
+                     static_cast<std::size_t>(pos) < sizeof(line);
+                     ++a) {
+                    const int n = std::snprintf(
+                        line + pos, sizeof(line) - static_cast<std::size_t>(pos), "%s0x%08x@%.2f",
+                        (a > 0u) ? "," : "", cur.aux_sends[a].aux_bus_id,
+                        static_cast<double>(cur.aux_sends[a].gain));
+                    if (n < 0) break;
+                    pos += n;
+                }
+            }
+            ui->textDisabled(line);
+        }
+
+        if (ui->button(cur.is_solo ? "UnSolo##edmp_aud_solo" : "Solo##edmp_aud_solo")) {
+            engine.AuditorToggleSolo(cur.game_obj);
+        }
+        ui->sameLine();
+        if (ui->button(cur.is_muted ? "UnMute##edmp_aud_mute" : "Mute##edmp_aud_mute")) {
+            engine.AuditorToggleMute(cur.game_obj);
+        }
+        ui->sameLine();
+        if (ui->button(cur.is_brought ? "Restore Pos##edmp_aud_bring"
+                                      : "Bring Here##edmp_aud_bring")) {
+            engine.AuditorBringToListener(cur.game_obj);
+        }
+        ui->sameLine();
+        const bool can_ping = (cur.last_event_id != 0u);
+        if (!can_ping && has_disabled_scope) {
+            ui->beginDisabled(true);
+        }
+        if (ui->button("Ping 5s##edmp_aud_ping") && can_ping) {
+            engine.AuditorPing(cur.game_obj, cur.last_event_id);
+        }
+        if (!can_ping && has_disabled_scope) {
+            ui->endDisabled();
+        }
+    } else {
+        ui->textDisabled("No game emitters match current filter");
+    }
+
+    if (ui->button("Dump Snapshot##edmp_aud_snap")) {
+        auditor_last_dump_count = engine.AuditorDumpSnapshot("ui_manual");
+        auditor_dump_done = true;
+    }
+    ui->sameLine();
+    if (ui->button("Dump BKHD v135##edmp_aud_bkhd")) {
+        engine.AuditorArmBkhd135Dump();
+        auditor_bkhd_armed = true;
+    }
+    ui->sameLine();
+    if (ui->button("Reset All##edmp_aud_reset")) {
+        engine.AuditorResetAll();
+    }
+
+    if (auditor_dump_done || auditor_bkhd_armed) {
+        char snap_buf[64]{};
+        if (auditor_dump_done) {
+            std::snprintf(snap_buf, sizeof(snap_buf), "Snapshot logged (%zu emitters)",
+                          auditor_last_dump_count);
+        }
+        std::snprintf(line, sizeof(line), "%s%s%s", snap_buf,
+                      (auditor_dump_done && auditor_bkhd_armed) ? " | " : "",
+                      auditor_bkhd_armed ? "BKHD v135 dump armed (next LoadBankMemoryView)" : "");
+        ui->textDisabled(line);
     }
 }
 

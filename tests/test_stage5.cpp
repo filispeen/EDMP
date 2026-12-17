@@ -40,6 +40,9 @@ struct MockUiLog {
     std::vector<std::string> disabled_lines;
     bool toggle_tone_on_render = false;
     bool click_restart_on_render = false;
+    const char* toggle_checkbox_substr = nullptr;
+    const char* click_button_substr = nullptr;
+    std::vector<std::string> combo_items;
     int button_count = 0;
     int checkbox_count = 0;
     int slider_count = 0;
@@ -73,6 +76,10 @@ bool MockButton(const char* label) {
             std::strstr(label, "Restart Voice") != nullptr) {
             return true;
         }
+        if (g_mock_ui->click_button_substr && label &&
+            std::strstr(label, g_mock_ui->click_button_substr) != nullptr) {
+            return true;
+        }
     }
     return false;
 }
@@ -82,6 +89,11 @@ bool MockCheckbox(const char* label, bool* value) {
         ++g_mock_ui->checkbox_count;
         if (g_mock_ui->toggle_tone_on_render && label && value &&
             std::strstr(label, "440 Hz Debug Tone") != nullptr) {
+            *value = !(*value);
+            return true;
+        }
+        if (g_mock_ui->toggle_checkbox_substr && label && value &&
+            std::strstr(label, g_mock_ui->toggle_checkbox_substr) != nullptr) {
             *value = !(*value);
             return true;
         }
@@ -98,7 +110,15 @@ bool MockSliderFloat(const char* label, float*, float, float, const char*) {
     }
     return false;
 }
-bool MockCombo(const char*, int*, const char* const*, int) { return false; }
+bool MockCombo(const char* label, int*, const char* const* items, int count) {
+    if (g_mock_ui && label && std::strstr(label, "Emitter##edmp_aud_list") != nullptr &&
+        items && count > 0) {
+        for (int i = 0; i < count; ++i) {
+            if (items[i]) g_mock_ui->combo_items.emplace_back(items[i]);
+        }
+    }
+    return false;
+}
 void MockBeginDisabled(bool disabled) {
     if (g_mock_ui && disabled) {
         ++g_mock_ui->begin_disabled_calls;
@@ -496,9 +516,80 @@ void TestVersionProxyForwardingAndPeExports() {
 
 }  // namespace
 
+
+void TestLiveSourceAuditorUiRendering() {
+    edmp::EdmpEngine engine;
+    edmp::IpcControlServer control;
+
+    auto& aud = edmp::WwiseRecon::Auditor();
+    aud.OnUnregisterAllGameObj();
+    edmp::AuditorWwiseOps ops{};
+    ops.set_output_bus_volume = [](edmp::wwise::AkGameObjectID, edmp::wwise::AkGameObjectID,
+                                   edmp::wwise::AkReal32) { return edmp::wwise::AK_Success; };
+    aud.SetOps(ops);
+
+    edmp::wwise::AkTransform ltf{};
+    ltf.position = {0.0f, 0.0f, 0.0f};
+    ltf.orientationFront = {0.0f, 0.0f, 1.0f};
+    ltf.orientationTop = {0.0f, 1.0f, 0.0f};
+    const edmp::wwise::AkGameObjectID lid = 0x1ULL;
+    aud.Registry().OnSetDefaultListeners(&lid, 1u);
+    aud.Registry().OnListenerTransform(lid, ltf, 1000u);
+
+    const edmp::wwise::AkGameObjectID bar_go = 0x7ff0000104c0ULL;
+    edmp::wwise::AkTransform btf{};
+    btf.position = {2.5f, 0.0f, 0.0f};
+    aud.Registry().OnRegisterGameObj(bar_go, "BarJukebox", 1000u);
+    aud.Registry().OnSetPosition(bar_go, btf, 1000u);
+    aud.Registry().OnPostEvent(bar_go, 0x11223344u, 1000u);
+
+    EdpeUiApi ui_v2{
+        EDPE_UI_API_VERSION_V2, &MockText, &MockTextDisabled, &MockSep, &MockSameLine,
+        &MockButton, &MockCheckbox, &MockSliderFloat, &MockCombo,
+        &MockBeginDisabled, &MockEndDisabled,
+    };
+
+    // Frame 1: enable Live Source Auditor checkbox and click Solo
+    MockUiLog log1{};
+    log1.toggle_checkbox_substr = "Enable Live Source Auditor";
+    log1.click_button_substr = "Solo##edmp_aud_solo";
+    g_mock_ui = &log1;
+    edmp::RenderEdmpUi(&ui_v2, engine, control);
+
+    EDMP_CHECK(log1.combo_items.size() == 1u);
+    EDMP_CHECK(log1.combo_items[0].find("BarJukebox") != std::string::npos);
+    EDMP_CHECK(aud.HasActiveOverrides());
+
+    bool saw_pos_line = false;
+    bool saw_ev_line = false;
+    for (const auto& l : log1.lines) {
+        if (l.find("Pos: (2.50, 0.00, 0.00)") != std::string::npos) saw_pos_line = true;
+        if (l.find("0x11223344") != std::string::npos) saw_ev_line = true;
+    }
+    EDMP_CHECK(saw_pos_line);
+    EDMP_CHECK(saw_ev_line);
+
+    // Frame 2: click Reset All and turn off the checkbox
+    MockUiLog log2{};
+    log2.click_button_substr = "Reset All##edmp_aud_reset";
+    g_mock_ui = &log2;
+    edmp::RenderEdmpUi(&ui_v2, engine, control);
+    EDMP_CHECK(!aud.HasActiveOverrides());
+
+    MockUiLog log3{};
+    log3.toggle_checkbox_substr = "Enable Live Source Auditor";
+    g_mock_ui = &log3;
+    edmp::RenderEdmpUi(&ui_v2, engine, control);
+
+    aud.OnUnregisterAllGameObj();
+    aud.SetOps(edmp::AuditorWwiseOps{});
+    g_mock_ui = nullptr;
+}
+
 int main() {
     TestPluginInfoAndAbiValidation();
     TestDiagnosticUiRendering();
+    TestLiveSourceAuditorUiRendering();
     TestEngineNonFiniteGuardsAndRingDrain();
     TestConfigParsingValidationAndAtomicSave();
     TestUiApiPartialNullAndVersionGuards();
