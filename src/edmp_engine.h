@@ -1,5 +1,6 @@
 #pragma once
 
+#include "audio_source.h"
 #include "audio_source_plugin.h"
 #include "cockpit_spatial.h"
 #include "config.h"
@@ -217,6 +218,8 @@ public:
     void SetMuted(bool muted);
     void SetDebugTestTone(bool enabled);
     void UpdateClockTick(std::uint64_t now_ms) noexcept;
+    void SwapAudioRing(IAudioSource* new_source) noexcept;
+    void SetActiveProvider(std::string_view provider_id);
 
     // Live Source Auditor controls & overlay visibility heartbeat (for F5 close / 60s watchdog).
     void NotifyOverlayVisible(std::uint64_t monotonic_ms) noexcept;

@@ -2602,6 +2602,33 @@ void EdmpEngine::UpdateClockTick(std::uint64_t now_ms) noexcept {
     }
 }
 
+void EdmpEngine::SwapAudioRing(IAudioSource* new_source) noexcept {
+    auto& shared = GetGlobalAudioState();
+    shared.ring_header.store(nullptr, std::memory_order_release);
+    shared.ring_samples.store(nullptr, std::memory_order_release);
+    const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    while (shared.active_ring_readers.load(std::memory_order_acquire) > 0u &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::yield();
+    }
+    if (new_source && new_source->IsOpen()) {
+        const auto view = new_source->View();
+        shared.ring_samples.store(view.Samples(), std::memory_order_release);
+        shared.ring_header.store(view.Header(), std::memory_order_release);
+    }
+}
+
+void EdmpEngine::SetActiveProvider(std::string_view provider_id) {
+    if (provider_id.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (cfg_.active_provider != provider_id) {
+        cfg_.active_provider.assign(provider_id.data(), provider_id.size());
+        MarkConfigDirtyLocked();
+    }
+}
+
 void EdmpEngine::NotifyOverlayVisible(std::uint64_t monotonic_ms) noexcept {
     last_overlay_visible_ms_.store(monotonic_ms, std::memory_order_release);
 }

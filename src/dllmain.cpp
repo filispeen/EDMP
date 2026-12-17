@@ -3,6 +3,8 @@
 #include "edpe_plugin_abi.h"
 #include "imgui_overlay.h"
 #include "ipc_control_server.h"
+#include "ipc_legacy_provider.h"
+#include "provider_registry.h"
 #include "wwise_api.h"
 #include "wwise_recon.h"
 
@@ -24,6 +26,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#include <ShlObj.h>
 #ifdef EDMP_STANDALONE_PROXY
 #include "version_proxy.h"
 #define EDMP_EXPORT
@@ -46,6 +49,7 @@ std::thread g_worker_thread;
 WwiseApi g_wwise_api{};
 EdmpEngine g_engine{};
 IpcControlServer g_control_server{};
+ProviderRegistry g_provider_registry{};
 using HostLogFn = void (*)(const char*, const char*);
 std::atomic<HostLogFn> g_host_log_fn{nullptr};
 #ifdef _WIN32
@@ -81,6 +85,19 @@ std::filesystem::path GetModuleDirectory() {
 
 std::filesystem::path GetConfigPath() {
     return GetModuleDirectory() / "edmp.ini";
+}
+
+std::filesystem::path GetProvidersBaseDir() {
+#ifdef _WIN32
+    PWSTR roaming = nullptr;
+    if (SUCCEEDED(::SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming)) &&
+        roaming != nullptr) {
+        std::filesystem::path base(roaming);
+        ::CoTaskMemFree(roaming);
+        return base / L"EDMP" / L"providers";
+    }
+#endif
+    return GetModuleDirectory() / "providers";
 }
 
 std::filesystem::path GetEliteStatusJsonPath() {
@@ -248,19 +265,28 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
         LogMessage(oss.str());
     }
 
-    if (engine_ok && cfg.ipc_enabled) {
-        const bool ipc_ok = g_control_server.Start([](const TrackMetadata& meta) {
-            if (meta.volume.has_value()) {
-                g_engine.SyncRemoteVolume(*meta.volume, EpochMs());
-            }
+    if (engine_ok) {
+        g_provider_registry.SetSwapRingCallback([](IAudioSource* src) {
+            g_engine.SwapAudioRing(src);
         });
-        LogMessage(std::string("IpcControlServer::Start=") + (ipc_ok ? "true" : "false") +
-                   " pipe=\\\\.\\pipe\\EDMP_Control_v1");
-        if (ipc_ok) {
-            g_control_server.EnqueueCommand(
-                {ControlCommandType::StatusUpdate, 0, 0.0f,
-                 RoutingModeToString(g_engine.ActiveRoutingMode())});
+        g_provider_registry.SetActiveChangedCallback([](std::string_view provider_id) {
+            g_engine.SetActiveProvider(provider_id);
+        });
+        if (cfg.ipc_enabled && g_provider_registry.ProviderCount() == 0u) {
+            auto legacy = std::make_unique<IpcLegacyProvider>(
+                g_control_server, [](float remote_vol) {
+                    g_engine.SyncRemoteVolume(remote_vol, EpochMs());
+                });
+            g_provider_registry.RegisterProvider(std::move(legacy));
         }
+        ProviderInitConfig pcfg{};
+        pcfg.data_dir_utf8 = GetProvidersBaseDir().string();
+#ifdef _WIN32
+        if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+            pcfg.is_wine_or_proton = (::GetProcAddress(ntdll, "wine_get_version") != nullptr);
+        }
+#endif
+        g_provider_registry.StartAsync(pcfg, cfg.active_provider);
     }
 
 #ifdef _WIN32
@@ -292,8 +318,14 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         const std::uint64_t now_ms = EpochMs();
         g_engine.UpdateClockTick(now_ms);
-        const bool ipc_connected = g_control_server.IsClientConnected();
-        g_engine.SetIpcVolumeControlled(ipc_connected);
+        IMediaProvider* active_provider = g_provider_registry.ActiveProvider();
+        const bool ipc_connected = active_provider ? active_provider->IsConnected()
+                                                   : g_control_server.IsClientConnected();
+        const bool ipc_vol_ctrl = active_provider
+                                      ? (active_provider->IsIpcVolumeControlled() &&
+                                         active_provider->IsConnected())
+                                      : g_control_server.IsClientConnected();
+        g_engine.SetIpcVolumeControlled(ipc_vol_ctrl);
         if (prev_ipc_connected && !ipc_connected) {
             g_engine.ResetRemoteVolumeSync();
         }
@@ -454,13 +486,19 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             const bool f9 = (::GetAsyncKeyState(VK_F9) & 0x8000) != 0;
             const bool f10 = (::GetAsyncKeyState(VK_F10) & 0x8000) != 0;
             if (f8 && !prev_f8) {
-                g_control_server.EnqueueCommand({ControlCommandType::Prev, 0, 0.0f, {}});
+                if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
+                    p->SendCommand(MakeEdmpCommand(EDMP_CMD_PREV));
+                }
             }
             if (f9 && !prev_f9) {
-                g_control_server.EnqueueCommand({ControlCommandType::PlayPause, 0, 0.0f, {}});
+                if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
+                    p->SendCommand(MakeEdmpCommand(EDMP_CMD_PLAY_PAUSE));
+                }
             }
             if (f10 && !prev_f10) {
-                g_control_server.EnqueueCommand({ControlCommandType::Next, 0, 0.0f, {}});
+                if (IMediaProvider* p = g_provider_registry.ActiveProvider()) {
+                    p->SendCommand(MakeEdmpCommand(EDMP_CMD_NEXT));
+                }
             }
             prev_f8 = f8;
             prev_f9 = f9;
@@ -502,6 +540,7 @@ void StopRuntimeInternal(bool process_terminating) {
         if (g_worker_thread.joinable()) {
             g_worker_thread.detach();
         }
+        g_provider_registry.ShutdownAll(/*process_terminating=*/true);
         g_control_server.Stop(/*process_terminating=*/true);
         g_runtime_started.store(false, std::memory_order_release);
         return;
@@ -521,6 +560,7 @@ void StopRuntimeInternal(bool process_terminating) {
             SaveConfig(GetConfigPath(), pending_cfg);
         }
     }
+    g_provider_registry.ShutdownAll(/*process_terminating=*/false);
     g_control_server.Stop(/*process_terminating=*/false);
     g_engine.Shutdown();
     WwiseRecon::Uninstall();

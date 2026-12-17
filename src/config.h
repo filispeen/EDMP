@@ -55,6 +55,7 @@ struct Config {
     std::uint32_t max_log_size_mb = 4u;
     bool debug_test_tone = false;
     float volume = 0.85f;
+    std::string active_provider = "ytm";
 
     // [Routing]
     RoutingMode routing_mode = RoutingMode::Music;

@@ -26,6 +26,9 @@ add_library(edmp_core STATIC
     src/source_auditor.cpp
     src/wwise_recon.cpp
     src/audio_source.cpp
+    src/c_abi_provider_adapter.cpp
+    src/provider_registry.cpp
+    src/ipc_legacy_provider.cpp
     src/ipc_audio_receiver.cpp
     src/audio_source_plugin.cpp
     src/wwise_bank_builder.cpp
@@ -69,7 +72,7 @@ if(WIN32)
     add_library(EDMP SHARED
         src/dllmain.cpp
     )
-    target_link_libraries(EDMP PRIVATE edmp_core)
+    target_link_libraries(EDMP PRIVATE edmp_core shell32 ole32)
     if(MSVC)
         target_compile_options(EDMP PRIVATE /W4 /permissive- /utf-8 /Zc:__cplusplus)
         if(EDMP_ENABLE_LTCG)
@@ -84,7 +87,7 @@ if(WIN32)
             src/version_proxy.cpp
             src/version_proxy.def
         )
-        target_link_libraries(edmp_version_proxy PRIVATE edmp_core)
+        target_link_libraries(edmp_version_proxy PRIVATE edmp_core shell32 ole32)
         target_compile_definitions(edmp_version_proxy PRIVATE EDMP_STANDALONE_PROXY=1)
         set_target_properties(edmp_version_proxy PROPERTIES
             OUTPUT_NAME "version"

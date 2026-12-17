@@ -300,6 +300,8 @@ Config ParseConfigString(std::string_view ini_text) {
                 cfg.debug_test_tone = ParseBool(val, cfg.debug_test_tone);
             } else if (key == "volume") {
                 cfg.volume = std::clamp(ParseFloat(val, cfg.volume), 0.0f, 1.0f);
+            } else if (key == "active_provider" && !val.empty()) {
+                cfg.active_provider = ToLower(val);
             }
         } else if (current_section == "routing") {
             if (key == "mode") {
@@ -523,7 +525,18 @@ std::string SerializeConfig(const Config& cfg) {
     oss << "recon_dedup_window_ms = " << std::clamp(cfg.recon_dedup_window_ms, 0u, 60000u) << "\n";
     oss << "max_log_size_mb = " << std::clamp(cfg.max_log_size_mb, 1u, 100u) << "\n";
     oss << "debug_test_tone = " << (cfg.debug_test_tone ? "true" : "false") << "\n";
-    oss << "volume = " << safe_float(cfg.volume, 0.0f, 1.0f, 0.85f) << "\n\n";
+    oss << "volume = " << safe_float(cfg.volume, 0.0f, 1.0f, 0.85f) << "\n";
+    std::string safe_provider;
+    for (char ch : cfg.active_provider) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+            safe_provider.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+    }
+    if (safe_provider.empty()) {
+        safe_provider = "ytm";
+    }
+    oss << "active_provider = " << safe_provider << "\n\n";
 
     oss << "[Routing]\n";
     oss << "mode = " << RoutingModeToString(cfg.routing_mode) << "\n";
