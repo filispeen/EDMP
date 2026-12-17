@@ -1,4 +1,5 @@
 #include "wwise_recon.h"
+#include "hijack_manager.h"
 #include "source_auditor.h"
 #include "wwise_bank_builder.h"
 
@@ -1328,6 +1329,9 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         published.SetObjectObstructionAndOcclusion = g_orig_set_obj_obstruction_occlusion
                                                          ? g_orig_set_obj_obstruction_occlusion
                                                          : api.SetObjectObstructionAndOcclusion;
+        published.SetGameObjectAuxSendValues =
+            g_orig_set_aux_sends ? g_orig_set_aux_sends : api.SetGameObjectAuxSendValues;
+        published.SetListeners = g_orig_set_listeners ? g_orig_set_listeners : api.SetListeners;
 #else
         published.PostEventById = api.PostEventById;
         published.StopPlayingID = api.StopPlayingID;
@@ -1337,6 +1341,8 @@ bool WwiseRecon::Install(const WwiseApi& api, const Config& cfg) {
         published.SetMultiplePositions = api.SetMultiplePositions;
         published.SetGameObjectOutputBusVolume = api.SetGameObjectOutputBusVolume;
         published.SetObjectObstructionAndOcclusion = api.SetObjectObstructionAndOcclusion;
+        published.SetGameObjectAuxSendValues = api.SetGameObjectAuxSendValues;
+        published.SetListeners = api.SetListeners;
 #endif
         {
             std::lock_guard<std::mutex> lk(g_trampoline_mutex);
@@ -2149,6 +2155,12 @@ std::size_t WwiseRecon::DumpShipFrameCandidates(std::uint64_t now_ms) {
 SourceAuditor& WwiseRecon::Auditor() noexcept {
     // Immortal singleton avoids static destruction order fiasco with global EdmpEngine g_engine.
     static auto* instance = new SourceAuditor();
+    return *instance;
+}
+
+HijackManager& WwiseRecon::Hijack() noexcept {
+    // Immortal singleton avoids static destruction order fiasco with global EdmpEngine g_engine.
+    static auto* instance = new HijackManager();
     return *instance;
 }
 

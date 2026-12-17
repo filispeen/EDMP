@@ -16,6 +16,7 @@ namespace edmp {
 using wwise::IsEdmpOwnGameObject;
 
 class SourceAuditor;
+class HijackManager;
 
 // Original (unhooked / MinHook trampoline) Wwise API pointers for reentrancy-safe calls.
 struct WwiseTrampolines {
@@ -27,6 +28,8 @@ struct WwiseTrampolines {
     WwiseApi::FnSetMultiplePositions SetMultiplePositions = nullptr;
     WwiseApi::FnSetGameObjectOutputBusVolume SetGameObjectOutputBusVolume = nullptr;
     WwiseApi::FnSetObjectObstructionAndOcclusion SetObjectObstructionAndOcclusion = nullptr;
+    WwiseApi::FnSetGameObjectAuxSendValues SetGameObjectAuxSendValues = nullptr;
+    WwiseApi::FnSetListeners SetListeners = nullptr;
 };
 
 struct BkhdHeader {
@@ -242,6 +245,9 @@ public:
 
     // Global Live Source Auditor (backed by original g_orig_* trampolines).
     [[nodiscard]] static SourceAuditor& Auditor() noexcept;
+
+    // Global Phase D HijackManager (backed by original g_orig_* trampolines).
+    [[nodiscard]] static HijackManager& Hijack() noexcept;
 
     [[nodiscard]] static std::uint64_t NowMonotonicMs() noexcept;
 };
