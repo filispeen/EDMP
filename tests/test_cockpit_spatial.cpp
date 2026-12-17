@@ -173,7 +173,7 @@ edmp::Config MakeSpatialConfig(edmp::CockpitSpatialMode mode) {
     cfg.ipc_enabled = false;
     cfg.bank_generator_version = 135u;
     cfg.cockpit_bus_id = edmp::EdmpEngine::kDefaultCockpitBusId;
-    cfg.bus_enabled[0] = false;  // Direct off
+    cfg.bus_enabled[0] = false;  // Music off
     cfg.bus_enabled[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = true;
     cfg.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] = 0.50f;
     cfg.cockpit_spatial_mode = mode;

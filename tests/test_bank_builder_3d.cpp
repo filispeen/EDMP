@@ -450,7 +450,7 @@ void TestEdmpEngine3DFailOpenFallback() {
 
     edmp::Config cfg{};
     cfg.ipc_enabled = false;
-    cfg.routing_mode = edmp::RoutingMode::Direct;
+    cfg.routing_mode = edmp::RoutingMode::Music;
 
     auto params = MakeBase2DParams();
     params.spatial_3d = true;

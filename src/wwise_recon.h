@@ -177,9 +177,10 @@ public:
     [[nodiscard]] static std::uint32_t CapturedBankGeneratorVersion() noexcept;
     static void ResetCapturedBankGeneratorVersion() noexcept;
 
-    // Tracks live CAkBus (0x08) IDs captured from Init.bnk.
-    static void RecordCapturedBusId(std::uint32_t bus_id);
+    // Tracks live CAkBus (0x08) IDs and parent bus IDs captured from Init.bnk.
+    static void RecordCapturedBusId(std::uint32_t bus_id, std::uint32_t parent_bus_id = 0u);
     [[nodiscard]] static bool HasCapturedBusId(std::uint32_t bus_id);
+    [[nodiscard]] static std::uint32_t CapturedBusParentId(std::uint32_t bus_id);
     static void ResetCapturedBusIds();
 
     // Captures live non-zero environment AuxBus sends from in-game GameObjects.

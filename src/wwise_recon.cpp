@@ -14,6 +14,7 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -247,6 +248,7 @@ std::atomic<bool> g_observed_game_event{false};
 std::atomic<std::uint32_t> g_captured_bank_version{0u};
 std::mutex g_bus_set_mutex;
 std::unordered_set<std::uint32_t> g_captured_bus_ids;
+std::unordered_map<std::uint32_t, std::uint32_t> g_captured_bus_parents;
 std::mutex g_env_aux_mutex;
 constexpr std::size_t kMaxEnvEmitters = 1024u;
 constexpr std::size_t kMaxEmitterPositions = 2048u;
@@ -723,7 +725,7 @@ void LogBankLoad(const char* tag, const void* data, wwise::AkUInt32 size, wwise:
     const auto buses = ParseBankBusEntries(data, size);
     for (const auto& entry : buses) {
         if (entry.hirc_type == 0x08u) {
-            WwiseRecon::RecordCapturedBusId(entry.bus_id);
+            WwiseRecon::RecordCapturedBusId(entry.bus_id, entry.parent_bus_id);
         }
     }
 
@@ -1540,10 +1542,13 @@ void WwiseRecon::ResetCapturedBankGeneratorVersion() noexcept {
     g_captured_bank_version.store(0u, std::memory_order_release);
 }
 
-void WwiseRecon::RecordCapturedBusId(std::uint32_t bus_id) {
+void WwiseRecon::RecordCapturedBusId(std::uint32_t bus_id, std::uint32_t parent_bus_id) {
     if (bus_id != 0u) {
         std::lock_guard<std::mutex> lk(g_bus_set_mutex);
         g_captured_bus_ids.insert(bus_id);
+        if (parent_bus_id != 0u) {
+            g_captured_bus_parents[bus_id] = parent_bus_id;
+        }
     }
 }
 
@@ -1555,9 +1560,19 @@ bool WwiseRecon::HasCapturedBusId(std::uint32_t bus_id) {
     return g_captured_bus_ids.find(bus_id) != g_captured_bus_ids.end();
 }
 
+std::uint32_t WwiseRecon::CapturedBusParentId(std::uint32_t bus_id) {
+    if (bus_id == 0u) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lk(g_bus_set_mutex);
+    const auto it = g_captured_bus_parents.find(bus_id);
+    return (it != g_captured_bus_parents.end()) ? it->second : 0u;
+}
+
 void WwiseRecon::ResetCapturedBusIds() {
     std::lock_guard<std::mutex> lk(g_bus_set_mutex);
     g_captured_bus_ids.clear();
+    g_captured_bus_parents.clear();
 }
 
 void WwiseRecon::RecordCapturedEmitterPosition(wwise::AkGameObjectID game_obj,

@@ -18,17 +18,11 @@
 
 namespace edmp {
 
-enum class SourcePluginArgOrder : std::uint8_t {
-    CompanyFirst = 0,  // (company_id=247, plugin_id=1)
-    PluginFirst = 1,   // (plugin_id=1, company_id=247)
-};
-
-[[nodiscard]] const char* SourcePluginArgOrderToString(SourcePluginArgOrder order) noexcept;
-
 enum class PlayerContext : std::uint8_t {
-    Unknown = 0,
+    MainMenu = 0,
     InShip = 1,
     OnFoot = 2,
+    OnFootStation = 3,
 };
 
 [[nodiscard]] const char* PlayerContextToString(PlayerContext ctx) noexcept;
@@ -73,15 +67,15 @@ struct TelemetrySnapshot {
     float active_lpf_cutoff_hz = 20000.0f;
     bool helmet_on = false;
     float volume = 0.85f;
-    RoutingMode routing_mode = RoutingMode::Direct;
+    RoutingMode routing_mode = RoutingMode::Music;
     bool auto_context_transitions = true;
-    PlayerContext player_context = PlayerContext::Unknown;
+    bool game_music_muted = false;
+    PlayerContext player_context = PlayerContext::MainMenu;
     std::uint32_t active_bus_count = 0u;
     bool bus_enabled[kRoutingModeCount]{};
     float bus_volume[kRoutingModeCount]{};
     float bus_reverb[kRoutingModeCount]{};
     float bus_effective_gain[kRoutingModeCount]{};
-    SourcePluginArgOrder source_arg_order = SourcePluginArgOrder::PluginFirst;
     wwise::AkPlayingID playing_id = wwise::AK_INVALID_PLAYING_ID;
     wwise::AkGameObjectID bound_listener_id = wwise::AK_INVALID_GAME_OBJECT;
 
@@ -107,7 +101,7 @@ struct TelemetrySnapshot {
 };
 
 // Coordinates EDMP plugin registration, in-memory SoundBank multi-bus routing,
-// listener binding, fail-open fallback to PlaySourcePlugin, and clean shutdown teardown.
+// listener binding, deferred Init.bnk startup, context-aware switching, and clean teardown.
 class EdmpEngine {
 public:
     static constexpr wwise::AkGameObjectID kEdmpGameObjectId = 0x45444D5000000001ULL;
@@ -123,6 +117,10 @@ public:
     static constexpr std::uint32_t kDefaultAudioLogsBusId = 0xE3752475u;  // "Voice_Logs"
     static constexpr std::uint32_t kDefaultStationPaBusId = 0xB0CB904Du;  // "Voice_Starport"
     static constexpr std::uint32_t kDefaultSuitHelmetBusId = 0xC9043C6Fu; // "Voice_Suit"
+    // Verified station/hangar AuxBus IDs from live Odyssey recon
+    static constexpr std::uint32_t kStationConcourseAuxBusId = 0x78BE7A6Bu;
+    static constexpr std::uint32_t kStationHangarAuxBusIdA = 0x53E0172Fu;
+    static constexpr std::uint32_t kStationHangarAuxBusIdB = 0x870D3647u;
 
     EdmpEngine() = default;
     ~EdmpEngine();
@@ -148,12 +146,13 @@ public:
     // Unloads a bank previously loaded via LoadRoutingBankWithFailOpen.
     bool UnloadRoutingBank(wwise::AkBankID bank_id);
 
-    // Switches exclusively to a single routing mode (backward-compatible helper).
-    // Automatically fails open to Direct (PlaySourcePlugin) if BKHD/Bus ID is unverified or bank load fails.
+    // Switches exclusively to a single routing mode.
     bool SetRoutingMode(RoutingMode mode);
 
-    // Enables or disables an individual bus in the simultaneous multi-bus mixer.
-    // Enabling Direct disables all other buses; enabling any non-Direct bus disables Direct.
+    // Retries starting any enabled buses whose Init.bnk metadata wasn't ready at Initialize() time.
+    bool PollDeferredRouting();
+
+    // Enables or disables an individual bus in the multi-bus mixer.
     bool SetBusEnabled(RoutingMode mode, bool enabled);
 
     // Sets per-bus mix volume [0.0..1.0] (applied smoothly on the Wwise RT thread).
@@ -174,9 +173,6 @@ public:
 
     // Stops and restarts all active voices cleanly.
     bool RestartVoice();
-
-    // Stops active playback and starts Direct PlaySourcePlugin with an explicit (arg1, arg2) order.
-    bool StartDirectWithArgOrder(SourcePluginArgOrder order);
 
     // Force-rebinds the listener (explicit or default) and restarts active voices.
     bool RebindAndRestartVoice(wwise::AkGameObjectID listener_id = wwise::AK_INVALID_GAME_OBJECT);
@@ -237,9 +233,11 @@ public:
     [[nodiscard]] RoutingMode ActiveRoutingMode() const noexcept {
         return static_cast<RoutingMode>(active_mode_atomic_.load(std::memory_order_acquire));
     }
-    [[nodiscard]] SourcePluginArgOrder ActiveSourcePluginArgOrder() const noexcept {
-        return static_cast<SourcePluginArgOrder>(
-            source_arg_order_atomic_.load(std::memory_order_acquire));
+    [[nodiscard]] bool HasPendingBusStart() const noexcept {
+        return pending_bus_start_atomic_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool IsGameMusicMuted() const noexcept {
+        return game_music_muted_atomic_.load(std::memory_order_acquire);
     }
     [[nodiscard]] wwise::AkPlayingID ActivePlayingId() const noexcept {
         return playing_id_atomic_.load(std::memory_order_acquire);
@@ -269,6 +267,8 @@ private:
     void RefreshAutoEnvTelemetryLocked() noexcept;
     bool HasSpatialReverbBusActiveLocked() const noexcept;
     bool HasReverbEligibleBusActiveLocked() const noexcept;
+    PlayerContext EffectivePlayerContextLocked() const noexcept;
+    void UpdateGameMusicMuteLocked(PlayerContext eff_ctx) noexcept;
     void UpdateBusGainsLocked() noexcept;
     void SyncSummaryAtomicsLocked() noexcept;
     bool UnloadRoutingBankLocked(wwise::AkBankID bank_id);
@@ -279,8 +279,6 @@ private:
                                            const std::vector<ShipFrameCandidate>& candidates);
     void StopBusVoiceLocked(RoutingMode mode);
     void StopCurrentPlaybackLocked();
-    bool StartDirectPlaybackLocked();
-    bool StartDirectPlaybackLocked(SourcePluginArgOrder order);
     LoadedBankResult LoadRoutingBankWithFailOpenLocked(const BankBuildParams& params);
     bool StartBusVoiceLocked(RoutingMode mode);
     bool RestartActiveVoicesLocked();
@@ -311,9 +309,10 @@ private:
     ShipClass detected_ship_class_ = ShipClass::Medium;
     std::string detected_ship_name_;
     CockpitFrameAnchorState cockpit_anchor_{};
-    bool using_direct_source_ = false;
-    RoutingMode active_mode_ = RoutingMode::Direct;
-    SourcePluginArgOrder direct_arg_order_ = SourcePluginArgOrder::PluginFirst;
+    bool pending_bus_start_ = false;
+    bool game_music_muted_ = false;
+    bool station_env_aux_active_ = false;
+    RoutingMode active_mode_ = RoutingMode::Music;
     wwise::AkBankID loaded_banks_[kRoutingModeCount]{};
     std::vector<wwise::AkBankID> extra_loaded_banks_;
     wwise::AkPlayingID playing_ids_[kRoutingModeCount]{};
@@ -325,7 +324,7 @@ private:
     std::uint64_t auto_env_last_tick_ms_ = 0u;
     float vacuum_depth_ = 0.0f;
     bool helmet_on_ = false;
-    PlayerContext status_json_context_ = PlayerContext::Unknown;
+    PlayerContext status_json_context_ = PlayerContext::MainMenu;
     bool last_applied_3d_ = false;
     bool has_last_applied_pos_ = false;
     wwise::AkTransform last_applied_pos_{};
@@ -334,20 +333,20 @@ private:
     std::uint64_t config_dirty_anchor_ms_ = 0u;
 
     std::atomic<bool> initialized_atomic_{false};
-    std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Direct)};
+    std::atomic<bool> pending_bus_start_atomic_{false};
+    std::atomic<bool> game_music_muted_atomic_{false};
+    std::atomic<int> active_mode_atomic_{static_cast<int>(RoutingMode::Music)};
     std::atomic<bool> auto_context_transitions_atomic_{true};
-    std::atomic<std::uint8_t> player_context_atomic_{static_cast<std::uint8_t>(PlayerContext::Unknown)};
+    std::atomic<std::uint8_t> player_context_atomic_{static_cast<std::uint8_t>(PlayerContext::MainMenu)};
     std::atomic<std::uint32_t> active_bus_count_atomic_{0u};
     std::atomic<bool> bus_enabled_atomic_[kRoutingModeCount]{};
     std::atomic<float> bus_volume_atomic_[kRoutingModeCount]{
-        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
     };
     std::atomic<float> bus_reverb_atomic_[kRoutingModeCount]{
-        0.00f, 0.00f, 0.15f, 0.15f, 0.15f, 0.15f, 0.15f, 0.15f,
+        0.00f, 0.15f, 0.15f, 0.15f, 0.15f, 0.15f, 0.15f,
     };
     std::atomic<float> bus_effective_gain_atomic_[kRoutingModeCount]{};
-    std::atomic<std::uint8_t> source_arg_order_atomic_{
-        static_cast<std::uint8_t>(SourcePluginArgOrder::PluginFirst)};
     std::atomic<wwise::AkBankID> loaded_bank_id_atomic_{wwise::AK_INVALID_BANK_ID};
     std::atomic<wwise::AkPlayingID> playing_id_atomic_{wwise::AK_INVALID_PLAYING_ID};
     std::atomic<bool> listener_bound_atomic_{false};

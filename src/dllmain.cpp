@@ -103,7 +103,7 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         "Telemetry: createP=%llu createParam=%llu pInit=%llu info=%llu term=%llu init=%llu "
         "exec=%llu frames=%llu underruns=%llu peak=%.3f state=%s "
         "ring{valid=%d avail=%u w=%llu r=%llu flags=0x%x} ipc=%d tone=%d vol=%.2f "
-        "listener=%d(0x%llx) playingId=%u mode=%s buses=%u ctx=%s autoEnv=%d(n=%u 0x%x@%.2f) argOrder=%s",
+        "listener=%d(0x%llx) playingId=%u mode=%s buses=%u ctx=%s bgmMute=%d autoEnv=%d(n=%u 0x%x@%.2f)",
         static_cast<unsigned long long>(snap.create_plugin_calls),
         static_cast<unsigned long long>(snap.create_param_calls),
         static_cast<unsigned long long>(snap.param_init_calls),
@@ -120,10 +120,9 @@ void LogTelemetrySnapshot(const TelemetrySnapshot& snap) {
         static_cast<double>(snap.volume), snap.listener_bound ? 1 : 0,
         static_cast<unsigned long long>(snap.bound_listener_id), snap.playing_id,
         RoutingModeToString(snap.routing_mode), snap.active_bus_count,
-        PlayerContextToString(snap.player_context),
+        PlayerContextToString(snap.player_context), snap.game_music_muted ? 1 : 0,
         snap.auto_env_reverb_enabled ? 1 : 0, snap.auto_env_active_count,
-        snap.auto_env_active_bus_id, static_cast<double>(snap.auto_env_active_gain),
-        SourcePluginArgOrderToString(snap.source_arg_order));
+        snap.auto_env_active_bus_id, static_cast<double>(snap.auto_env_active_gain));
     WwiseRecon::LogLine(buf);
 }
 
@@ -276,17 +275,7 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
     bool prev_ipc_connected = false;
     TelemetrySnapshot prev_logged{};
 
-    enum class PostInitProbeState : std::uint8_t {
-        WaitingForGameEvent,
-        WaitingAfterPluginFirst,
-        WaitingAfterCompanyFirst,
-        Done,
-    };
-    PostInitProbeState probe_state =
-        (engine_ok && g_engine.ActiveRoutingMode() == RoutingMode::Direct)
-            ? PostInitProbeState::WaitingForGameEvent
-            : PostInitProbeState::Done;
-    std::chrono::steady_clock::time_point probe_deadline{};
+
 
     // Lightweight background loop: refreshes atomic wall clock for RT heartbeat check,
     // polls Elite Status.json for Cockpit<->Suit auto-transitions (non-RT, mtime-gated),
@@ -308,6 +297,11 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             if (!g_engine.IsListenerBound() || g_engine.BoundListenerId() != captured) {
                 g_engine.BindListener(captured, /*force=*/false);
             }
+        }
+        if (engine_ok && g_engine.PollDeferredRouting()) {
+            g_control_server.EnqueueCommand(
+                {ControlCommandType::StatusUpdate, 0, 0.0f,
+                 RoutingModeToString(g_engine.ActiveRoutingMode())});
         }
         const std::uint64_t monotonic_ms = WwiseRecon::NowMonotonicMs();
         g_engine.SyncAutoEnvReverb(WwiseRecon::CapturedEnvAuxState(), monotonic_ms);
@@ -408,75 +402,6 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
             }
         }
 
-        if (probe_state == PostInitProbeState::WaitingForGameEvent &&
-            WwiseRecon::HasObservedGameEvent()) {
-            if (g_engine.ActiveRoutingMode() != RoutingMode::Direct) {
-                probe_state = PostInitProbeState::Done;
-            } else {
-                const TelemetrySnapshot snap =
-                    g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
-                if (snap.execute_calls > 0u) {
-                    std::ostringstream oss;
-                    oss << "Post-Init probe: plugin already active (createP="
-                        << snap.create_plugin_calls << ", init=" << snap.init_calls
-                        << ", exec=" << snap.execute_calls << ")";
-                    LogMessage(oss.str());
-                    probe_state = PostInitProbeState::Done;
-                } else {
-                    std::ostringstream oss;
-                    oss << "Post-Init probe: observed first game PostEvent with exec=0 (createP="
-                        << snap.create_plugin_calls << ", init=" << snap.init_calls
-                        << "); retrying PlaySourcePlugin(1, 247) [PluginFirst]";
-                    LogMessage(oss.str());
-                    g_engine.StartDirectWithArgOrder(SourcePluginArgOrder::PluginFirst);
-                    probe_deadline =
-                        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                    probe_state = PostInitProbeState::WaitingAfterPluginFirst;
-                }
-            }
-        } else if (probe_state == PostInitProbeState::WaitingAfterPluginFirst &&
-                   std::chrono::steady_clock::now() >= probe_deadline) {
-            const TelemetrySnapshot snap =
-                g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
-            if (snap.execute_calls > 0u) {
-                std::ostringstream oss;
-                oss << "Post-Init probe: PlaySourcePlugin(1, 247) succeeded! createP="
-                    << snap.create_plugin_calls << " init=" << snap.init_calls
-                    << " exec=" << snap.execute_calls << " playingId=" << snap.playing_id;
-                LogMessage(oss.str());
-                probe_state = PostInitProbeState::Done;
-            } else if (snap.create_plugin_calls == 0u &&
-                       g_engine.ActiveRoutingMode() == RoutingMode::Direct) {
-                LogMessage(
-                    "Post-Init probe: PlaySourcePlugin(1, 247) had createP=0 after 500ms; "
-                    "retrying fallback PlaySourcePlugin(247, 1) [CompanyFirst]");
-                g_engine.StartDirectWithArgOrder(SourcePluginArgOrder::CompanyFirst);
-                probe_deadline =
-                    std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                probe_state = PostInitProbeState::WaitingAfterCompanyFirst;
-            } else {
-                std::ostringstream oss;
-                oss << "Post-Init probe: PlaySourcePlugin(1, 247) lifecycle createP="
-                    << snap.create_plugin_calls << " createParam=" << snap.create_param_calls
-                    << " pInit=" << snap.param_init_calls
-                    << " info=" << snap.get_plugin_info_calls << " init=" << snap.init_calls
-                    << " term=" << snap.term_calls << " exec=" << snap.execute_calls
-                    << " playingId=" << snap.playing_id;
-                LogMessage(oss.str());
-                probe_state = PostInitProbeState::Done;
-            }
-        } else if (probe_state == PostInitProbeState::WaitingAfterCompanyFirst &&
-                   std::chrono::steady_clock::now() >= probe_deadline) {
-            const TelemetrySnapshot snap =
-                g_engine.GetTelemetrySnapshot(g_control_server.IsClientConnected());
-            std::ostringstream oss;
-            oss << "Post-Init probe: fallback PlaySourcePlugin(247, 1) result createP="
-                << snap.create_plugin_calls << " init=" << snap.init_calls
-                << " exec=" << snap.execute_calls << " playingId=" << snap.playing_id;
-            LogMessage(oss.str());
-            probe_state = PostInitProbeState::Done;
-        }
-
         if (monotonic_ms >= last_telemetry_log_ms &&
             (monotonic_ms - last_telemetry_log_ms) >= 2500u) {
             last_telemetry_log_ms = monotonic_ms;
@@ -498,9 +423,9 @@ void RuntimeWorker(bool wait_for_edpe_handshake) {
                 snap.routing_mode != prev_logged.routing_mode ||
                 snap.active_bus_count != prev_logged.active_bus_count ||
                 snap.player_context != prev_logged.player_context ||
+                snap.game_music_muted != prev_logged.game_music_muted ||
                 snap.auto_env_active_count != prev_logged.auto_env_active_count ||
                 snap.auto_env_active_bus_id != prev_logged.auto_env_active_bus_id ||
-                snap.source_arg_order != prev_logged.source_arg_order ||
                 std::fabs(snap.volume - prev_logged.volume) > 0.005f;
             const bool active_heartbeat =
                 (monotonic_ms >= last_telemetry_heartbeat_ms &&

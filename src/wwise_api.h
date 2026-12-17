@@ -102,6 +102,8 @@ struct WwiseApi {
                                                                    wwise::AkReal32);
     using FnSetBusEffectByAnsi = wwise::AKRESULT (*)(const char*, wwise::AkUInt32,
                                                      wwise::AkUniqueID);
+    using FnMuteBackgroundMusic = void (*)(bool);
+    using FnGetBackgroundMusicMute = bool (*)();
 
     // RTPC / State / Switch / Global callback
     using FnSetRTPCValueById = wwise::AKRESULT (*)(wwise::AkRtpcID, wwise::AkRtpcValue,
@@ -168,6 +170,8 @@ struct WwiseApi {
     FnSetGameObjectOutputBusVolume SetGameObjectOutputBusVolume = nullptr;
     FnSetObjectObstructionAndOcclusion SetObjectObstructionAndOcclusion = nullptr;
     FnSetBusEffectByAnsi SetBusEffectByAnsi = nullptr;
+    FnMuteBackgroundMusic MuteBackgroundMusic = nullptr;
+    FnGetBackgroundMusicMute GetBackgroundMusicMute = nullptr;
     FnSetRTPCValueById SetRTPCValueById = nullptr;
     FnSetRTPCValueByAnsi SetRTPCValueByAnsi = nullptr;
     FnSetStateById SetStateById = nullptr;

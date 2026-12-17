@@ -577,18 +577,18 @@ int main() {
         LocalAlloc alloc;
 
         edmp::EdmpSourcePluginParam param_cockpit;
-        std::uint32_t slot_cockpit = 3u;
+        std::uint32_t slot_cockpit = 2u;
         EDMP_CHECK(param_cockpit.Init(&alloc, &slot_cockpit, sizeof(slot_cockpit)) ==
                    edmp::wwise::AK_Success);
-        EDMP_CHECK(param_cockpit.BusSlot() == 3u);
+        EDMP_CHECK(param_cockpit.BusSlot() == 2u);
         auto* cloned_cockpit = static_cast<edmp::EdmpSourcePluginParam*>(param_cockpit.Clone(&alloc));
-        EDMP_CHECK(cloned_cockpit != nullptr && cloned_cockpit->BusSlot() == 3u);
+        EDMP_CHECK(cloned_cockpit != nullptr && cloned_cockpit->BusSlot() == 2u);
 
         edmp::EdmpSourcePluginParam param_suit;
-        std::uint32_t slot_suit = 7u;
+        std::uint32_t slot_suit = 6u;
         EDMP_CHECK(param_suit.Init(&alloc, &slot_suit, sizeof(slot_suit)) ==
                    edmp::wwise::AK_Success);
-        EDMP_CHECK(param_suit.BusSlot() == 7u);
+        EDMP_CHECK(param_suit.BusSlot() == 6u);
 
         edmp::AudioEngineSharedState state{};
         edmp::OwnedSpscAudioRing owned(48000u, 2048u);
@@ -602,8 +602,8 @@ int main() {
             std::memory_order_release);
         state.volume.store(1.0f, std::memory_order_release);
         state.current_time_ms.store(1000u, std::memory_order_release);
-        state.bus_target_gain[3].store(0.65f, std::memory_order_release);
-        state.bus_target_gain[7].store(0.30f, std::memory_order_release);
+        state.bus_target_gain[2].store(0.65f, std::memory_order_release);
+        state.bus_target_gain[6].store(0.30f, std::memory_order_release);
 
         edmp::EdmpSourcePlugin voice_cockpit(&state);
         edmp::EdmpSourcePlugin voice_suit(&state);
@@ -612,8 +612,8 @@ int main() {
         EDMP_CHECK(voice_cockpit.Init(nullptr, nullptr, cloned_cockpit, fmt) ==
                    edmp::wwise::AK_Success);
         EDMP_CHECK(voice_suit.Init(nullptr, nullptr, &param_suit, fmt) == edmp::wwise::AK_Success);
-        EDMP_CHECK(voice_cockpit.BusSlot() == 3u);
-        EDMP_CHECK(voice_suit.BusSlot() == 7u);
+        EDMP_CHECK(voice_cockpit.BusSlot() == 2u);
+        EDMP_CHECK(voice_suit.BusSlot() == 6u);
 
         std::vector<float> dc(256u * 2u);
         for (std::size_t i = 0u; i < 256u; ++i) {
@@ -640,8 +640,8 @@ int main() {
         EDMP_CHECK(std::fabs(buf_b.GetChannel(0u)[0] - (0.8f * 0.30f)) < 1e-4f);
 
         // Crossfade Suit -> Cockpit smoothly without step discontinuity
-        state.bus_target_gain[7].store(0.0f, std::memory_order_release);
-        state.bus_target_gain[3].store(0.80f, std::memory_order_release);
+        state.bus_target_gain[6].store(0.0f, std::memory_order_release);
+        state.bus_target_gain[2].store(0.80f, std::memory_order_release);
         EDMP_CHECK(ring.PushInterleaved(dc.data(), 256u, 1000u) == 256u);
         voice_cockpit.Execute(&buf_a);
         voice_suit.Execute(&buf_b);

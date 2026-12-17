@@ -140,23 +140,18 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     }
 
     ui->separator();
-    bool direct_enabled = snap.bus_enabled[0];
-    if (ui->checkbox("Direct (Dry / Exclusive)##edmp_bus_direct", &direct_enabled)) {
-        engine.SetBusEnabled(RoutingMode::Direct, direct_enabled);
-        control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
-                                RoutingModeToString(engine.ActiveRoutingMode())});
-    }
     bool auto_ctx = snap.auto_context_transitions;
-    if (ui->checkbox("Auto Context Transitions (Cockpit <-> Suit)##edmp_auto_ctx", &auto_ctx)) {
+    if (ui->checkbox("Auto Context Transitions (Menu / Cockpit / Suit / Station)##edmp_auto_ctx",
+                     &auto_ctx)) {
         engine.SetAutoContextTransitions(auto_ctx);
     }
-    std::snprintf(line, sizeof(line), "Player Context: %s",
-                  PlayerContextToString(snap.player_context));
+    std::snprintf(line, sizeof(line), "Player Context: %s%s",
+                  PlayerContextToString(snap.player_context),
+                  snap.game_music_muted ? " [In-Game Music Muted]" : "");
     ui->textDisabled(line);
 
     static constexpr const char* kBusLabels[kRoutingModeCount] = {
-        "Direct",
-        "Music",
+        "Music (Main Menu / Dry)",
         "GalNet (Voice_Ship)",
         "Cockpit (Ambience)",
         "Radio (Voice_ATC)",
@@ -165,27 +160,10 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         "Suit (Voice_Suit)",
     };
 
-    const bool direct_active = snap.bus_enabled[0];
-    const bool has_disabled_scope = HasUiDisabledScope(ui);
-    if (direct_active && has_disabled_scope) {
-        ui->beginDisabled(true);
-    }
-
-    for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+    for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
         const auto mode = static_cast<RoutingMode>(i);
-        if (direct_active && !has_disabled_scope) {
-            ui->textDisabled(kBusLabels[i]);
-            std::snprintf(line, sizeof(line),
-                          "  [%c] Enable | Volume: %.2f | Reverberation: %.2f",
-                          snap.bus_enabled[i] ? 'x' : ' ',
-                          static_cast<double>(snap.bus_volume[i]),
-                          static_cast<double>(snap.bus_reverb[i]));
-            ui->textDisabled(line);
-            continue;
-        }
-
-        const bool standby = !direct_active && snap.bus_enabled[i] &&
-                             snap.bus_volume[i] > 0.001f && snap.bus_effective_gain[i] <= 0.0f;
+        const bool standby = snap.bus_enabled[i] && snap.bus_volume[i] > 0.001f &&
+                             snap.bus_effective_gain[i] <= 0.0f;
         if (standby) {
             std::snprintf(line, sizeof(line), "%s (standby)", kBusLabels[i]);
             ui->textDisabled(line);
@@ -196,7 +174,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         bool bus_en = snap.bus_enabled[i];
         char cb_label[48]{};
         std::snprintf(cb_label, sizeof(cb_label), "Enable##edmp_bus_en_%zu", i);
-        if (ui->checkbox(cb_label, &bus_en) && !direct_active) {
+        if (ui->checkbox(cb_label, &bus_en)) {
             engine.SetBusEnabled(mode, bus_en);
             control.EnqueueCommand({ControlCommandType::StatusUpdate, 0, 0.0f,
                                     RoutingModeToString(engine.ActiveRoutingMode())});
@@ -205,20 +183,16 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         float bus_vol = snap.bus_volume[i];
         char sl_label[48]{};
         std::snprintf(sl_label, sizeof(sl_label), "Volume##edmp_bus_vol_%zu", i);
-        if (ui->sliderFloat(sl_label, &bus_vol, 0.0f, 1.0f, "%.2f") && !direct_active) {
+        if (ui->sliderFloat(sl_label, &bus_vol, 0.0f, 1.0f, "%.2f")) {
             engine.SetBusVolume(mode, bus_vol);
         }
 
         float bus_rev = snap.bus_reverb[i];
         char rev_label[56]{};
         std::snprintf(rev_label, sizeof(rev_label), "Reverberation##edmp_bus_rev_%zu", i);
-        if (ui->sliderFloat(rev_label, &bus_rev, 0.0f, 1.0f, "%.2f") && !direct_active) {
+        if (ui->sliderFloat(rev_label, &bus_rev, 0.0f, 1.0f, "%.2f")) {
             engine.SetBusReverb(mode, bus_rev);
         }
-    }
-
-    if (direct_active && has_disabled_scope) {
-        ui->endDisabled();
     }
 
     ui->separator();
@@ -228,12 +202,10 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
     }
 
     bool has_spatial_bus = false;
-    if (!snap.bus_enabled[0]) {
-        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
-            if (snap.bus_enabled[i] && snap.bus_reverb[i] > 0.001f) {
-                has_spatial_bus = true;
-                break;
-            }
+    for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
+        if (snap.bus_enabled[i] && snap.bus_reverb[i] > 0.001f) {
+            has_spatial_bus = true;
+            break;
         }
     }
 
@@ -268,7 +240,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
                       static_cast<double>(snap.auto_env_active_gain));
         ui->text(line);
     } else {
-        ui->textDisabled("Env Reverb: Idle / Dry (Direct/Music)");
+        ui->textDisabled("Env Reverb: Idle / Dry (Music)");
     }
 
     bool vac_enabled = snap.vacuum_filter_enabled;
@@ -335,7 +307,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         }
         ui->text(line);
     } else if (snap.cockpit_spatial_mode != CockpitSpatialMode::Off) {
-        ui->textDisabled("Spatial Standby: enable Cockpit bus (disable Direct) to activate");
+        ui->textDisabled("Spatial Standby: enable Cockpit bus to activate");
     } else {
         bool spatial_3d = snap.spatial_3d_enabled;
         if (ui->checkbox("Legacy 3D Offset##edmp_3d", &spatial_3d)) {
@@ -610,6 +582,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         }
         ui->sameLine();
         const bool can_ping = (cur.last_event_id != 0u);
+        const bool has_disabled_scope = HasUiDisabledScope(ui);
         if (!can_ping && has_disabled_scope) {
             ui->beginDisabled(true);
         }

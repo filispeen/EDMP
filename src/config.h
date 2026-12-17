@@ -9,7 +9,6 @@
 namespace edmp {
 
 enum class RoutingMode {
-    Direct,
     Music,
     GalNet,
     Cockpit,
@@ -19,7 +18,7 @@ enum class RoutingMode {
     SuitHelmet,
 };
 
-inline constexpr std::size_t kRoutingModeCount = 8u;
+inline constexpr std::size_t kRoutingModeCount = 7u;
 
 [[nodiscard]] constexpr std::size_t RoutingModeIndex(RoutingMode mode) noexcept {
     const auto idx = static_cast<std::size_t>(mode);
@@ -56,8 +55,8 @@ struct Config {
     float volume = 0.85f;
 
     // [Routing]
-    RoutingMode routing_mode = RoutingMode::Direct;
-    // Must be populated from live Stage 1 recon (0 = unverified -> fail-open to Direct)
+    RoutingMode routing_mode = RoutingMode::Music;
+    // 0 = auto-detect from live Wwise Init.bnk (deferred startup until captured)
     std::uint32_t bank_generator_version = 0;
     std::uint32_t cockpit_bus_id = 0;
     std::uint32_t galnet_bus_id = 0;
@@ -80,12 +79,11 @@ struct Config {
     ShipClassSetting cockpit_ship_class = ShipClassSetting::Auto;
 
     // [BusMixer]
-    // Allows simultaneous multi-bus routing when Direct is disabled, with per-bus volume,
-    // per-bus reverberation wet send, and automatic Cockpit <-> Suit context crossfades.
+    // Multi-bus routing with per-bus volume, per-bus reverberation wet send, and automatic
+    // exclusive context switching across Main Menu / Cockpit / Suit / Station PA.
     bool auto_context_transitions = true;
     bool bus_enabled[kRoutingModeCount] = {
-        true,   // Direct (exclusive override; preserves non-Direct selections when toggled)
-        false,  // Music
+        true,   // Music (default / Main Menu)
         false,  // GalNet
         false,  // Cockpit
         false,  // RadioAtc
@@ -94,10 +92,9 @@ struct Config {
         false,  // SuitHelmet
     };
     float bus_volume[kRoutingModeCount] = {
-        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
     };
     float bus_reverb[kRoutingModeCount] = {
-        0.00f,  // Direct (always dry)
         0.00f,  // Music (dry by default)
         0.15f,  // GalNet
         0.15f,  // Cockpit

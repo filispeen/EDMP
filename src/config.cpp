@@ -83,7 +83,7 @@ enum class BusKeyKind : std::uint8_t {
 
 bool TryMatchBusKey(std::string_view key, std::size_t& out_idx, BusKeyKind& out_kind) noexcept {
     static constexpr const char* kNames[kRoutingModeCount] = {
-        "direct", "music", "galnet", "cockpit", "radio_atc", "audio_logs", "station_pa", "suit_helmet",
+        "music", "galnet", "cockpit", "radio_atc", "audio_logs", "station_pa", "suit_helmet",
     };
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
         const std::string_view prefix(kNames[i]);
@@ -134,7 +134,8 @@ RoutingMode ParseRoutingMode(std::string_view value) noexcept {
     if (lower == "suit_helmet" || lower == "suit") {
         return RoutingMode::SuitHelmet;
     }
-    return RoutingMode::Direct;
+    // Legacy "direct" and unknown values default to Music.
+    return RoutingMode::Music;
 }
 
 const char* RoutingModeToString(RoutingMode mode) noexcept {
@@ -143,8 +144,6 @@ const char* RoutingModeToString(RoutingMode mode) noexcept {
             return "cockpit";
         case RoutingMode::GalNet:
             return "galnet";
-        case RoutingMode::Music:
-            return "music";
         case RoutingMode::RadioAtc:
             return "radio_atc";
         case RoutingMode::AudioLogs:
@@ -153,9 +152,9 @@ const char* RoutingModeToString(RoutingMode mode) noexcept {
             return "station_pa";
         case RoutingMode::SuitHelmet:
             return "suit_helmet";
-        case RoutingMode::Direct:
+        case RoutingMode::Music:
         default:
-            return "direct";
+            return "music";
     }
 }
 
@@ -232,6 +231,7 @@ Config ParseConfigString(std::string_view ini_text) {
     Config cfg{};
     std::string current_section;
     bool saw_bus_mixer_enabled = false;
+    bool saw_legacy_direct_enabled = false;
     bool saw_auto_env_scale = false;
     bool saw_bus_reverb[kRoutingModeCount]{};
 
@@ -355,15 +355,19 @@ Config ParseConfigString(std::string_view ini_text) {
             BusKeyKind key_kind = BusKeyKind::Enabled;
             if (key == "auto_context_transitions") {
                 cfg.auto_context_transitions = ParseBool(val, cfg.auto_context_transitions);
+            } else if (key == "direct_enabled") {
+                if (ParseBool(val, false)) {
+                    saw_legacy_direct_enabled = true;
+                }
+            } else if (key == "direct_volume" || key == "direct_reverb") {
+                // Legacy Direct keys ignored after Direct -> Music migration.
             } else if (TryMatchBusKey(key, bus_idx, key_kind)) {
                 if (key_kind == BusKeyKind::Volume) {
                     cfg.bus_volume[bus_idx] =
                         std::clamp(ParseFloat(val, cfg.bus_volume[bus_idx]), 0.0f, 1.0f);
                 } else if (key_kind == BusKeyKind::Reverb) {
                     cfg.bus_reverb[bus_idx] =
-                        (bus_idx == 0u)
-                            ? 0.0f
-                            : std::clamp(ParseFloat(val, cfg.bus_reverb[bus_idx]), 0.0f, 1.0f);
+                        std::clamp(ParseFloat(val, cfg.bus_reverb[bus_idx]), 0.0f, 1.0f);
                     saw_bus_reverb[bus_idx] = true;
                 } else {
                     if (!saw_bus_mixer_enabled) {
@@ -387,33 +391,34 @@ Config ParseConfigString(std::string_view ini_text) {
 
     // Migrate legacy global auto_env_reverb_scale into spatial buses when per-bus reverb keys are absent.
     if (saw_auto_env_scale) {
-        for (std::size_t i = 2u; i < kRoutingModeCount; ++i) {
+        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
             if (!saw_bus_reverb[i]) {
                 cfg.bus_reverb[i] = cfg.auto_env_reverb_scale;
             }
         }
     }
-    cfg.bus_reverb[0] = 0.0f;
 
-    // Reconcile legacy [Routing].mode with [BusMixer] flags while preserving non-Direct selections when Direct is active.
+    // Reconcile [Routing].mode with [BusMixer] flags.
     if (!saw_bus_mixer_enabled) {
         for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
             cfg.bus_enabled[i] = false;
         }
         cfg.bus_enabled[RoutingModeIndex(cfg.routing_mode)] = true;
-    } else if (cfg.bus_enabled[0]) {
-        cfg.routing_mode = RoutingMode::Direct;
     } else {
-        bool any_non_direct = false;
-        for (std::size_t i = 1u; i < kRoutingModeCount; ++i) {
+        if (saw_legacy_direct_enabled) {
+            // Migrate legacy direct_enabled=true to Music while preserving other bus checkboxes.
+            cfg.bus_enabled[RoutingModeIndex(RoutingMode::Music)] = true;
+        }
+        bool any_enabled = false;
+        for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
             if (cfg.bus_enabled[i]) {
                 cfg.routing_mode = static_cast<RoutingMode>(i);
-                any_non_direct = true;
+                any_enabled = true;
                 break;
             }
         }
-        if (!any_non_direct) {
-            cfg.routing_mode = RoutingMode::Direct;
+        if (!any_enabled) {
+            cfg.routing_mode = RoutingMode::Music;
         }
     }
 
@@ -479,14 +484,14 @@ std::string SerializeConfig(const Config& cfg) {
 
     // Normalize bus_enabled if caller only updated legacy cfg.routing_mode on a default Config.
     bool eff_enabled[kRoutingModeCount]{};
-    bool any_non_direct = false;
+    bool any_non_music = false;
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
         eff_enabled[i] = cfg.bus_enabled[i];
         if (i > 0u && eff_enabled[i]) {
-            any_non_direct = true;
+            any_non_music = true;
         }
     }
-    if (cfg.routing_mode != RoutingMode::Direct && eff_enabled[0] && !any_non_direct) {
+    if (cfg.routing_mode != RoutingMode::Music && eff_enabled[0] && !any_non_music) {
         eff_enabled[0] = false;
         eff_enabled[RoutingModeIndex(cfg.routing_mode)] = true;
     }
@@ -541,12 +546,10 @@ std::string SerializeConfig(const Config& cfg) {
     for (std::size_t i = 0u; i < kRoutingModeCount; ++i) {
         const char* name = RoutingModeToString(static_cast<RoutingMode>(i));
         oss << name << "_enabled = " << (eff_enabled[i] ? "true" : "false") << "\n";
-        if (i > 0u) {
-            oss << name << "_volume = " << safe_float(cfg.bus_volume[i], 0.0f, 1.0f, 1.0f) << "\n";
-            const float default_rev = (i == 1u) ? 0.0f : 0.15f;
-            oss << name << "_reverb = " << safe_float(cfg.bus_reverb[i], 0.0f, 1.0f, default_rev)
-                << "\n";
-        }
+        oss << name << "_volume = " << safe_float(cfg.bus_volume[i], 0.0f, 1.0f, 1.0f) << "\n";
+        const float default_rev = (i == 0u) ? 0.0f : 0.15f;
+        oss << name << "_reverb = " << safe_float(cfg.bus_reverb[i], 0.0f, 1.0f, default_rev)
+            << "\n";
     }
     oss << "\n";
 
