@@ -2127,8 +2127,9 @@ std::size_t WwiseRecon::DumpShipFrameCandidates(std::uint64_t now_ms) {
 }
 
 SourceAuditor& WwiseRecon::Auditor() noexcept {
-    static SourceAuditor instance;
-    return instance;
+    // Immortal singleton avoids static destruction order fiasco with global EdmpEngine g_engine.
+    static auto* instance = new SourceAuditor();
+    return *instance;
 }
 
 std::uint64_t WwiseRecon::NowMonotonicMs() noexcept { return NowMs(); }

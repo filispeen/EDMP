@@ -1666,7 +1666,9 @@ bool EdmpEngine::ConsumePendingConfigSave(std::uint64_t now_ms, std::uint64_t de
 }
 
 void EdmpEngine::Shutdown() {
-    WwiseRecon::Auditor().ResetAll();
+    if (WwiseRecon::Auditor().HasActiveOverrides()) {
+        WwiseRecon::Auditor().ResetAll();
+    }
     last_overlay_visible_ms_.store(0u, std::memory_order_release);
     last_ship_frame_dump_ms_.store(0u, std::memory_order_release);
     std::lock_guard<std::mutex> lk(mutex_);

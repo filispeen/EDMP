@@ -43,11 +43,6 @@ void TestWwise2019Enums() {
     static_assert(MultiPositionType_MultiSources == 1);
     static_assert(MultiPositionType_MultiDirections == 2);
 
-    EDMP_CHECK(static_cast<int>(AkActionOnEventType_Stop) == 0);
-    EDMP_CHECK(static_cast<int>(AkActionOnEventType_ReleaseEnvelope) == 4);
-    EDMP_CHECK(static_cast<int>(MultiPositionType_SingleSource) == 0);
-    EDMP_CHECK(static_cast<int>(MultiPositionType_MultiSources) == 1);
-    EDMP_CHECK(static_cast<int>(MultiPositionType_MultiDirections) == 2);
 }
 
 void TestOptionalExportsFailOpen() {
