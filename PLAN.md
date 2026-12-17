@@ -19,31 +19,52 @@
 ## Phase 2 — `IAkSourcePlugin` PCM Injection & IPC Bridge (Completed)
 - [x] Implement lock-free SPSC float32 stereo ring buffer & linear stereo resampler (`src/audio_ring_buffer.h`) + `test_stage2`.
 - [x] Implement RT-safe `IAkSourcePlugin` (`src/audio_source_plugin.h/.cpp`) registered via `AK::SoundEngine::RegisterPlugin` with 440 Hz debug tone and click-free fade-out.
-- [x] Implement low-latency SHM audio (`Local\EDMP_AudioRing_v1` via `src/ipc_audio_receiver.h/.cpp`) + full-duplex overlapped Named Pipe control/metadata (`\\.\pipe\EDMP_Control_v1` via `src/ipc_control_server.h/.cpp`) paired with `ytm-rs-for-EDMP` (temporary audio-testing harness; scheduled for removal in Phase 5).
+- [x] Implement low-latency SHM audio (`Local\EDMP_AudioRing_v1` via `src/ipc_audio_receiver.h/.cpp`) + full-duplex overlapped Named Pipe control/metadata (`\\.\pipe\EDMP_Control_v1` via `src/ipc_control_server.h/.cpp`) paired with `ytm-rs-for-EDMP` (temporary audio-testing harness; scheduled for removal in Phase 5.3).
 - [x] Add bidirectional volume sync without double attenuation (`ytm-rs` scales pre-tap PCM while IPC is connected; EDMP syncs `volume` bidirectionally with echo suppression).
 
 ## Phase 3 — Native In-Game Effects & Bus Routing (Completed)
 - [x] Build in-memory `.bnk` generator (`src/wwise_bank_builder.h/.cpp`) loaded via `LoadBankMemoryCopy` + `PostEvent`:
   - Emits `CAkFxCustom` (`0x11`) + `CAkSound` (`0x02`, `AuxParams::byBitVector = 0x06` for `bOverrideGameAuxSends | bUseGameAuxSends`) + Play/Stop Actions & Events.
-- [x] Add 8 runtime presets in `src/config.h/.cpp` & `src/edmp_engine.h/.cpp`: Direct, Music, GalNet (`Voice_Ship`), Cockpit (`CockpitAmbience`), Radio (`Voice_ATC`), Audio Logs (`Voice_Logs`), Station PA (`Voice_Starport`), Suit (`Voice_Suit`).
-- [x] Mirror live environment AuxBus sends (`AutoEnvReverb`) onto `kEdmpGameObjectId` via dominant-bus voting (`1.5 s` window), `600 ms` bus-switch dwell, and smooth gain slewing (`Music` & `Direct` stay dry), plus manual AuxBus override.
+- [x] Add multi-bus presets in `src/config.h/.cpp` & `src/edmp_engine.h/.cpp`: Music, GalNet (`Voice_Ship`), Cockpit (`CockpitAmbience`), Radio (`Voice_ATC`), Audio Logs (`Voice_Logs`), Station PA (`Voice_Starport`), Suit (`Voice_Suit`).
+- [x] Mirror live environment AuxBus sends (`AutoEnvReverb`) onto `kEdmpGameObjectId` via dominant-bus voting (`1.5 s` window), `600 ms` bus-switch dwell, and smooth gain slewing (`Music` stays dry), plus manual AuxBus override.
 - [x] Fine-tune live canopy-breach vacuum filter, COVAS ducking, and optional 3D cockpit emitter positioning (`SetPosition`) across ship, concourse, and on-foot transitions.
 
 ## Phase 4 — EDPE Plugin Host Integration & Overlay UI (Completed)
 - [x] Define `docs/edpe_plugin_abi.md` / `include/edpe_plugin_abi.h` and load `edpe_plugins/EDMP.dll` under EDPE (`EdpePlugin_Init`, `EdpePlugin_OnImGuiTab`, `EdpePlugin_OnImGuiTabEx`, `EdpePlugin_Shutdown`).
-- [x] Integrate EDMP controls into the shared ImGui overlay (`src/imgui_overlay.cpp`: live telemetry, Prev/Play-Pause/Next, synced volume, 8-mode bus selector, 440 Hz debug tone, Auto Game Reverb toggle/wet-scale slider, manual AuxBus override, standalone hotkeys `F8`/`F9`/`F10`).
-- [x] Persist runtime UI changes (selected bus mode, volume, AutoEnvReverb wet scale) back to `edmp.ini` (full YTM overlay tabs moved to Phase 5).
-- [x] Provide standalone proxy fallback (`version.dll` / `winmm.dll`) for users without EDPE.
+- [x] Integrate EDMP controls into the shared ImGui overlay (`src/imgui_overlay.cpp`: live telemetry, Prev/Play-Pause/Next, synced volume, multi-bus mixer, 440 Hz debug tone, Auto Game Reverb toggle/wet-scale slider, manual AuxBus override, standalone hotkeys `F8`/`F9`/`F10`).
+- [x] Persist runtime UI changes back to `edmp.ini` via atomic debounced writes (full music provider overlay tabs moved to Phase 5.3).
+- [x] Provide standalone proxy fallback (`version.dll` via `src/version_proxy.cpp` / `edmp_version_proxy`) for users without EDPE.
 
-## Phase 5 — Embedded YouTube Music Core (Port `ytm-rs` In-Process & Remove Desktop IPC) (Planned)
-- [ ] Finish live in-game verification of Phase 3 & 4 audio features (8 bus modes, `AutoEnvReverb`, canopy-breach vacuum LPF, COVAS ducking, 3D listener positioning, `edmp.ini` persistence, `standalone/version.dll`) via the temporary `ytm-rs-for-EDMP` IPC harness.
-- [ ] Port `ytm-rs`'s existing headless functionality directly into EDMP as an embedded in-process core (stripped headless Rust staticlib/C-ABI module feeding EDMP's lock-free SPSC ring buffer directly — zero external desktop app): auth & vault (`login`/`vault`/`proxy`), InnerTube API (`innertube`/`ytmapi`: Home, Search, Library, Playlists, Radio, Likes), streaming/decoding/caching (`stream`/`hls`/`m4a`/`opus`/`quality`/`audio_cache`/`downloads`), audio DSP extras (`eq`/`limiter`/`stereo`/`tempo`/`spectrum`/`trim`/`sponsorblock`), lyrics (`lyrics`/`lyrics_cache`/`translate`), cover art (`art`/`images`), and optional integrations (`lastfm`/`listenbrainz`/`discord`, playlist export/transfer).
-- [ ] Remove the external desktop companion IPC bridge (`ipc_audio_receiver`, `ipc_control_server`, `ipc_protocol.h`, `Local\EDMP_AudioRing_v1`, `\\.\pipe\EDMP_Control_v1`) once the embedded YTM core reaches parity.
-- [ ] Build the full in-game ImGui YouTube Music overlay inside EDMP (Now Playing with seek bar, repeat/shuffle, thumbs up/down, live lyrics, artwork/spectrum; Queue panel; Search & Browse for Home/Library/Playlists/Radio/Liked Songs; Auth, Quality, EQ, SponsorBlock, and Scrobble settings).
-- [ ] Add offline unit tests for the embedded YTM C-ABI bridge, in-process SPSC PCM feeding, fail-open network/auth error handling, and ImGui state binding.
+## Spatial Audio Phases A–D — 3D Cockpit Surround & Concourse Hijacking (Completed; Phase E Skipped)
+See `docs/deep_audit_report.md` (Section 4) and `docs/spatial_audio_and_station_sources_analysis.md` for live recon data and verified `BKHD` v135 schemas.
+- [x] **Phase A (Recon & Hypothesis Closure):** Closed H1, H3–H4 and bar jukebox H2 (`EventID 0xa64a30a2`; PA announcements pending) live in Odyssey `4.5.0.0`, fixed `AkTransform` layout (`orientationFront` @ 0, `orientationTop` @ 12, `position` @ 24), confirmed native Wwise `ShipFrame` cockpit emitters, and station-local concourse frame.
+- [x] **Phase B (3D Bank Builder & `RtBroadcastCache` v2):** Added 8-byte `EdmpVoiceParamBlock`, 64-slot lock-free `active_voice_slots`, `AK_SPEAKER_SETUP_MONO`, `RtBroadcastCache` v2 (`kMaxHaasBuffer = 8192`, RT thread guard), and 3D `CAkSound (0x02)` + `CAkAttenuation (0x0E)` with fail-open fallback to 2D.
+- [x] **Phase C (Cockpit Stereo L/R & Virtual Surround 5.1 / 7.1 / 9.1):** Implemented `CockpitStereoLR` and `VirtualSurround6` / `71` / `91` (`src/cockpit_spatial.h/.cpp`) anchored to native `ShipFrame` with Journal ship-class detection, yaw-skew elimination, and loudness normalization.
+- [x] **Phase D (`HijackManager` & Source Auditor):** Implemented `HijackManager` (`src/hijack_manager.h/.cpp`) and `SourceAuditor` (`src/source_auditor.h/.cpp`) with permanent `shadowGo` pool, `g_orig_*` mirroring, `150 ms` fade-out, `SuitHelmet` crossfade, default bar jukebox rule (`0xa64a30a2`), and live Source Auditor UI controls.
+- [~] **Phase E (`EdpeSpatialBridge` / `station_opt` Universal Placement) — Intentionally Skipped:** Deprioritized due to high breakage risk across Elite Dangerous / Cobra Engine patches; Phases A–D already cover cockpit surround and concourse emitter hijacking purely on stable Wwise PE exports.
 
-## Phase 6 — Additional Audio Sources, Polish & CI (Planned)
-- [ ] Local folder / playlist playback (`miniaudio`: MP3, FLAC, OGG, WAV) for offline playback alongside embedded YouTube Music.
-- [ ] Internet radio / HTTP stream support (e.g., Radio Sidewinder / Hutton Orbital Radio).
+## Phase 5 — Multi-Provider Music Core & Embedded YouTube Music (`ytm-rs`) (Planned)
+Architecture and C-ABI specifications are documented in `docs/music_provider_architecture.md` and `docs/music_provider_abi.md`.
+
+### Phase 5.1 — Provider-Agnostic C++ Core & Versioned C-ABI v1
+- [ ] Add `include/edmp/provider_abi.h` (`EDMP_PROVIDER_ABI_VERSION = 1`) matching `docs/music_provider_abi.md` with compile-time `static_assert` layout checks.
+- [ ] Implement `src/audio_source.h/.cpp` (`IAudioSource`, `InProcessAudioSource` over non-copyable `OwnedSpscAudioRing` with `View() const noexcept`), `src/media_provider.h` (`IMediaProvider`, `ProviderCapabilities`, generation-gated snapshots), `src/provider_registry.h/.cpp` (`ProviderRegistry` with lock-free `slots_`, `lifecycle_worker_`, ring quarantine on timeout, and click-free `SwitchProvider()` without restarting Wwise voices), and `src/c_abi_provider_adapter.h/.cpp` (with immortal `CallbackGate`).
+- [ ] Sync `stream_generation` in `EdmpSourcePlugin::PumpSharedTick()` (`src/audio_source_plugin.cpp`) while inactive so new-provider opening frames are not discarded on `GenReset`, and wrap existing `IpcAudioReceiver` / `IpcControlServer` in `src/ipc_legacy_provider.h/.cpp` while integrating `ProviderRegistry::ShutdownAll(process_terminating)` with `StopRuntimeInternal()` (`src/dllmain.cpp`).
+- [ ] Add offline unit tests (`tests/test_provider_abi.cpp`) with a C++ `MockProviderVTable` covering ABI version/size/stride validation, `Panicked` / `Timeout` / `ShuttingDown` fail-open paths, `stream_generation` provider switching, and lock-free `DLL_PROCESS_DETACH` fast-path.
+
+### Phase 5.2 — Port `ytm-rs` as First Embedded `staticlib` Provider
+- [ ] Create `providers/` Rust workspace (`edmp-provider-abi`, `edmp-dsp`, `edmp-provider-ytm` with `crate-type = ["staticlib"]` and `panic = "unwind"`).
+- [ ] Port `ytm-rs` headless functionality into `edmp-provider-ytm` (`edmp_provider_ytm_get_vtable()`): OAuth Device Code / external auth + encrypted vault (`%APPDATA%\EDMP\providers\ytm\`, DPAPI on Windows + `XChaCha20-Poly1305` Wine/Proton fallback), InnerTube API (Home, Search, Library, Playlists, Radio, Likes), streaming/decoding/caching -> `float32 interleaved stereo` into SPSC ring, pre-ring DSP (`edmp-dsp`: EQ, limiter, ReplayGain + SponsorBlock), lyrics, and cover art.
+- [ ] Wire `CMakeLists.txt` feature flags (`EDMP_ENABLE_PROVIDER_YTM`, `EDMP_ENABLE_PROVIDER_SPOTIFY`, `EDMP_ENABLE_PROVIDER_APPLE`, all default `OFF`) so offline C++ builds and `ctest` continue working with zero Rust toolchain when providers are disabled.
+
+### Phase 5.3 — Capability-Driven ImGui Overlay & Desktop IPC Removal
+- [ ] Upgrade `src/imgui_overlay.cpp` (and `EdpeUiApi` v3 validation in `include/edpe_plugin_abi.h`) to a capability-driven multi-provider UI (provider selector, headless Auth panel, Now Playing, Queue, Search/Browse, Lyrics, Provider Settings) supporting `EdpeUiApi` v2 fail-open and optional `EdpeUiApi` v3 extensions, and route standalone hotkeys `F8`/`F9`/`F10` and `EdpePlugin_OnImGuiTab()` through `ProviderRegistry`.
+- [ ] Migrate `AudioRingHeader` to `include/edmp/audio_ring_abi.h` and remove the temporary desktop IPC bridge (`IpcAudioReceiver`, `IpcControlServer`, `src/ipc_legacy_provider.*`, `include/edmp/ipc_protocol.h`, `Local\EDMP_AudioRing_v1`, `\\.\pipe\EDMP_Control_v1`) once `edmp-provider-ytm` reaches parity.
+
+## Phase 6 — Spotify & Apple Music Providers, Additional Sources, Polish & CI (Planned)
+- [ ] **Spotify Provider (`edmp-provider-spotify`, `EDMP_ENABLE_PROVIDER_SPOTIFY`):** Integrate open-source Rust core (e.g., `librespot` family, external OAuth PKCE / Connect auth, and `SupportsConnectDevice` volume sync `[NEEDS REPO VERIFICATION]`) behind the unchanged `EDMP_PROVIDER_ABI_VERSION = 1` (`edmp_provider_spotify_get_vtable()`).
+- [ ] **Apple Music Provider (`edmp-provider-apple`, `EDMP_ENABLE_PROVIDER_APPLE`):** Integrate open-source Rust Apple Music client `[NEEDS REPO VERIFICATION]` behind `EDMP_PROVIDER_ABI_VERSION = 1` (`edmp_provider_apple_get_vtable()`), documenting and handling FairPlay DRM / token constraints `[NEEDS REPO VERIFICATION]`.
+- [ ] Local folder / playlist playback (`miniaudio`: MP3, FLAC, OGG, WAV) and internet radio / HTTP stream support (e.g., Radio Sidewinder / Hutton Orbital Radio) as additional `IMediaProvider` implementations.
 - [ ] Optional Windows process audio loopback capture (route arbitrary system apps into the Wwise cockpit bus).
-- [x] GitHub Actions CI (MSVC Ninja build + `ctest` + export baseline check).
+- [x] GitHub Actions CI baseline (MSVC Ninja build + `ctest` + export baseline check).
+- [ ] Extend GitHub Actions CI with Rust `staticlib` build & ABI test jobs once `providers/` lands in Phase 5.2.

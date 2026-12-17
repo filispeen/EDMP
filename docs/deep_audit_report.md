@@ -54,6 +54,8 @@ The following items cannot be proven offline on Linux and must be verified on Wi
 
 ## 3. Phase 5 Preparation: Minimal Abstraction Boundary (`IAudioSource` / `IMediaController`)
 
+> **Multi-Provider Architecture Update:** The minimal single-provider draft below has been superseded and expanded for multi-provider support (YouTube Music via `ytm-rs`, plus future Spotify and Apple Music providers) in [`docs/music_provider_architecture.md`](music_provider_architecture.md) and [`docs/music_provider_abi.md`](music_provider_abi.md) (`EDMP_PROVIDER_ABI_VERSION = 1`).
+
 To replace the temporary `ytm-rs` IPC bridge (`IpcAudioReceiver` + `IpcControlServer`) with an embedded in-process Rust YouTube Music core (Phase 5) without modifying `EdmpSourcePlugin` (RT audio thread) or `EdmpEngine`'s Wwise bus/DSP routing, introduce two narrow C++ interfaces in Phase 5:
 
 ### 3.1 `IAudioSource` (PCM Producer -> Wwise RT Consumer)
