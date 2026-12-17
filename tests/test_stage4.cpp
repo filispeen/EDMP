@@ -10,8 +10,10 @@
 #include <imgui.h>
 #endif
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,7 @@ public:
         if (in_out_gen == 1u) return false;
         out.title = "Blue Danube";
         out.artist = "Johann Strauss II";
+        out.album = "Imperial Waltzes";
         out.duration_ms = 180000u;
         out.generation = 1u;
         in_out_gen = 1u;
@@ -62,18 +65,42 @@ public:
     bool CopyAuthState(edmp::AuthStateSnapshot& out, std::uint64_t& in_out_gen) const override {
         if (in_out_gen == 1u) return false;
         out.status = edmp::AuthStatus::Authenticated;
+        out.account_label = "CMDR Test";
         in_out_gen = 1u;
         return true;
     }
 
-    bool CopyQueue(edmp::QueueSnapshot&, std::uint64_t&) const override { return false; }
+    bool CopyQueue(edmp::QueueSnapshot& out, std::uint64_t& in_out_gen) const override {
+        if (in_out_gen == 1u) return false;
+        out.items = {
+            edmp::QueueItemEntry{0u, true, "t1", "Blue Danube", "Johann Strauss II", "", 180000u},
+            edmp::QueueItemEntry{1u, false, "t2", "Also sprach Zarathustra", "Richard Strauss", "",
+                                 120000u},
+        };
+        out.generation = 1u;
+        in_out_gen = 1u;
+        return true;
+    }
+
     bool CopySearchResults(edmp::CatalogListSnapshot&, std::uint64_t&) const override {
         return false;
     }
     bool CopyBrowseResults(edmp::CatalogListSnapshot&, std::uint64_t&) const override {
         return false;
     }
-    bool CopyLyrics(edmp::LyricsSnapshot&, std::uint64_t&) const override { return false; }
+    bool CopyLyrics(edmp::LyricsSnapshot& out, std::uint64_t& in_out_gen) const override {
+        if (in_out_gen == 1u) return false;
+        out.is_synced = true;
+        out.source_attribution = "LRCLIB";
+        out.lines = {
+            {10000u, "Line 1"},
+            {25000u, "Line 2"},
+            {45000u, "Line 3"},
+        };
+        out.generation = 1u;
+        in_out_gen = 1u;
+        return true;
+    }
     bool CopyArtwork(edmp::ArtworkSnapshot&, std::uint64_t&) const override { return false; }
     bool CopySettingsSchema(std::vector<edmp::ProviderSettingDesc>& out,
                             std::uint64_t& in_out_gen) const override {
@@ -117,6 +144,91 @@ void TestAudioRingAbiAndLegacyIniFailOpen() {
     EDMP_CHECK(cfg.active_provider == "ytm");
 }
 
+void TestFindActiveLyricIndex() {
+    // Empty lyrics -> -1
+    edmp::LyricsSnapshot empty{};
+    empty.is_synced = true;
+    EDMP_CHECK(edmp::FindActiveLyricIndex(empty, 0u) == -1);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(empty, 50000u) == -1);
+
+    // Unsynced lyrics -> always -1
+    edmp::LyricsSnapshot unsynced{};
+    unsynced.is_synced = false;
+    unsynced.lines = {{0u, "Plain line 1"}, {10000u, "Plain line 2"}};
+    EDMP_CHECK(edmp::FindActiveLyricIndex(unsynced, 0u) == -1);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(unsynced, 15000u) == -1);
+
+    // Synced lyrics covering before-first, exact, middle, duplicate, and after-last
+    edmp::LyricsSnapshot synced{};
+    synced.is_synced = true;
+    synced.lines = {
+        {10000u, "First"},
+        {20000u, "Second"},
+        {20000u, "Second duplicate timestamp"},
+        {35000u, "Third"},
+    };
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 0u) == -1);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 9999u) == -1);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 10000u) == 0);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 15000u) == 0);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 19999u) == 0);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 20000u) == 2);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 34999u) == 2);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 35000u) == 3);
+    EDMP_CHECK(edmp::FindActiveLyricIndex(synced, 999999u) == 3);
+}
+
+void TestSeekSliderDragAndCommit() {
+    edmp::SeekSliderState seek{};
+    const std::uint64_t dur_ms = 200000u;  // 200s
+
+    // Idle state reflects incoming position_ms
+    EDMP_CHECK(std::fabs(seek.DisplayValueSec(30000u, dur_ms) - 30.0f) < 1e-4f);
+    EDMP_CHECK(!seek.is_dragging);
+
+    // User starts dragging to 90s: active == true must NOT commit seek yet
+    auto res = seek.UpdateInteraction(90.0f, true, true, false, dur_ms);
+    EDMP_CHECK(!res.has_value());
+    EDMP_CHECK(seek.is_dragging);
+
+    // Incoming 250ms playback update (30.25s) must NOT overwrite active drag position (90s)
+    EDMP_CHECK(std::fabs(seek.DisplayValueSec(30250u, dur_ms) - 90.0f) < 1e-4f);
+
+    // User continues dragging to 120s
+    res = seek.UpdateInteraction(120.0f, true, true, false, dur_ms);
+    EDMP_CHECK(!res.has_value());
+    EDMP_CHECK(std::fabs(seek.DisplayValueSec(30500u, dur_ms) - 120.0f) < 1e-4f);
+
+    // User releases slider -> commits 120000ms and clears dragging state
+    res = seek.UpdateInteraction(120.0f, false, false, true, dur_ms);
+    EDMP_CHECK(res.has_value());
+    EDMP_CHECK(*res == 120000u);
+    EDMP_CHECK(!seek.is_dragging);
+
+    // Single-frame click without sustained drag commits immediately
+    res = seek.UpdateInteraction(45.5f, true, false, false, dur_ms);
+    EDMP_CHECK(res.has_value());
+    EDMP_CHECK(*res == 45500u);
+
+    // Out-of-bounds / NaN / zero-duration guards
+    res = seek.UpdateInteraction(999.0f, false, false, true, dur_ms);
+    EDMP_CHECK(res.has_value() && *res == dur_ms);
+    res = seek.UpdateInteraction(std::numeric_limits<float>::quiet_NaN(), false, false, true,
+                                 dur_ms);
+    EDMP_CHECK(res.has_value() && *res == 0u);
+    res = seek.UpdateInteraction(10.0f, true, false, true, 0u);
+    EDMP_CHECK(!res.has_value());
+
+    // Duration formatter sanity
+    char buf[24]{};
+    edmp::FormatDurationMs(0u, buf, sizeof(buf));
+    EDMP_CHECK(std::string(buf) == "0:00");
+    edmp::FormatDurationMs(65000u, buf, sizeof(buf));
+    EDMP_CHECK(std::string(buf) == "1:05");
+    edmp::FormatDurationMs(3661000u, buf, sizeof(buf));
+    EDMP_CHECK(std::string(buf) == "1:01:01");
+}
+
 void TestDirectImGuiOverlayHeadlessRender() {
     edmp::EdmpEngine engine;
     edmp::ProviderRegistry reg;
@@ -124,7 +236,7 @@ void TestDirectImGuiOverlayHeadlessRender() {
     auto rich = std::make_unique<MockUiProvider>(
         "ytm", "YouTube Music",
         EDMP_CAP_SUPPORTS_SEARCH | EDMP_CAP_SUPPORTS_LIBRARY | EDMP_CAP_SUPPORTS_SEEK |
-            EDMP_CAP_SUPPORTS_LIKES);
+            EDMP_CAP_SUPPORTS_LIKES | EDMP_CAP_SUPPORTS_QUEUE_EDIT | EDMP_CAP_SUPPORTS_LYRICS);
     auto minimal = std::make_unique<MockUiProvider>("minimal", "Minimal", 0u);
     EDMP_CHECK(reg.RegisterProvider(std::move(rich)));
     EDMP_CHECK(reg.RegisterProvider(std::move(minimal)));
@@ -150,12 +262,17 @@ void TestDirectImGuiOverlayHeadlessRender() {
     edmp::OverlayRenderContext rctx{};
     rctx.overlay_open = &open;
 
-    ImGui::NewFrame();
-    edmp::RenderEdmpOverlay(engine, reg, &rctx);
-    ImGui::EndFrame();
-    EDMP_CHECK(open);
+    // Render across all 3 visual themes cleanly
+    for (edmp::UiTheme theme :
+         {edmp::UiTheme::YtmDark, edmp::UiTheme::EliteAmber, edmp::UiTheme::Midnight}) {
+        engine.SetUiTheme(theme);
+        ImGui::NewFrame();
+        edmp::RenderEdmpOverlay(engine, reg, &rctx);
+        ImGui::EndFrame();
+        EDMP_CHECK(open);
+    }
 
-    // Switch to minimal provider and render another frame cleanly.
+    // Switch to minimal provider and render cleanly.
     EDMP_CHECK(reg.SwitchProviderSync("minimal"));
     ImGui::NewFrame();
     edmp::RenderEdmpOverlay(engine, reg, &rctx);
@@ -171,7 +288,9 @@ void TestDirectImGuiOverlayHeadlessRender() {
 
 int main() {
     TestAudioRingAbiAndLegacyIniFailOpen();
+    TestFindActiveLyricIndex();
+    TestSeekSliderDragAndCommit();
     TestDirectImGuiOverlayHeadlessRender();
-    std::cout << "[PASS] Stage 4: AudioRing ABI, Legacy INI Fail-Open & Direct Dear ImGui Overlay\n";
+    std::cout << "[PASS] Stage 4: AudioRing ABI, Synced Lyrics, Seek Slider & YTM Dear ImGui Overlay\n";
     return 0;
 }

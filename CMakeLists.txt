@@ -38,6 +38,7 @@ add_library(edmp_core STATIC
     src/hijack_manager.cpp
     src/edmp_engine.cpp
     src/d3d11_overlay_host.cpp
+    src/ui_theme.cpp
     src/imgui_overlay.cpp
 )
 target_include_directories(edmp_core PUBLIC include src)
