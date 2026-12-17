@@ -798,6 +798,7 @@ void TestMultiBusMixerAndContextTransitions() {
     edmp::WwiseRecon::ResetCapturedBusIds();
     edmp::WwiseRecon::RecordCapturedBankGeneratorVersion(135u);
     edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultMusicBusId);
+    edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultGalNetBusId);
     edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultCockpitBusId);
     edmp::WwiseRecon::RecordCapturedBusId(edmp::EdmpEngine::kDefaultSuitHelmetBusId);
 
@@ -827,39 +828,63 @@ void TestMultiBusMixerAndContextTransitions() {
     EDMP_CHECK(snap.active_bus_count == 3u);
     EDMP_CHECK(g_mock.load_bank_calls == 3);
     EDMP_CHECK(g_mock.post_event_calls == 3);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.40f) < 1e-4f);
+    const float g_cockpit = edmp::PerceptualVolumeToGain(0.65f);
+    const float g_suit = edmp::PerceptualVolumeToGain(0.80f);
+    const float g_music = edmp::PerceptualVolumeToGain(0.40f);
+    EDMP_CHECK(std::fabs(snap.bus_volume[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - g_cockpit) < 1e-5f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - g_suit) < 1e-5f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - g_music) < 1e-5f);
 
     // Disembark on foot -> Cockpit fades to 0, Suit & Music stay active
     engine.SyncPlayerContext(edmp::PlayerContext::OnFoot);
     snap = engine.GetTelemetrySnapshot(false);
     EDMP_CHECK(snap.player_context == edmp::PlayerContext::OnFoot);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)]) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.40f) < 1e-4f);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] == 0.0f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - g_suit) < 1e-5f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - g_music) < 1e-5f);
 
     // Board ship -> Suit fades to 0, Cockpit & Music play
     engine.SyncPlayerContext(edmp::PlayerContext::InShip);
     snap = engine.GetTelemetrySnapshot(false);
     EDMP_CHECK(snap.player_context == edmp::PlayerContext::InShip);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)]) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - 0.40f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - g_cockpit) < 1e-5f);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] == 0.0f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Music)] - g_music) < 1e-5f);
 
     // Disabling auto_context_transitions restores all enabled buses simultaneously
     engine.SetAutoContextTransitions(false);
     snap = engine.GetTelemetrySnapshot(false);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - 0.80f) < 1e-4f);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] - g_suit) < 1e-5f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - g_cockpit) < 1e-5f);
 
-    // Never-silence guard: if ONLY Cockpit is enabled and player goes OnFoot, Cockpit keeps playing
+    // Strict context muting: ship-only buses (Cockpit, GalNet, RadioAtc) stay muted OnFoot even
+    // when SuitHelmet/Music are disabled; SuitHelmet stays muted InShip even when alone.
     engine.SetAutoContextTransitions(true);
     EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::SuitHelmet, false));
     EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Music, false));
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::GalNet, true));
+    engine.SetBusVolume(edmp::RoutingMode::GalNet, 0.70f);
     engine.SyncPlayerContext(edmp::PlayerContext::OnFoot);
     snap = engine.GetTelemetrySnapshot(false);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] == 0.0f);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::GalNet)] == 0.0f);
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::GalNet, false));
+
+    // SuitHelmet alone while InShip is also muted under auto_context_transitions
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Cockpit, false));
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::SuitHelmet, true));
+    engine.SyncPlayerContext(edmp::PlayerContext::InShip);
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::SuitHelmet)] == 0.0f);
+
+    // Low slider volume (0.01) stays non-zero (not standby) while being perceptually quiet (~1e-6)
+    engine.SetBusVolume(edmp::RoutingMode::Cockpit, 0.01f);
+    EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::Cockpit, true));
+    snap = engine.GetTelemetrySnapshot(false);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] > 0.0f);
+    EDMP_CHECK(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] < 2e-6f);
+    engine.SetBusVolume(edmp::RoutingMode::Cockpit, 0.65f);
 
     // Independent per-bus Reverberation: re-enable SuitHelmet + Music alongside Cockpit
     EDMP_CHECK(engine.SetBusEnabled(edmp::RoutingMode::SuitHelmet, true));
@@ -911,7 +936,7 @@ void TestMultiBusMixerAndContextTransitions() {
     snap = engine.GetTelemetrySnapshot(false);
     EDMP_CHECK(!snap.bus_enabled[0]);
     EDMP_CHECK(snap.active_bus_count == 3u);
-    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.65f) < 1e-4f);
+    EDMP_CHECK(std::fabs(snap.bus_effective_gain[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - g_cockpit) < 1e-5f);
     EDMP_CHECK(std::fabs(snap.bus_reverb[edmp::RoutingModeIndex(edmp::RoutingMode::Cockpit)] - 0.60f) < 1e-4f);
 
     engine.Shutdown();

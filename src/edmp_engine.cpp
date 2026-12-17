@@ -225,7 +225,7 @@ void EdmpEngine::UpdateBusGainsLocked() noexcept {
         if (cfg_.bus_enabled[0]) {
             targets[i] = (i == 0u) ? 1.0f : 0.0f;
         } else {
-            targets[i] = cfg_.bus_enabled[i] ? v : 0.0f;
+            targets[i] = cfg_.bus_enabled[i] ? PerceptualVolumeToGain(v) : 0.0f;
         }
         bus_enabled_atomic_[i].store(cfg_.bus_enabled[i], std::memory_order_release);
         bus_volume_atomic_[i].store(v, std::memory_order_release);
@@ -233,32 +233,21 @@ void EdmpEngine::UpdateBusGainsLocked() noexcept {
     }
 
     // Automatic Cockpit <-> Suit context crossfade when Direct is off and context is known.
+    // Ship-only buses (Cockpit, GalNet, RadioAtc) are always muted while OnFoot, and SuitHelmet
+    // is always muted while InShip (even if no fallback bus is enabled); disable
+    // auto_context_transitions to override manually.
     if (!cfg_.bus_enabled[0] && cfg_.auto_context_transitions && eff_ctx != PlayerContext::Unknown) {
-        constexpr std::size_t kMusic = RoutingModeIndex(RoutingMode::Music);
         constexpr std::size_t kGalNet = RoutingModeIndex(RoutingMode::GalNet);
         constexpr std::size_t kCockpit = RoutingModeIndex(RoutingMode::Cockpit);
         constexpr std::size_t kRadioAtc = RoutingModeIndex(RoutingMode::RadioAtc);
-        constexpr std::size_t kAudioLogs = RoutingModeIndex(RoutingMode::AudioLogs);
-        constexpr std::size_t kStationPa = RoutingModeIndex(RoutingMode::StationPa);
         constexpr std::size_t kSuit = RoutingModeIndex(RoutingMode::SuitHelmet);
 
         if (eff_ctx == PlayerContext::InShip) {
-            const bool has_ship_or_common =
-                cfg_.bus_enabled[kCockpit] || cfg_.bus_enabled[kGalNet] ||
-                cfg_.bus_enabled[kRadioAtc] || cfg_.bus_enabled[kMusic] ||
-                cfg_.bus_enabled[kAudioLogs] || cfg_.bus_enabled[kStationPa];
-            if (has_ship_or_common) {
-                targets[kSuit] = 0.0f;
-            }
+            targets[kSuit] = 0.0f;
         } else if (eff_ctx == PlayerContext::OnFoot) {
-            const bool has_foot_or_common =
-                cfg_.bus_enabled[kSuit] || cfg_.bus_enabled[kStationPa] ||
-                cfg_.bus_enabled[kMusic] || cfg_.bus_enabled[kAudioLogs];
-            if (has_foot_or_common) {
-                targets[kCockpit] = 0.0f;
-                targets[kGalNet] = 0.0f;
-                targets[kRadioAtc] = 0.0f;
-            }
+            targets[kCockpit] = 0.0f;
+            targets[kGalNet] = 0.0f;
+            targets[kRadioAtc] = 0.0f;
         }
     }
 

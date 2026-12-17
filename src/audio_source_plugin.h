@@ -3,12 +3,25 @@
 #include "audio_ring_buffer.h"
 #include "edmp/wwise_abi.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 
 namespace edmp {
+
+// Maps a linear UI slider value in [0.0, 1.0] to a perceptual amplitude gain using a cubic taper
+// (v^3): 1.0 -> 0 dB, 0.5 -> -18 dB, 0.1 -> -60 dB, 0.01 -> -120 dB, 0.0 -> exact silence.
+// Pure multiplication with zero transcendental calls so it is unconditionally RT-safe.
+[[nodiscard]] inline float PerceptualVolumeToGain(float slider_volume) noexcept {
+    if (!std::isfinite(slider_volume)) {
+        return 0.0f;
+    }
+    const float v = std::clamp(slider_volume, 0.0f, 1.0f);
+    return v * v * v;
+}
 
 enum class AudioRenderState : std::uint32_t {
     Idle = 0,

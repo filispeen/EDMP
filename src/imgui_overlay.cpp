@@ -185,7 +185,7 @@ void RenderEdmpUi(const EdpeUiApi* ui, EdmpEngine& engine, IpcControlServer& con
         }
 
         const bool standby = !direct_active && snap.bus_enabled[i] &&
-                             snap.bus_volume[i] > 0.001f && snap.bus_effective_gain[i] < 0.001f;
+                             snap.bus_volume[i] > 0.001f && snap.bus_effective_gain[i] <= 0.0f;
         if (standby) {
             std::snprintf(line, sizeof(line), "%s (standby)", kBusLabels[i]);
             ui->textDisabled(line);

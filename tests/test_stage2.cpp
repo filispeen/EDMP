@@ -256,11 +256,20 @@ void TestIpcVolumeAuthorityAndNoDoubleAttenuation() {
     buf.channelConfig.SetStandard(edmp::wwise::AK_SPEAKER_SETUP_STEREO);
     buf.uMaxFrames = 256u;
 
-    // 1. Standalone (ipc_volume_controlled == false): PCM attenuated by state.volume (0.8 * 0.25 = 0.2)
+    // 1. Standalone (ipc_volume_controlled == false): PCM attenuated by perceptual cubic curve
+    // (0.25^3 = 0.015625, so 0.8 * 0.015625 = 0.0125)
     state.ipc_volume_controlled.store(false, std::memory_order_release);
     ring.PushInterleaved(dc.data(), 256u, 1000u);
     plugin.Execute(&buf);
-    EDMP_CHECK(std::fabs(buf.GetChannel(0u)[0] - 0.2f) < 1e-4f);
+    EDMP_CHECK(std::fabs(buf.GetChannel(0u)[0] - (0.8f * edmp::PerceptualVolumeToGain(0.25f))) <
+               1e-5f);
+
+    // Very low slider value (0.01) yields near-silent perceptual gain (~ -120 dB = 1e-6)
+    state.volume.store(0.01f, std::memory_order_release);
+    ring.PushInterleaved(dc.data(), 256u, 1000u);
+    plugin.Execute(&buf);
+    EDMP_CHECK(std::fabs(buf.GetChannel(0u)[0]) < 1e-5f);
+    state.volume.store(0.25f, std::memory_order_release);
 
     // 2. IPC controlled (ipc_volume_controlled == true): PCM passed at unity gain (0.8)
     state.ipc_volume_controlled.store(true, std::memory_order_release);
@@ -268,14 +277,15 @@ void TestIpcVolumeAuthorityAndNoDoubleAttenuation() {
     plugin.Execute(&buf);
     EDMP_CHECK(std::fabs(buf.GetChannel(0u)[0] - 0.8f) < 1e-4f);
 
-    // 3. 440Hz debug tone still obeys state.volume even when ipc_volume_controlled == true
+    // 3. 440Hz debug tone still obeys perceptual state.volume even when ipc_volume_controlled == true
+    // (0.2 * 0.25^3 = 0.003125)
     state.debug_test_tone.store(true, std::memory_order_release);
     plugin.Execute(&buf);
     float peak = 0.0f;
     for (std::uint32_t i = 0; i < 256u; ++i) {
         peak = std::max(peak, std::fabs(buf.GetChannel(0u)[i]));
     }
-    EDMP_CHECK(peak > 0.03f && peak <= 0.055f);
+    EDMP_CHECK(peak > 0.0025f && peak <= 0.0035f);
 }
 
 void TestVacuumLpfAndCovasDucking() {

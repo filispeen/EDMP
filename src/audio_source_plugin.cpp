@@ -426,11 +426,8 @@ void EdmpSourcePlugin::PumpSharedTick(RtBroadcastCache& cache, std::uint32_t fra
     float* out_l = cache.cached_l;
     float* out_r = cache.cached_r;
 
-    float raw_volume = state_->volume.load(std::memory_order_relaxed);
-    if (!std::isfinite(raw_volume)) {
-        raw_volume = 0.0f;
-    }
-    const float volume = std::clamp(raw_volume, 0.0f, 1.0f);
+    const float volume =
+        PerceptualVolumeToGain(state_->volume.load(std::memory_order_relaxed));
     const bool muted = state_->muted.load(std::memory_order_relaxed);
     const bool test_tone = state_->debug_test_tone.load(std::memory_order_relaxed);
 
